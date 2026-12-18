@@ -20,7 +20,8 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Make a empty commit to reset 60-day timer
+      - name: Create an empty commit on a dedicated keepalive branch
         run: |
-          git commit --allow-empty -m "chore: auto-refresh github actions keepalive timer"
-          git push
+          git switch --orphan keepalive
+          git commit --allow-empty -m "chore: refresh github actions keepalive timer"
+          git push --force origin HEAD:keepalive
