@@ -1,0 +1,96 @@
+================================================================
+  创建自启动任务.ps1
+  使用说明
+================================================================
+
+
+方法：在终端中执行
+================================================================
+
+  第 1 步：打开终端
+
+    打开脚本所在文件夹，在空白处按 Shift + 右键，
+    选择「在终端中打开」。
+
+  第 2 步：执行脚本
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\创建自启动任务.ps1
+
+    命令各部分的含义：
+
+      powershell                  调用 Windows 自带的 PowerShell
+      -NoProfile                  不加载个人配置
+      -ExecutionPolicy Bypass     仅本次执行时临时绕过脚本执行策略
+      -File .\创建自启动任务.ps1  执行当前目录中的脚本
+
+  第 3 步：确认 UAC
+
+    脚本需要管理员权限，会弹出 UAC 窗口；点「是」后继续执行。
+
+  如果当前目录不是脚本所在目录，请使用完整路径，并用双引号包住路径：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Tools\创建自启动任务.ps1"
+
+
+脚本参数
+================================================================
+
+  (不加参数)
+    创建或更新三个计划任务。
+    已存在且配置相同的任务会自动跳过。
+
+  -DryRun
+    只检测程序路径和任务现状，不修改任何内容。
+
+  -Uninstall
+    删除这三个计划任务。
+
+  -Force
+    已存在的任务按本脚本的配置强制覆盖。
+
+  -RunLevel Limited
+    使用普通权限运行三个任务。
+    默认值为 Highest，使用最高权限运行。
+
+  -DelaySeconds 10
+    设置「自启动程序处理」任务在登录后延迟多少秒执行。
+    默认值为 5 秒。
+
+  -AhkExePath "D:\Tools\自启动程序处理.exe"
+    手动指定「自启动程序处理.exe」的完整路径。
+
+
+使用例子
+================================================================
+
+  首次创建或更新任务：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\创建自启动任务.ps1
+
+  只检测，不修改：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\创建自启动任务.ps1 -DryRun
+
+  强制覆盖已有任务：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\创建自启动任务.ps1 -Force
+
+  删除三个任务：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\创建自启动任务.ps1 -Uninstall
+
+  使用普通权限运行：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\创建自启动任务.ps1 -RunLevel Limited
+
+  登录后延迟 10 秒执行 AHK 任务：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\创建自启动任务.ps1 -DelaySeconds 10
+
+  手动指定 AHK 程序路径：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\创建自启动任务.ps1 -AhkExePath "D:\Tools\自启动程序处理.exe"
+
+  多个参数可以组合使用：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\创建自启动任务.ps1 -Force -RunLevel Limited -DelaySeconds 10 -AhkExePath "D:\Tools\自启动程序处理.exe"
