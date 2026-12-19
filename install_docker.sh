@@ -1,4 +1,6 @@
 #!/bin/bash
+set -Eeuo pipefail
+
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin
 export PATH
 
@@ -119,7 +121,7 @@ check_network_env() {
   # --connect-timeout 2: 尝试建立连接的最长等待时间
   # -m 4: 整个请求（包括下载数据）的总限时
   local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null)
+  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
 
   if [ "$check_code" = "204" ]; then
     ENV_TIP="🌍 海外 (Global)"
@@ -128,7 +130,7 @@ check_network_env() {
     # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
     # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
     local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null)
+    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
 
     if [ "$cn_code" = "200" ]; then
       ENV_TIP="🇨🇳 国内 (Mainland China)"
@@ -143,6 +145,51 @@ check_network_env() {
   echo_info "📍 网络定位: $ENV_TIP"
 }
 
+apply_docker_daemon_config() {
+  local desired_config=$1
+  local target="/etc/docker/daemon.json"
+  local merged_config
+  merged_config=$(mktemp)
+
+  mkdir -p /etc/docker
+  if [ -f "$target" ]; then
+      if ! jq -e . "$target" >/dev/null 2>&1; then
+          echo_error "$target 不是有效 JSON，保留现有配置"
+          rm -f "$merged_config"
+          return 1
+      fi
+      jq -s '.[0] * .[1]' "$target" "$desired_config" > "$merged_config"
+  else
+      cp "$desired_config" "$merged_config"
+  fi
+
+  if cmp -s "$target" "$merged_config"; then
+      if systemctl is-active --quiet docker; then
+          echo_info "Docker daemon.json 内容未变化，Docker 已运行"
+      else
+          systemctl enable --now docker
+          judge "启动 Docker"
+      fi
+  else
+      if [ -f "$target" ]; then
+          echo_info "Docker daemon.json 将发生变化:"
+          diff -u "$target" "$merged_config" || true
+      else
+          echo_info "新建 Docker daemon.json"
+      fi
+      install -m 0644 "$merged_config" "$target"
+      systemctl daemon-reload
+      if systemctl is-active --quiet docker; then
+          systemctl restart docker
+      else
+          systemctl enable --now docker
+      fi
+      judge "应用 Docker daemon.json"
+  fi
+
+  rm -f "$merged_config"
+}
+
 install_docker() {
   # 检测网络
   check_network_env
@@ -150,7 +197,7 @@ install_docker() {
   if [[ "${ID}" == "debian" ]]; then
       # 参考：https://docs.docker.com/engine/install/debian/#install-using-the-repository
     $INS update
-    $INS install -y ca-certificates curl
+    $INS install -y ca-certificates curl jq
     install -m 0755 -d /etc/apt/keyrings
     judge "安装 docker 依赖"
 
@@ -160,7 +207,7 @@ install_docker() {
       echo_ok "能访问国外，使用官方docker源"
 
       # 添加官方GPG key
-      curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+      curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
       chmod a+r /etc/apt/keyrings/docker.asc
       judge "添加官方GPG key"
 
@@ -175,16 +222,9 @@ install_docker() {
       $INS install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
       judge "安装 docker"
 
-      ## 配置docker镜像加速器
-      if [ ! -d /etc/docker/ ]; then
-        mkdir -p /etc/docker
-        check_result "创建 /etc/docker/ 目录"
-      fi
-      touch /etc/docker/daemon.json
-      judge "创建 /etc/docker/daemon.json 文件"
-
-      ## "bip": "172.17.0.1/16", # docker网段设置
-      cat > /etc/docker/daemon.json << EOF
+      local desired_config
+      desired_config=$(mktemp)
+      cat > "$desired_config" << EOF
 {
   "userland-proxy": false,
   "exec-opts": ["native.cgroupdriver=systemd"],
@@ -195,16 +235,14 @@ install_docker() {
   }
 }
 EOF
-      check_result "配置 /etc/docker/daemon.json"
-
-      systemctl daemon-reload && systemctl restart docker
-      judge "重启 docker 使配置生效"
+      apply_docker_daemon_config "$desired_config"
+      rm -f "$desired_config"
 
     else
 
       echo_ok "不能访问国外，使用阿里的docker源"
       # 安装GPG证书
-      curl -fsSL https://mirrors.ustc.edu.cn/docker-ce/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+      curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 https://mirrors.ustc.edu.cn/docker-ce/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
       chmod a+r /etc/apt/keyrings/docker.asc
       judge "添加GPG key"
 
@@ -219,20 +257,9 @@ EOF
       $INS install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
       judge "安装 docker"
 
-      ## 配置docker镜像加速器
-      if [ ! -d /etc/docker/ ]; then
-        mkdir -p /etc/docker
-        check_result "创建 /etc/docker/ 目录"
-      fi
-      touch /etc/docker/daemon.json
-      judge "创建 /etc/docker/daemon.json 文件"
-
-      ## "bip": "172.17.0.1/16", # docker网段设置
-      ## Docker 默认会启动一个叫 docker-proxy 的进程来处理端口转发。在高并发下，这个进程的效率远低于内核的 iptables/nftables
-      ## 关闭它，强制 Docker 使用内核原生的 NAT，这样能减轻 nf_conntrack 的压力并提升性能
-      # 国内必须设置镜像，虽然拉取的国外镜像版本会跟不上。光用shell端的代理（ag）不行，Docker Daemon 内部读取不到代理参数
-      # 针对命令：docker pull、docker search 等
-      cat > /etc/docker/daemon.json << EOF
+      local desired_config
+      desired_config=$(mktemp)
+      cat > "$desired_config" << EOF
 {
   "registry-mirrors": [
     "https://m9wl9ue4.mirror.aliyuncs.com",
@@ -248,10 +275,8 @@ EOF
   }
 }
 EOF
-      check_result "配置 /etc/docker/daemon.json"
-
-      systemctl daemon-reload && systemctl restart docker
-      judge "重启 docker 使配置生效"
+      apply_docker_daemon_config "$desired_config"
+      rm -f "$desired_config"
     fi
 
     else

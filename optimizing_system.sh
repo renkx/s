@@ -23,6 +23,29 @@ echo_info() { echo -e "${CYAN}[INFO]${NC} $1"; }
 echo_ok()   { echo -e "${GREEN}[OK]${NC} $1"; }
 echo_err()  { echo -e "${RED}[ERROR]${NC} $1"; }
 
+write_with_diff() {
+  local target=$1
+  local mode=$2
+  local changed_var=$3
+  local temp
+  temp=$(mktemp)
+  cat > "$temp"
+
+  if [ -f "$target" ] && cmp -s "$target" "$temp"; then
+      echo_info "$target 内容未变化"
+  else
+      if [ -f "$target" ]; then
+          echo_info "$target 将发生变化:"
+          diff -u "$target" "$temp" || true
+      else
+          echo_info "新建配置文件: $target"
+      fi
+      install -m "$mode" "$temp" "$target"
+      printf -v "$changed_var" 1
+  fi
+  rm -f "$temp"
+}
+
 # 增加 99 权重，确保配置优先级最高
 SYSCTL_CONF="/etc/sysctl.d/99-optimizing-sysctl.conf"
 
@@ -72,14 +95,26 @@ fi
 # --- 核心优化逻辑 ---
 optimizing_system() {
   echo_info "正在开始系统环境检查与组件安装..."
+  SYSCTL_CHANGED=0
+  UDEV_CHANGED=0
+  NETWORK_SCRIPT_CHANGED=0
+  NETWORK_SERVICE_CHANGED=0
+  SYSTEMD_CONF_CHANGED=0
+  LIMITS_CHANGED=0
+  JOURNALD_CHANGED=0
 
   # 更新软件源
   apt update
 
   # 安装必要组件
-  if ! [ -x "$(command -v ethtool)" ]; then
-      apt -y install ethtool
+  if ! command -v ethtool >/dev/null 2>&1 || ! command -v tc >/dev/null 2>&1; then
+      apt -y install ethtool iproute2
   fi
+
+  # BBR 与 Conntrack 可能是模块，也可能编译进内核；modprobe 在两种情况下都可安全调用
+  echo_info "加载 TCP BBR 与 nf_conntrack 内核模块..."
+  modprobe tcp_bbr
+  modprobe nf_conntrack
 
   echo_info "正在配置 haveged 增强系统随机数性能..."
   apt install haveged -y
@@ -93,7 +128,7 @@ optimizing_system() {
   echo_info "正在写入 TCP/IP 核心优化参数到 $SYSCTL_CONF..."
 
   # 覆盖写入 sysctl 配置，保留所有原始注释
-  cat >"$SYSCTL_CONF" <<EOF
+  write_with_diff "$SYSCTL_CONF" 0644 SYSCTL_CHANGED <<EOF
 # =========================
 # TCP/IP 核心优化 (BBR & 链路适配)
 # =========================
@@ -252,7 +287,8 @@ net.ipv4.ip_local_port_range=10000 65535
 EOF
 
   echo_info "应用 sysctl 配置..."
-  sysctl --system
+  # -e 会忽略旧内核不存在的参数，避免一个未知参数中断整套优化
+  sysctl -e --system
 
   # ========================================================
   # 修正 nf_conntrack 哈希表性能瓶颈 这里的 hashsize 建议为 nf_conntrack_max 的 1/8 左右
@@ -260,9 +296,8 @@ EOF
   echo_info "优化 nf_conntrack 哈希桶大小 (hashsize)..."
 
   # 尝试立即修改当前环境
-  modprobe nf_conntrack || true
   if [ -f "/sys/module/nf_conntrack/parameters/hashsize" ]; then
-      echo $TARGET_HASHSIZE > /sys/module/nf_conntrack/parameters/hashsize
+      echo "$TARGET_HASHSIZE" > /sys/module/nf_conntrack/parameters/hashsize
       echo_ok "当前 hashsize 已提升至 $TARGET_HASHSIZE"
   fi
 
@@ -277,13 +312,91 @@ EOF
   # 所以仅仅将nf_conntrack_max 等参数的配置写入 /etc/sysctl.conf 中并不能直接令其生效。这也是 sysctl 的一个已知问题
   # 想要解决这个问题，我们可以在 /etc/udev/rules.d 中创建一个 50-nf_conntrack.rules 文件，
   # 然后添加以下 udev 规则，表示 一旦内核检测到 nf_conntrack 模块被添加（ACTION=="add"），立刻重新触发一次 sysctl 命令来刷新该模块相关的网络参数：
-  cat >'/etc/udev/rules.d/50-nf_conntrack.rules' <<EOF
+  write_with_diff '/etc/udev/rules.d/50-nf_conntrack.rules' 0644 UDEV_CHANGED <<EOF
 ACTION=="add", SUBSYSTEM=="module", KERNEL=="nf_conntrack", RUN+="/usr/lib/systemd/systemd-sysctl --prefix=/net/netfilter"
 EOF
   echo_ok "udev 规则配置完成"
 
+  echo_info "配置物理网卡 fq qdisc 与 RPS..."
+  write_with_diff '/usr/local/sbin/vpn-network-tuning.sh' 0755 NETWORK_SCRIPT_CHANGED <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+cpu_count=$(nproc)
+cpu_mask=""
+full_nibbles=$((cpu_count / 4))
+remainder=$((cpu_count % 4))
+
+if [ "$remainder" -gt 0 ]; then
+    printf -v cpu_mask '%x' "$(( (1 << remainder) - 1 ))"
+fi
+for ((i = 0; i < full_nibbles; i++)); do
+    cpu_mask="${cpu_mask}f"
+done
+
+configured_interfaces=0
+for iface_path in /sys/class/net/*; do
+    iface=$(basename "$iface_path")
+    [ "$iface" = "lo" ] && continue
+    [ -d "/sys/class/net/$iface/device" ] || continue
+
+    if command -v ethtool >/dev/null 2>&1; then
+        ethtool -L "$iface" combined "$cpu_count" >/dev/null 2>&1 ||
+            ethtool -L "$iface" rx "$cpu_count" tx "$cpu_count" >/dev/null 2>&1 || true
+    fi
+
+    if tc qdisc replace dev "$iface" root fq; then
+        echo "[OK] $iface 已应用 fq qdisc"
+    else
+        echo "[ERROR] $iface 应用 fq qdisc 失败" >&2
+        continue
+    fi
+
+    for queue_dir in "/sys/class/net/$iface"/queues/rx-*; do
+        [ -d "$queue_dir" ] || continue
+        queue=$(basename "$queue_dir")
+        echo "$cpu_mask" > "/sys/class/net/$iface/queues/$queue/rps_cpus"
+        echo 2048 > "/sys/class/net/$iface/queues/$queue/rps_flow_cnt"
+    done
+    configured_interfaces=$((configured_interfaces + 1))
+done
+
+if [ "$configured_interfaces" -eq 0 ]; then
+    echo "[ERROR] 未发现可配置的物理网卡" >&2
+    exit 1
+fi
+
+echo "[OK] 已为 $configured_interfaces 张物理网卡配置 RPS"
+EOF
+  write_with_diff '/etc/systemd/system/vpn-network-tuning.service' 0644 NETWORK_SERVICE_CHANGED <<EOF
+[Unit]
+Description=VPN server network tuning
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vpn-network-tuning.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  if [ "$NETWORK_SERVICE_CHANGED" -eq 1 ]; then
+      systemctl daemon-reload
+  fi
+  systemctl enable vpn-network-tuning.service
+  if systemctl is-active --quiet vpn-network-tuning.service; then
+      if [ "$NETWORK_SCRIPT_CHANGED" -eq 1 ] || [ "$NETWORK_SERVICE_CHANGED" -eq 1 ]; then
+          systemctl restart vpn-network-tuning.service
+      fi
+  else
+      systemctl start vpn-network-tuning.service
+  fi
+
   echo_info "配置 Systemd 资源限制..."
-  cat >'/etc/systemd/system.conf' <<EOF
+  mkdir -p /etc/systemd/system.conf.d
+  write_with_diff '/etc/systemd/system.conf.d/99-vpn.conf' 0644 SYSTEMD_CONF_CHANGED <<EOF
 [Manager]
 #DefaultTimeoutStartSec=90s
 DefaultTimeoutStopSec=30s
@@ -295,7 +408,8 @@ DefaultTasksMax=infinity
 EOF
 
   echo_info "配置用户级 limits.conf..."
-  cat >'/etc/security/limits.conf' <<EOF
+  mkdir -p /etc/security/limits.d
+  write_with_diff '/etc/security/limits.d/99-vpn.conf' 0644 LIMITS_CHANGED <<EOF
 root     soft   nofile    1000000
 root     hard   nofile    1000000
 root     soft   nproc     unlimited
@@ -315,7 +429,9 @@ root     soft   memlock   unlimited
 EOF
 
   echo_info "优化系统日志 Journald..."
-  cat >'/etc/systemd/journald.conf' <<EOF
+  mkdir -p /etc/systemd/journald.conf.d
+  JOURNALD_CHANGED=0
+  write_with_diff '/etc/systemd/journald.conf.d/99-vpn.conf' 0644 JOURNALD_CHANGED <<EOF
 [Journal]
 SystemMaxUse=300M
 SystemMaxFileSize=50M
@@ -323,7 +439,11 @@ RuntimeMaxUse=30M
 RuntimeMaxFileSize=5M
 ForwardToSyslog=no
 EOF
-  systemctl restart systemd-journald
+  if [ "$JOURNALD_CHANGED" -eq 1 ]; then
+      systemctl restart systemd-journald
+  else
+      echo_ok "Journald 配置未变化，无需重启"
+  fi
 
   # 写入 profile
   sed -i '/ulimit -SHn/d' /etc/profile

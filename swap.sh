@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+set -Eeuo pipefail
+
 
 Green="\033[32m"
 Font="\033[0m"
@@ -44,7 +46,7 @@ show_mem_swap(){
 # 清理所有 swap
 clear_all_swap(){
   echo -e "${Red}正在关闭并清理所有 swap...${Font}"
-  swapoff -a >/dev/null 2>&1
+  swapoff -a >/dev/null 2>&1 || true
 
   # 从 fstab 中彻底删除包含 swap 的行
   # 我们不只是注释，而是直接清理掉旧的 /swapfile 条目和分区条目，保持文件整洁
@@ -52,7 +54,7 @@ clear_all_swap(){
   sed -i '/[[:space:]]swap[[:space:]]/d' /etc/fstab
 
   # 清理物理 swap 分区（可选 wipefs，如果你确定要彻底清空）
-  swap_partitions=$(grep -E '^/dev/' /proc/swaps | awk '{print $1}')
+  swap_partitions=$(grep -E '^/dev/' /proc/swaps | awk '{print $1}') || swap_partitions=""
   for partition in $swap_partitions; do
       mkswap -f "$partition" >/dev/null 2>&1
       echo -e "已清理 swap 分区: $partition"
@@ -97,8 +99,9 @@ create_swapfile(){
   swapon /swapfile
 
   # 写入 fstab (确保唯一性)
-  # 之前已经清理过了，所以这里直接追加一行最标准的配置
-  echo "/swapfile none swap sw 0 0" >> /etc/fstab
+  if ! grep -q '^/swapfile[[:space:]]\+none[[:space:]]\+swap[[:space:]]' /etc/fstab; then
+      echo "/swapfile none swap sw 0 0" >> /etc/fstab
+  fi
 
   # Alpine 额外处理
   if [ -f /etc/alpine-release ]; then
@@ -121,6 +124,38 @@ create_swapfile(){
   show_mem_swap
 }
 
+# 安全地确保 /swapfile 达到目标大小；重复执行时不重建相同文件
+ensure_swapfile(){
+  local new_swap=$1
+  local desired_bytes=$((new_swap * 1024 * 1024))
+  local current_bytes=0
+
+  if [ -f /swapfile ]; then
+      current_bytes=$(stat -c '%s' /swapfile)
+  fi
+
+  if [ "$current_bytes" -eq "$desired_bytes" ]; then
+      echo -e "${Green}[INFO]${Font} /swapfile 已是 ${new_swap} MB，无需重建"
+      chmod 600 /swapfile
+      if ! grep -q '^/swapfile[[:space:]]\+none[[:space:]]\+swap[[:space:]]' /etc/fstab; then
+          echo "/swapfile none swap sw 0 0" >> /etc/fstab
+      fi
+      if ! swapon --show=NAME | grep -q '/swapfile'; then
+          swapon /swapfile
+      fi
+      show_mem_swap
+      return
+  fi
+
+  if [ "$current_bytes" -gt 0 ]; then
+      echo -e "${Yellow}[INFO]${Font} /swapfile 当前为 $((current_bytes / 1024 / 1024)) MB，目标为 ${new_swap} MB，将安全替换"
+      swapoff /swapfile >/dev/null 2>&1 || true
+      rm -f /swapfile
+  fi
+
+  create_swapfile "$new_swap"
+}
+
 # 主菜单
 main(){
     root_need
@@ -129,8 +164,7 @@ main(){
     # 逻辑判断：如果有参数 $1，直接静默运行
     if [ -n "${1:-}" ]; then
         echo -e "${Green}[INFO]${Font} 检测到自动创建参数: ${Green}$1${Font} MB"
-        clear_all_swap
-        create_swapfile "$1"
+        ensure_swapfile "$1"
     else
         # 无参数，进入交互模式
         show_mem_swap

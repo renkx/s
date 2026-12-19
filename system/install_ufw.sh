@@ -1,4 +1,5 @@
 #!/bin/bash
+set -Eeuo pipefail
 
 # --- 工具函数 ---
 # 蓝色表示进度，绿色表示成功，黄色表示警告
@@ -8,11 +9,34 @@ echo_warn() { echo -e "\033[33m[WARN]\033[0m $1"; }
 # 判断上一步命令是否执行成功
 judge() { if [ $? -eq 0 ]; then echo_ok "$1 成功"; else echo "[ERROR] $1 失败"; exit 1; fi }
 
+write_with_diff() {
+  local target=$1
+  local mode=$2
+  local changed_var=$3
+  local temp
+  temp=$(mktemp)
+  cat > "$temp"
+
+  if [ -f "$target" ] && cmp -s "$target" "$temp"; then
+      echo_info "$target 内容未变化"
+  else
+      if [ -f "$target" ]; then
+          echo_info "$target 将发生变化:"
+          diff -u "$target" "$temp" || true
+      else
+          echo_info "新建配置文件: $target"
+      fi
+      install -m "$mode" "$temp" "$target"
+      printf -v "$changed_var" 1
+  fi
+  rm -f "$temp"
+}
+
 # --- 全局变量获取 ---
 # 获取当前 SSH 服务监听的端口，若获取不到则默认为 22 (实时从内核获取)
 get_current_ssh_port() {
   local port
-  port=$(ss -tlnp | grep sshd | awk '{print $4}' | grep -oE '[0-9]+$' | head -n1)
+  port=$(ss -tlnp | grep sshd | awk '{print $4}' | grep -oE '[0-9]+$' | head -n1) || port=""
   echo "${port:-22}"
 }
 
@@ -21,7 +45,7 @@ sync_filters() {
 
   echo_info "写入 Nginx 异常拦截规则..."
   # 针对 Stream TCP 层探测（127.0.0.1:9）
-  cat <<EOF > /etc/fail2ban/filter.d/nginx-stream-nine-tcp.conf
+  write_with_diff /etc/fail2ban/filter.d/nginx-stream-nine-tcp.conf 0644 FAIL2BAN_CHANGED <<EOF
 [Definition]
 # 正常业务绝不会转发到 9 端口，只有在 SNI 不匹配或空主机头时才触发
 # 匹配不含 "udp" 字样但包含 "client: " 且指向 9 端口的报错
@@ -30,7 +54,7 @@ ignoreregex =
 EOF
 
   # 针对 Stream UDP 层探测（127.0.0.1:9）
-  cat <<EOF > /etc/fail2ban/filter.d/nginx-stream-nine-udp.conf
+  write_with_diff /etc/fail2ban/filter.d/nginx-stream-nine-udp.conf 0644 FAIL2BAN_CHANGED <<EOF
 [Definition]
 # 正常业务绝不会转发到 9 端口，只有在 SNI 不匹配或空主机头时才触发
 # 专门匹配带 "udp client" 且指向 9 端口的报错
@@ -39,7 +63,7 @@ ignoreregex =
 EOF
 
   # 针对 HTTP 层陷阱（444）
-  cat <<EOF > /etc/fail2ban/filter.d/nginx-http-444.conf
+  write_with_diff /etc/fail2ban/filter.d/nginx-http-444.conf 0644 FAIL2BAN_CHANGED <<EOF
 [Definition]
 # 只要状态码是 444，不管请求的是什么路径，统统抓捕
 failregex = ^<HOST> - \S+ \[.*\] "(?:GET|POST|HEAD|CONNECT|PUT|DELETE) [^"]+ HTTP[^"]*" 444
@@ -47,7 +71,7 @@ ignoregex =
 EOF
 
   # 防恶意扫描（Bad Request）
-  cat <<EOF > /etc/fail2ban/filter.d/nginx-http-bad-request.conf
+  write_with_diff /etc/fail2ban/filter.d/nginx-http-bad-request.conf 0644 FAIL2BAN_CHANGED <<EOF
 [Definition]
 # 规则说明：
 # 1. 拦截敏感文件后缀 (php, sql, env 等)
@@ -62,7 +86,7 @@ ignoregex =
 EOF
 
   # 防高频 CC 攻击
-  cat <<EOF > /etc/fail2ban/filter.d/nginx-http-cc.conf
+  write_with_diff /etc/fail2ban/filter.d/nginx-http-cc.conf 0644 FAIL2BAN_CHANGED <<EOF
 [Definition]
 # 1. 增加了对 HTTP 版本的匹配，更加严谨
 # 2. 依然保留 200/3xx，作为 CC 的兜底逻辑
@@ -77,11 +101,12 @@ EOF
 
 # --- 同步 logrotate 配置 ---
 sync_logrotate() {
+  LOGROTATE_CHANGED=0
   # 冥等性 创建logrotate定时执行配置补丁目录
   mkdir -p /etc/systemd/system/logrotate.timer.d/
   # 覆盖 /lib/systemd/system/logrotate.timer 的默认配置
   # 确保 logrotate 每小时检查一次，防止突发流量撑爆磁盘
-  cat <<EOF > /etc/systemd/system/logrotate.timer.d/override.conf
+  write_with_diff /etc/systemd/system/logrotate.timer.d/override.conf 0644 LOGROTATE_CHANGED <<EOF
 [Unit]
 # 覆盖描述
 Description=Hourly rotation of log files
@@ -95,14 +120,17 @@ OnCalendar=hourly
 RandomizedDelaySec=20m
 EOF
 
-  # 重载并重启服务
-  systemctl daemon-reload
-  systemctl restart logrotate.timer
-  echo_ok "已将 logrotate.timer 检查频率提升至每小时 (带 20min 随机延迟)"
+  if [ "$LOGROTATE_CHANGED" -eq 1 ]; then
+      systemctl daemon-reload
+      systemctl restart logrotate.timer
+      echo_ok "已将 logrotate.timer 检查频率提升至每小时 (带 20min 随机延迟)"
+  else
+      echo_ok "logrotate.timer 配置未变化"
+  fi
 
   # 如果宿主机没有 Nginx 的轮转配置，则创建一个通用的
   echo_info "写入 logrotate 文件：/etc/logrotate.d/nginx-docker ..."
-  cat <<EOF >/etc/logrotate.d/nginx-docker
+  write_with_diff /etc/logrotate.d/nginx-docker 0644 LOGROTATE_CHANGED <<EOF
 # http日志
 /var/log/nginx/http_access.log /var/log/nginx/http_error.log {
   # 每天生成轮转
@@ -146,6 +174,7 @@ EOF
 
 # --- 核心同步与维护逻辑 ---
 sync_all() {
+  FAIL2BAN_CHANGED=0
   echo -e "\n\033[1m>>> 正在启动自动化安全配置同步 <<<\033[0m\n"
   # 同步 logrotate 配置
   sync_logrotate
@@ -175,11 +204,8 @@ sync_all() {
     judge "核心组件安装"
   fi
 
-  # ---  UFW 状态重置 ---
-  # 设定 UFW 默认规则：拒绝所有进站流量，允许所有出站流量
-  # reset 会清空所有规则并关闭 UFW 状态，确保每次同步都是“一张白纸”，防止规则堆积
-  echo_info "正在重置 UFW 规则库并应用默认策略..."
-  ufw --force reset > /dev/null
+  # 不执行 reset，避免重复运行时清空自定义规则或中断现有连接
+  echo_info "正在应用 UFW 默认策略..."
   ufw --force default deny incoming > /dev/null
   ufw --force default allow outgoing > /dev/null
 
@@ -202,7 +228,7 @@ sync_all() {
   port_list=$(ss -tunlp | grep -E 'LISTEN|UNCONN' | grep -vE '127\.0\.0\.1|::1' | awk '{print $1, $5}' | while read -r proto addr; do
     port=$(echo "$addr" | grep -oE '[0-9]+$')
     echo "$port $proto"
-  done | sort -u)
+  done | sort -u) || port_list=""
 
   while read -r port proto; do
     [ -z "$port" ] && continue
@@ -221,10 +247,7 @@ sync_all() {
   # [理解] reset 之后必须重新 enable 才能使内核开始拦截并实现开机自启
   echo "y" | ufw enable > /dev/null
 
-  echo_info "正在清理并整合 Fail2ban 配置..."
-  # 清理之前脚本产生的碎片文件
-  rm -f /etc/fail2ban/jail.d/*.local
-  rm -f /etc/fail2ban/jail.d/*.conf
+  echo_info "正在同步 Fail2ban 配置..."
 
   # 只有当日志文件不存在时才初始化，避免干扰已有的日志流
   if [ ! -f /var/log/fail2ban.log ]; then
@@ -265,7 +288,7 @@ sync_all() {
 
   # --- Fail2ban jail 配置 ---
   # allowipv6=auto 配合全局 banaction，确保所有同步开启的端口都受 ipset 高性能保护
-  cat <<EOF >/etc/fail2ban/jail.d/00-default.local
+  write_with_diff /etc/fail2ban/jail.d/00-default.local 0644 FAIL2BAN_CHANGED <<EOF
 [Definition]
 # 开启对 IPv6 地址的自动检测和封禁支持
 allowipv6 = auto
@@ -385,8 +408,12 @@ maxretry = 2
 EOF
   # 先禁用-----------------------------
 
-  systemctl restart fail2ban >/dev/null 2>&1
-  echo_ok "Fail2ban 已完全重载，正在根据新规则重新扫描日志..."
+  if [ "$FAIL2BAN_CHANGED" -eq 1 ]; then
+      systemctl restart fail2ban >/dev/null 2>&1
+      echo_ok "Fail2ban 配置已变化并完成重载"
+  else
+      echo_ok "Fail2ban 配置未变化，无需重启"
+  fi
 
   # 展示最终报告
   echo -e "\n\033[1m--- 当前 UFW 生效规则清单 ---\033[0m"
@@ -396,7 +423,7 @@ EOF
 }
 
 # --- 执行入口 ---
-case "$1" in
+case "${1:-}" in
   *)
     sync_all
     ;;

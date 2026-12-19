@@ -1,4 +1,6 @@
 #!/bin/bash
+set -Eeuo pipefail
+
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin
 export PATH
 
@@ -75,7 +77,7 @@ check_network_env() {
   # --connect-timeout 2: 尝试建立连接的最长等待时间
   # -m 4: 整个请求（包括下载数据）的总限时
   local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null)
+  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
 
   if [ "$check_code" = "204" ]; then
     ENV_TIP="🌍 海外 (Global)"
@@ -84,7 +86,7 @@ check_network_env() {
     # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
     # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
     local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null)
+    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
 
     if [ "$cn_code" = "200" ]; then
       ENV_TIP="🇨🇳 国内 (Mainland China)"
@@ -100,12 +102,9 @@ check_network_env() {
 }
 
 edit_zshrc() {
-  if [ -f "${zshrc_file}" ]; then
-      cp "${zshrc_file}" "${zshrc_file}.bak.$(date +%Y%m%d%H%M%S)"
-      echo_info "已备份旧的 .zshrc 到 ${zshrc_file}.bak"
-  fi
-  touch ${zshrc_file}
-  cat >${zshrc_file} <<'EOF'
+  local temp_zshrc
+  temp_zshrc=$(mktemp)
+  cat >"${temp_zshrc}" <<'EOF'
 # 解决zsh:no matches found问题
 setopt no_nomatch
 # zsh其实并不使用/etc/profile文件，而是使用/etc/zsh/下面的zshenv、zprofile、zshrc、zlogin文件，并以这个顺序进行加载
@@ -140,11 +139,22 @@ alias ag='export http_proxy=http://127.0.0.1:10801 https_proxy=http://127.0.0.1:
 
 EOF
 
-  judge "替换.zshrc文件..."
+  if [ -f "${zshrc_file}" ] && cmp -s "${zshrc_file}" "${temp_zshrc}"; then
+      echo_info ".zshrc 内容未变化，跳过替换"
+  else
+      if [ -f "${zshrc_file}" ]; then
+          cp "${zshrc_file}" "${zshrc_file}.bak.$(date +%Y%m%d%H%M%S)"
+          echo_info "已备份旧的 .zshrc"
+          diff -u "${zshrc_file}" "${temp_zshrc}" || true
+      fi
+      install -m 0600 "${temp_zshrc}" "${zshrc_file}"
+      judge "替换.zshrc文件..."
+  fi
+  rm -f "${temp_zshrc}"
 
   # 进入git目录会检查git的各种状态，所以在跳转的时候会明显变慢，可以使用下面的命令配置关闭检查功能
-  git config --global --add oh-my-zsh.hide-status 1
-  git config --global --add oh-my-zsh.hide-dirty 1
+  git config --global --replace-all oh-my-zsh.hide-status 1
+  git config --global --replace-all oh-my-zsh.hide-dirty 1
 }
 
 command_exists git || {
@@ -170,26 +180,41 @@ fi
 # 检测网络
 check_network_env
 
-if [ -d "$ZSH" ]; then
-  echo_info "文件夹已存在 ($ZSH)，正在重新安装..."
-  rm -rf "${ZSH}"
-fi
+sync_git_repo() {
+  local repo=$1
+  local url=$2
+  local depth=$3
+
+  if [ -d "${repo}/.git" ]; then
+      echo_info "已有 Git 仓库，执行安全更新: ${repo}"
+      git -C "${repo}" remote set-url origin "${url}"
+      if git -C "${repo}" pull --ff-only --depth="${depth}"; then
+          echo_ok "${repo} 已更新"
+      else
+          echo_error "${repo} 有本地修改或无法快进，保留现有内容"
+      fi
+  else
+      if [ -e "${repo}" ]; then
+          echo_error "${repo} 已存在但不是 Git 仓库，保留现有内容"
+          return 1
+      fi
+      mkdir -p "$(dirname "${repo}")"
+      git clone --depth="${depth}" "${url}" "${repo}"
+  fi
+}
 
 if [[ "$IsGlobal" == "1" ]];then
   echo_info "git拉取【国外】源 ..."
-  git clone https://github.com/ohmyzsh/ohmyzsh.git ${ZSH}
-  # 自动补全
-  git clone --depth=1 https://github.com/zsh-users/zsh-autosuggestions.git ${ZSH}/custom/plugins/zsh-autosuggestions
-  # 高亮
-  git clone --depth=1 https://github.com/zsh-users/zsh-syntax-highlighting.git ${ZSH}/custom/plugins/zsh-syntax-highlighting
-  # 历史记录搜索
-  git clone --depth=1 https://github.com/zsh-users/zsh-history-substring-search ${ZSH}/custom/plugins/zsh-history-substring-search
+  sync_git_repo "$ZSH" "https://github.com/ohmyzsh/ohmyzsh.git" 1
+  sync_git_repo "${ZSH}/custom/plugins/zsh-autosuggestions" "https://github.com/zsh-users/zsh-autosuggestions.git" 1
+  sync_git_repo "${ZSH}/custom/plugins/zsh-syntax-highlighting" "https://github.com/zsh-users/zsh-syntax-highlighting.git" 1
+  sync_git_repo "${ZSH}/custom/plugins/zsh-history-substring-search" "https://github.com/zsh-users/zsh-history-substring-search" 1
 else
   echo_info "git拉取【国内】源 ..."
-  git clone https://gitee.com/renkx/ohmyzsh.git ${ZSH}
-  git clone --depth=1 https://gitee.com/renkx/zsh-autosuggestions.git ${ZSH}/custom/plugins/zsh-autosuggestions
-  git clone --depth=1 https://gitee.com/renkx/zsh-syntax-highlighting.git ${ZSH}/custom/plugins/zsh-syntax-highlighting
-  git clone --depth=1 https://gitee.com/renkx/zsh-history-substring-search ${ZSH}/custom/plugins/zsh-history-substring-search
+  sync_git_repo "$ZSH" "https://gitee.com/renkx/ohmyzsh.git" 1
+  sync_git_repo "${ZSH}/custom/plugins/zsh-autosuggestions" "https://gitee.com/renkx/zsh-autosuggestions.git" 1
+  sync_git_repo "${ZSH}/custom/plugins/zsh-syntax-highlighting" "https://gitee.com/renkx/zsh-syntax-highlighting.git" 1
+  sync_git_repo "${ZSH}/custom/plugins/zsh-history-substring-search" "https://gitee.com/renkx/zsh-history-substring-search" 1
 fi
 
 # 编辑替换主题
@@ -208,7 +233,7 @@ if [[ "$OS_TYPE" == "Darwin" ]]; then
     fi
 fi
 
-if [[ "$SHELL" != "$ZSH_PATH" ]]; then
+if [[ "${SHELL:-}" != "$ZSH_PATH" ]]; then
     echo_info "正在更改默认 shell 为 zsh..."
     chsh -s "$ZSH_PATH"
     judge "更改默认 shell"

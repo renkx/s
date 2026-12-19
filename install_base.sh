@@ -1,4 +1,6 @@
 #!/bin/bash
+set -Eeuo pipefail
+
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin
 export PATH
 
@@ -35,6 +37,29 @@ echo_ok() {
 echo_error() {
   # shellcheck disable=SC2145
   echo -e "${Error} ${RedBG} $@ ${Font}" >&2
+}
+
+write_with_diff() {
+  local target=$1
+  local mode=$2
+  local changed_var=$3
+  local temp
+  temp=$(mktemp)
+  cat > "$temp"
+
+  if [ -f "$target" ] && cmp -s "$target" "$temp"; then
+      echo_info "$target 内容未变化"
+  else
+      if [ -f "$target" ]; then
+          echo_info "$target 将发生变化:"
+          diff -u "$target" "$temp" || true
+      else
+          echo_info "新建配置文件: $target"
+      fi
+      install -m "$mode" "$temp" "$target"
+      printf -v "$changed_var" 1
+  fi
+  rm -f "$temp"
 }
 
 # 依据上个命令是否成功，判断是否继续执行
@@ -76,7 +101,7 @@ check_network_env() {
   # --connect-timeout 2: 尝试建立连接的最长等待时间
   # -m 4: 整个请求（包括下载数据）的总限时
   local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null)
+  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
 
   if [ "$check_code" = "204" ]; then
     ENV_TIP="🌍 海外 (Global)"
@@ -85,7 +110,7 @@ check_network_env() {
     # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
     # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
     local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null)
+    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
 
     if [ "$cn_code" = "200" ]; then
       ENV_TIP="🇨🇳 国内 (Mainland China)"
@@ -155,9 +180,6 @@ chrony_install() {
 
   echo_info "正在根据网络环境配置 NTP 源..."
 
-  # 停止服务以便重写配置
-  systemctl stop chrony 2>/dev/null || systemctl stop chronyd 2>/dev/null
-
   # --- 核心改进：基于 IsGlobal 动态配置 NTP 源 ---
   if [[ "$IsGlobal" == "1" ]]; then
       # 海外机器：使用 Google 和 Debian 官方源
@@ -171,11 +193,9 @@ pool ntp.tencent.com iburst
 pool ntp.ntsc.ac.cn iburst"
   fi
 
-  # 备份旧配置并重写
-  [ -f /etc/chrony/chrony.conf ] && mv /etc/chrony/chrony.conf /etc/chrony/chrony.conf.bak
-
   # 重写配置文件，保留你发现的关键目录引用
-    cat <<EOF > /etc/chrony/chrony.conf
+  CHRONY_CHANGED=0
+  write_with_diff /etc/chrony/chrony.conf 0644 CHRONY_CHANGED <<EOF
 $ntp_servers
 
 # 保持与 DHCP 获取的源兼容 (sourcedir 允许从云厂商内网获取源)
@@ -209,8 +229,16 @@ EOF
   [[ "${ID}" == "centos" ]] && service_name="chronyd"
   systemctl unmask $service_name >/dev/null 2>&1
   systemctl enable $service_name
-  systemctl restart $service_name
-  judge "chronyd 启动与配置应用"
+  if [ "$CHRONY_CHANGED" -eq 1 ]; then
+      systemctl stop $service_name >/dev/null 2>&1 || true
+      systemctl restart $service_name
+      judge "chronyd 配置已变化并重新启动"
+  elif ! systemctl is-active --quiet $service_name; then
+      systemctl start $service_name
+      judge "chronyd 启动"
+  else
+      echo_ok "Chrony 配置未变化，服务保持运行"
+  fi
 
   # 显式开启系统 NTP 同步开关
   timedatectl set-ntp true
@@ -319,8 +347,7 @@ EOF
   fi
 
   # 校验配置语法
-  unattended-upgrades --dry-run >/dev/null 2>&1
-  if [ $? -ne 0 ]; then
+  if ! unattended-upgrades --dry-run >/dev/null 2>&1; then
       echo "警告：unattended-upgrades 配置校验失败，请检查 $FILE_50"
   fi
 

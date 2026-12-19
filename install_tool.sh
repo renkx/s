@@ -1,4 +1,6 @@
 #!/bin/bash
+set -Eeuo pipefail
+
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin
 export PATH
 
@@ -32,10 +34,23 @@ echo_error() {
   echo -e "${Error} ${RedBG} $@ ${Font}" >&2
 }
 
+run_step() {
+  local cmd=$1
+  shift
+  echo "------------------------------------------------------"
+  echo_info "正在执行: $cmd $*"
+  if "$cmd" "$@"; then
+      echo_ok "$cmd 执行成功"
+  else
+      echo_error "$cmd 执行失败，666 流程已停止"
+      return 1
+  fi
+}
+
 # 检查当前用户是否为 root 用户
 if [ "$EUID" -ne 0 ]; then
   echo_error "请使用 root 用户身份运行此脚本"
-  exit
+  exit 1
 fi
 
 # 获取系统相关参数
@@ -56,7 +71,7 @@ check_network_env() {
   # --connect-timeout 2: 尝试建立连接的最长等待时间
   # -m 4: 整个请求（包括下载数据）的总限时
   local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null)
+  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
 
   if [ "$check_code" = "204" ]; then
     ENV_TIP="🌍 海外 (Global)"
@@ -65,7 +80,7 @@ check_network_env() {
     # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
     # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
     local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null)
+    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
 
     if [ "$cn_code" = "200" ]; then
       ENV_TIP="🇨🇳 国内 (Mainland China)"
@@ -93,16 +108,20 @@ remote_execute() {
 
     echo_info "正在获取脚本: ${file_path} ..."
 
-    # 建议先下载到临时变量或文件，确保下载成功再执行
+    # 下载失败时必须立即返回，避免把错误页或空内容交给 bash 执行
     local script_content
-    script_content=$(curl -sSL "${base_url}/${file_path}")
-
-    if [ -n "$script_content" ]; then
-        # 将当前的参数列表 "$@" 传递给 bash 执行的脚本
-        bash <(echo "$script_content") "$@"
-    else
+    if ! script_content=$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "${base_url}/${file_path}"); then
         echo_error "脚本下载失败，请检查网络连接。"
+        return 1
     fi
+
+    if [ -z "$script_content" ]; then
+        echo_error "脚本下载内容为空: ${file_path}"
+        return 1
+    fi
+
+    # 将当前的参数列表 "$@" 传递给 bash 执行的脚本
+    bash <(printf '%s\n' "$script_content") "$@"
 }
 
 # 更新 nameserver
@@ -155,13 +174,15 @@ set_ag_restart() {
 # 清理系统垃圾
 clean_system_rubbish() {
   echo_info "开始系统保养与深度清理..."
+  export DEBIAN_FRONTEND=noninteractive
 
   # 清理残余配置文件 (rc状态)
   # 只要系统在运行，就可能产生 rc 状态的残留
-  local RC_LIST=$(dpkg -l | awk '/^rc/ {print $2}')
+  local RC_LIST
+  RC_LIST=$(dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\n' 2>/dev/null | awk '$1 == "rc" {print $2}')
   if [ -n "$RC_LIST" ]; then
       echo_info "清理残余配置文件..."
-      echo "$RC_LIST" | xargs apt-get -y purge
+      printf '%s\n' "$RC_LIST" | xargs -r apt-get -y purge
   fi
 
   # 基础包管理清理 (保留 clean，清理下载缓存)
@@ -177,10 +198,9 @@ clean_system_rubbish() {
   journalctl --vacuum-size=100M
   journalctl --vacuum-time=7d
 
-  # 临时文件清理 (只删 24 小时前的，更安全)
+  # 临时文件清理 (只删 24 小时前的普通文件，更安全)
   echo_info "清理 24 小时前的临时文件..."
-  find /tmp -mindepth 1 -mtime +1 -delete 2>/dev/null
-  find /var/tmp -mindepth 1 -mtime +1 -delete 2>/dev/null
+  find /tmp /var/tmp -xdev -mindepth 1 -type f -mtime +1 -delete 2>/dev/null
 
   # 安全清理 APT 列表缓存
   # 直接删除 /var/lib/apt/lists/ 下的文件是清理索引最彻底且安全的方法
@@ -188,10 +208,10 @@ clean_system_rubbish() {
   echo_info "深度清理 APT 索引缓存..."
   find /var/lib/apt/lists/ -type f -delete
 
-  # Docker 冗余清理 (日常建议去掉 -a，只清理无效碎片)
+  # 只清理超过 7 天的 Docker 构建缓存，不删除容器、镜像或卷
   if command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker; then
-      echo_info "检测到 Docker 运行中，清理无用碎片..."
-      docker system prune -f
+      echo_info "检测到 Docker 运行中，清理旧构建缓存..."
+      docker builder prune -f --filter until=168h
   fi
 
   echo_info "系统清理完成！"
@@ -375,11 +395,9 @@ action_logic() {
     666)
         echo_info "🚀 开始全自动化安装与优化..."
         # 创建1024M虚拟内存
-        update_swap 1025
+        run_step update_swap 1025
         for cmd in optimizing_system install_base install_ufw install_docker install_on_my_zsh update_motd install_supervisor clean_system_rubbish; do
-            echo "------------------------------------------------------"
-            echo_info "正在执行: $cmd"
-            $cmd
+            run_step "$cmd"
         done
         echo_ok "✅ 所有任务已完成！"
         ;;
@@ -430,7 +448,7 @@ menu() {
 }
 
 # 脚本执行入口判断
-if [ -n "$1" ]; then
+if [ -n "${1:-}" ]; then
     # 如果命令行有参数，直接执行逻辑
     # 使用 "$@" 确保所有参数（如 3 a b c）都被完整传递
     action_logic "$@"

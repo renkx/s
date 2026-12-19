@@ -1,4 +1,6 @@
 #!/bin/bash
+set -Eeuo pipefail
+
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin
 export PATH
 
@@ -13,19 +15,40 @@ Font="\033[0m"
 OK="${Green}[OK]${Font}"
 Error="${Red}[错误]${Font}"
 
+write_with_diff() {
+  local target=$1
+  local mode=$2
+  local temp
+  temp=$(mktemp)
+  cat > "$temp"
+
+  if [ -f "$target" ] && cmp -s "$target" "$temp"; then
+      echo -e "${OK} ${GreenBG} $target 内容未变化 ${Font}"
+  else
+      if [ -f "$target" ]; then
+          echo -e "${OK} ${GreenBG} $target 将发生变化 ${Font}"
+          diff -u "$target" "$temp" || true
+      else
+          echo -e "${OK} ${GreenBG} 新建 $target ${Font}"
+      fi
+      install -m "$mode" "$temp" "$target"
+  fi
+  rm -f "$temp"
+}
+
 # 检查当前用户是否为 root 用户
 if [ "$EUID" -ne 0 ]; then
   echo -e "${Error} ${RedBG} 请使用 root 用户身份运行此脚本 ${Font}" >&2
-  exit
+  exit 1
 fi
 
 # 更新motd
 update_motd() {
-  # 删除原有的
-  rm -rf /etc/update-motd.d/ /etc/motd /run/motd.dynamic
+  # 只替换本脚本管理的文件，保留 Debian 自带的其他 MOTD 脚本
   mkdir -p /etc/update-motd.d/
+  rm -f /run/motd.dynamic
 
-    cat >/etc/update-motd.d/00-header <<'EOF'
+    write_with_diff /etc/update-motd.d/00-header 0755 <<'EOF'
 #!/bin/sh
 
 # ---------- 彩色设置 ----------
@@ -51,7 +74,7 @@ printf "${CYAN}OS: %s %s (%s)${RESET}\n" "$OS_NAME" "$KERNEL_VERSION" "$ARCH"
 printf "\n"
 EOF
 
-    cat >/etc/update-motd.d/10-sysinfo <<'EOF'
+    write_with_diff /etc/update-motd.d/10-sysinfo 0755 <<'EOF'
 #!/bin/bash
 
 # ===============================================================
@@ -92,15 +115,15 @@ who_term_filtered=$(who | awk '{
     if(term ~ /^pts/ || term ~ /^tty/) print $0
 }')
 
-total_login=$(echo "$who_term_filtered" | grep -c '^')
-unique_user=$(echo "$who_term_filtered" | awk '{print $1}' | sort -u | grep -c '^')
+total_login=$(echo "$who_term_filtered" | grep -c '^') || total_login=0
+unique_user=$(echo "$who_term_filtered" | awk '{print $1}' | sort -u | grep -c '^') || unique_user=0
 session_count=$(echo "$who_term_filtered" | awk '{
     ip="本地"
     for(i=1;i<=NF;i++){
         if($i ~ /^\([0-9.:]+\)$/){ ip=$i; break }
     }
     print $1,$2,ip
-}' | sort -u | grep -c '^')
+}' | sort -u | grep -c '^') || session_count=0
 
 echo -e "==============================================================="
 echo -e "                   系统状态概览"
@@ -115,13 +138,15 @@ print_mem_usage() {
     local total_kb avail_kb used_kb total_mb used_mb avail_mb percent color
 
     if [ "$type" = "RAM" ]; then
-        total_kb=$(grep MemTotal /proc/meminfo | awk '{print $2}')
-        avail_kb=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
-        [ -z "$avail_kb" ] && avail_kb=$(grep MemFree /proc/meminfo | awk '{print $2}') # 老内核兼容
+        total_kb=$(grep MemTotal /proc/meminfo | awk '{print $2}') || total_kb=""
+        avail_kb=$(grep MemAvailable /proc/meminfo | awk '{print $2}') || avail_kb=""
+        if [ -z "$avail_kb" ]; then
+            avail_kb=$(grep MemFree /proc/meminfo | awk '{print $2}') || avail_kb="" # 老内核兼容
+        fi
         label="内存占用"
     else
-        total_kb=$(grep SwapTotal /proc/meminfo | awk '{print $2}')
-        avail_kb=$(grep SwapFree /proc/meminfo | awk '{print $2}')
+        total_kb=$(grep SwapTotal /proc/meminfo | awk '{print $2}') || total_kb=""
+        avail_kb=$(grep SwapFree /proc/meminfo | awk '{print $2}') || avail_kb=""
         label="Swap占用"
     fi
 
@@ -175,7 +200,7 @@ ip_list=$(hostname -I 2>/dev/null | awk '{
         if($i ~ /^10\./ || $i ~ /^172\.(1[6-9]|2[0-9]|3[0-1])\./ || $i ~ /^192\.168\./) printf "%s ", $i;
         if($i ~ /^fc00:/ || $i ~ /^fd00:/) printf "%s ", $i;
     }
-}')
+}') || ip_list=""
 echo -e " > 内网 IP: ${CYAN}${ip_list:-未获取到}${RESET}"
 
 # ---------- 5. 公网 IP (带缓存逻辑) ----------
@@ -185,11 +210,15 @@ PUBIP_TIMESTAMP_FILE="/tmp/.motd_pubip_ts"
 
 get_pubip_from_net() {
     local ipv4 ipv6 pubip
-    ipv4=$(curl -s -4 --connect-timeout 2 --max-time 3 http://ipv4.icanhazip.com 2>/dev/null)
-    [ -z "$ipv4" ] && ipv4=$(curl -s -4 --connect-timeout 2 --max-time 3 ip.sb 2>/dev/null)
+    ipv4=$(curl -s -4 --connect-timeout 2 --max-time 3 http://ipv4.icanhazip.com 2>/dev/null) || ipv4=""
+    if [ -z "$ipv4" ]; then
+        ipv4=$(curl -s -4 --connect-timeout 2 --max-time 3 ip.sb 2>/dev/null) || ipv4=""
+    fi
 
-    ipv6=$(curl -s -6 --connect-timeout 2 --max-time 3 http://ipv6.icanhazip.com 2>/dev/null)
-    [ -z "$ipv6" ] && ipv6=$(curl -s -6 --connect-timeout 2 --max-time 3 ip.sb 2>/dev/null)
+    ipv6=$(curl -s -6 --connect-timeout 2 --max-time 3 http://ipv6.icanhazip.com 2>/dev/null) || ipv6=""
+    if [ -z "$ipv6" ]; then
+        ipv6=$(curl -s -6 --connect-timeout 2 --max-time 3 ip.sb 2>/dev/null) || ipv6=""
+    fi
 
     pubip=""
     [ -n "$ipv4" ] && pubip="$ipv4"
@@ -229,15 +258,12 @@ echo -e " > 公网 IP: ${CYAN}${pubip}${RESET} (${YELLOW}抓取时间: ${pubip_t
 echo -e "==============================================================="
 EOF
 
-    cat >/etc/update-motd.d/90-footer <<'EOF'
+    write_with_diff /etc/update-motd.d/90-footer 0755 <<'EOF'
 #!/bin/sh
 echo " > 服务器当前时间: $(date '+%Y-%m-%d %H:%M:%S %A')"
 printf "\n"
 EOF
 
-    chmod +x /etc/update-motd.d/00-header
-    chmod +x /etc/update-motd.d/10-sysinfo
-    chmod +x /etc/update-motd.d/90-footer
 }
 
 update_motd
