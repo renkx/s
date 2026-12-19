@@ -2,10 +2,31 @@
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin
 export PATH
 
-cd "$(
-    cd "$(dirname "$0")" || exit
-    pwd
-)" || exit
+LOCKFILE="/tmp/nginx_dns_monitor.lock"
+POLL_INTERVAL=30
+
+cleanup() {
+    rm -f "$LOCKFILE"
+}
+trap 'exit 0' INT TERM HUP
+trap cleanup EXIT
+
+acquire_lock() {
+    if (set -o noclobber; printf '%s\n' "$$" > "$LOCKFILE") 2>/dev/null; then
+        return 0
+    fi
+
+    if [ -r "$LOCKFILE" ]; then
+        local owner
+        owner=$(cat "$LOCKFILE" 2>/dev/null)
+        if [ -n "$owner" ] && [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then
+            return 1
+        fi
+    fi
+
+    rm -f "$LOCKFILE"
+    (set -o noclobber; printf '%s\n' "$$" > "$LOCKFILE") 2>/dev/null
+}
 
 # 脚本工作目录（存放 IP 记录文件的目录）
 STATE_DIR="/root/nginx_reload"
@@ -46,15 +67,21 @@ log() {
 
 # 适配 Alpine/BusyBox 容器的获取函数
 nslookup_ip() {
-    # 提取所有 Address 行的最后一个字段，并跳过第一行的本地 DNS Server
-    local ip_list=$(docker exec nginx nslookup "$1" 2>/dev/null | grep "Address" | sed '1d' | awk '{print $NF}' | sort -u | tr '\n' ',' | sed 's/,$//')
+    # 跳过第一条 Address（容器 DNS Server），提取剩余解析结果
+    local ip_list
+    ip_list=$(timeout 10s docker exec nginx nslookup "$1" 2>/dev/null | \
+        awk '/^Address/ {if (seen++) print $NF}' | \
+        sed 's/:[0-9]*$//' | \
+        grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | \
+        sort -u | tr '\n' ',' | sed 's/,$//')
     echo "$ip_list"
 }
 
 # nginx重载
 nginx_reload() {
-    max_retries=5
-    retry_count=0
+    local max_retries=5
+    local retry_count=0
+    local output
     while [ $retry_count -lt $max_retries ]; do
         # 加上超时控制，防止 docker exec 卡死整个脚本
         output=$(timeout 10s docker exec nginx nginx -s reload 2>&1)
@@ -62,13 +89,14 @@ nginx_reload() {
             log "Success: docker exec nginx nginx -s reload."
             # 关键：reload 成功后强制等待，给系统时间回收旧的连接
             sleep 10
-            break
+            return 0
         else
             log "Attempt $((retry_count + 1)) Fail: $output"
-            ((retry_count++))
+            retry_count=$((retry_count + 1))
             sleep 2
         fi
     done
+    return 1
 }
 
 domain_check() {
@@ -91,7 +119,9 @@ domain_check() {
         return 0
     fi
 
-    should_reload=false
+    local should_reload=false
+    local -a changed_domains=()
+    local -a changed_ips=()
     for domain in "${domains[@]}"; do
         ip_file="${STATE_DIR}/nginx_reload_ip_${domain}.txt"
         new_ip=$(nslookup_ip "$domain")
@@ -105,22 +135,42 @@ domain_check() {
             old_ip=$(cat "$ip_file")
             if [ "$new_ip" != "$old_ip" ]; then
                 should_reload=true
-                echo "$new_ip" > "$ip_file"
+                changed_domains+=("$domain")
+                changed_ips+=("$new_ip")
                 log "$domain IP 变动: $old_ip -> $new_ip"
             fi
         else
             should_reload=true
-            echo "$new_ip" > "$ip_file"
+            changed_domains+=("$domain")
+            changed_ips+=("$new_ip")
             log "$domain 初始解析 IP: $new_ip"
         fi
     done
 
     if [ "$should_reload" = true ]; then
-            nginx_reload
+        if nginx_reload; then
+            local i
+            for i in "${!changed_domains[@]}"; do
+                domain="${changed_domains[$i]}"
+                ip_file="${STATE_DIR}/nginx_reload_ip_${domain}.txt"
+                printf '%s\n' "${changed_ips[$i]}" > "${ip_file}.tmp" &&
+                    mv "${ip_file}.tmp" "$ip_file"
+            done
+        else
+            log "Nginx reload 最终失败，IP 状态保留，等待下次变更或重试。"
+        fi
     fi
     # 明确返回成功
     return 0
 }
 
-# 确保脚本最后一行执行了函数，并以 0 状态退出
-domain_check && exit 0 || exit 1
+while true; do
+    if ! acquire_lock; then
+        echo "[$(date '+%F %T')] 上一次任务尚未结束，跳过。"
+    else
+        domain_check
+        rm -f "$LOCKFILE"
+    fi
+
+    sleep "$POLL_INTERVAL"
+done
