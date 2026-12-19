@@ -180,41 +180,34 @@ fi
 # 检测网络
 check_network_env
 
-sync_git_repo() {
+reinstall_git_repo() {
   local repo=$1
   local url=$2
   local depth=$3
 
-  if [ -d "${repo}/.git" ]; then
-      echo_info "已有 Git 仓库，执行安全更新: ${repo}"
-      git -C "${repo}" remote set-url origin "${url}"
-      if git -C "${repo}" pull --ff-only --depth="${depth}"; then
-          echo_ok "${repo} 已更新"
-      else
-          echo_error "${repo} 有本地修改或无法快进，保留现有内容"
-      fi
-  else
-      if [ -e "${repo}" ]; then
-          echo_error "${repo} 已存在但不是 Git 仓库，保留现有内容"
-          return 1
-      fi
-      mkdir -p "$(dirname "${repo}")"
-      git clone --depth="${depth}" "${url}" "${repo}"
+  if [ -e "${repo}" ] || [ -L "${repo}" ]; then
+      echo_info "检测到旧目录，将删除并重新安装: ${repo}"
+      rm -rf -- "${repo}"
   fi
+
+  mkdir -p "$(dirname "${repo}")"
+  echo_info "正在重新克隆: ${url}"
+  git clone --depth="${depth}" "${url}" "${repo}"
+  echo_ok "${repo} 已重新安装"
 }
 
 if [[ "$IsGlobal" == "1" ]];then
   echo_info "git拉取【国外】源 ..."
-  sync_git_repo "$ZSH" "https://github.com/ohmyzsh/ohmyzsh.git" 1
-  sync_git_repo "${ZSH}/custom/plugins/zsh-autosuggestions" "https://github.com/zsh-users/zsh-autosuggestions.git" 1
-  sync_git_repo "${ZSH}/custom/plugins/zsh-syntax-highlighting" "https://github.com/zsh-users/zsh-syntax-highlighting.git" 1
-  sync_git_repo "${ZSH}/custom/plugins/zsh-history-substring-search" "https://github.com/zsh-users/zsh-history-substring-search" 1
+  reinstall_git_repo "$ZSH" "https://github.com/ohmyzsh/ohmyzsh.git" 1
+  reinstall_git_repo "${ZSH}/custom/plugins/zsh-autosuggestions" "https://github.com/zsh-users/zsh-autosuggestions.git" 1
+  reinstall_git_repo "${ZSH}/custom/plugins/zsh-syntax-highlighting" "https://github.com/zsh-users/zsh-syntax-highlighting.git" 1
+  reinstall_git_repo "${ZSH}/custom/plugins/zsh-history-substring-search" "https://github.com/zsh-users/zsh-history-substring-search" 1
 else
   echo_info "git拉取【国内】源 ..."
-  sync_git_repo "$ZSH" "https://gitee.com/renkx/ohmyzsh.git" 1
-  sync_git_repo "${ZSH}/custom/plugins/zsh-autosuggestions" "https://gitee.com/renkx/zsh-autosuggestions.git" 1
-  sync_git_repo "${ZSH}/custom/plugins/zsh-syntax-highlighting" "https://gitee.com/renkx/zsh-syntax-highlighting.git" 1
-  sync_git_repo "${ZSH}/custom/plugins/zsh-history-substring-search" "https://gitee.com/renkx/zsh-history-substring-search" 1
+  reinstall_git_repo "$ZSH" "https://gitee.com/renkx/ohmyzsh.git" 1
+  reinstall_git_repo "${ZSH}/custom/plugins/zsh-autosuggestions" "https://gitee.com/renkx/zsh-autosuggestions.git" 1
+  reinstall_git_repo "${ZSH}/custom/plugins/zsh-syntax-highlighting" "https://gitee.com/renkx/zsh-syntax-highlighting.git" 1
+  reinstall_git_repo "${ZSH}/custom/plugins/zsh-history-substring-search" "https://gitee.com/renkx/zsh-history-substring-search" 1
 fi
 
 # 编辑替换主题
