@@ -2,258 +2,374 @@
 
 red="\033[31m"
 black="\033[0m"
-
 base=/etc/dnat
-mkdir -p $base 2>/dev/null
-conf=$base/conf
-touch $conf
 
-# 准备工作：按需安装依赖并初始化 ipset
+[[ $EUID -eq 0 ]] || { echo "Error: 必须以 root 运行" >&2; exit 1; }
+mkdir -p "$base" || exit 1
+
+load_config_path() {
+    local path=$base/conf path_file=$base/config-path
+    if [[ -e $path_file || -L $path_file ]]; then
+        path=$(cat -- "$path_file") || { echo "[ERROR] 无法读取配置文件路径: $path_file" >&2; return 1; }
+        if [[ $path != /* || $path == *$'\n'* || $path == *$'\r'* ]]; then
+            echo "[ERROR] 配置文件路径必须是单行绝对路径: $path_file" >&2
+            return 1
+        fi
+    fi
+    conf=$path
+}
+
+load_config_path || exit 1
+if [[ ! -e $base/config-path && ! -L $base/config-path ]]; then
+    touch "$conf" || exit 1
+fi
+
 init_dependency() {
-    local needs_install=false
-
-    # 1. 检查必要命令是否存在
-    if ! type dig >/dev/null 2>&1 || ! type ipset >/dev/null 2>&1; then
-        needs_install=true
+    local missing=() command
+    for command in dig getent ip iptables ip6tables iptables-save ip6tables-save iptables-restore ip6tables-restore flock; do
+        command -v "$command" >/dev/null 2>&1 || missing+=("$command")
+    done
+    if ((${#missing[@]})); then
+        echo "缺少命令: ${missing[*]}，正在安装依赖..."
+        command -v apt-get >/dev/null 2>&1 || { echo "请手动安装 dnsutils、iproute2、iptables 和 util-linux" >&2; return 1; }
+        apt-get update && apt-get install -y dnsutils iproute2 iptables util-linux || return 1
+        for command in "${missing[@]}"; do
+            command -v "$command" >/dev/null 2>&1 || { echo "仍缺少命令: $command" >&2; return 1; }
+        done
     fi
-
-    # 2. 只有缺失依赖时才运行 apt
-    if [ "$needs_install" = "true" ]; then
-        echo "检测到依赖缺失，正在安装...."
-        apt update -y &> /dev/null
-        apt install -y dnsutils ipset &> /dev/null
-    fi
-
-    # 创建两个集合，一个处理 v4，一个处理 v6
-    ipset create dnat_whitelist hash:ip,port -exist
-    ipset create dnat_whitelist_v6 hash:ip,port family inet6 -exist
 }
 
-setupService(){
-    cat > /usr/local/bin/dnat.sh <<'AAAA'
+setupService() {
+    local service_tmp unit_tmp
+    load_config_path || return 1
+    if [[ ! -f $conf || ! -r $conf ]]; then
+        echo "配置文件不存在或不可读取: $conf" >&2
+        return 1
+    fi
+    service_tmp=$(mktemp /usr/local/bin/.dnat.sh.XXXXXX) || return 1
+    cat > "$service_tmp" <<'HEADER' || { rm -f "$service_tmp"; return 1; }
 #!/bin/bash
-[[ "$EUID" -ne '0' ]] && echo "Error:必须以root运行" && exit 1;
 
 base=/etc/dnat
-conf=$base/conf
-ipset_v4="dnat_whitelist"
-ipset_v6="dnat_whitelist_v6"
+HEADER
+    declare -f load_config_path >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
+    cat >> "$service_tmp" <<'SERVICE' || { rm -f "$service_tmp"; return 1; }
+exec 9>"$base/service.lock" || exit 1
+flock -n 9 || { echo "[ERROR] 另一个 dnat 服务正在运行" >&2; exit 1; }
 
-# 1. 初始化内核参数 (双栈转发)
-init_kernel(){
-    sysctl -w net.ipv4.ip_forward=1 > /dev/null
-    sysctl -w net.ipv6.conf.all.forwarding=1 > /dev/null
+log() { echo "[$(date '+%F %T')] $*" >&2; }
+
+valid_port() {
+    [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535))
 }
 
-init_ipset() {
-    # 创建两个集合，一个处理 v4，一个处理 v6
-    ipset create $ipset_v4 hash:ip,port -exist
-    ipset create $ipset_v6 hash:ip,port family inet6 -exist
-}
-
-# 2. 核心策略保活 (双栈)
-ensure_base_policy(){
-    # IPv4
-    iptables -C FORWARD -m state --state RELATED,ESTABLISHED -m comment --comment "dnat_rule" -j ACCEPT 2>/dev/null || \
-    iptables -I FORWARD 1 -m state --state RELATED,ESTABLISHED -m comment --comment "dnat_rule" -j ACCEPT
-    iptables -C FORWARD -m set --match-set $ipset_v4 dst,dst -m comment --comment "dnat_rule" -j ACCEPT 2>/dev/null || \
-    iptables -A FORWARD -m set --match-set $ipset_v4 dst,dst -m comment --comment "dnat_rule" -j ACCEPT
-
-    # IPv6
-    ip6tables -C FORWARD -m state --state RELATED,ESTABLISHED -m comment --comment "dnat_rule" -j ACCEPT 2>/dev/null || \
-    ip6tables -I FORWARD 1 -m state --state RELATED,ESTABLISHED -m comment --comment "dnat_rule" -j ACCEPT
-    ip6tables -C FORWARD -m set --match-set $ipset_v6 dst,dst -m comment --comment "dnat_rule" -j ACCEPT 2>/dev/null || \
-    ip6tables -A FORWARD -m set --match-set $ipset_v6 dst,dst -m comment --comment "dnat_rule" -j ACCEPT
-}
-
-clear_v4_rules() {
-    # 仅清理 IPv4 相关
-    for chain in PREROUTING POSTROUTING; do
-        while num=$(iptables -t nat -L $chain --line-numbers | grep "dnat_rule" | awk '{print $1}' | head -n 1) && [ -n "$num" ]; do
-            iptables -t nat -D $chain $num
-        done
+valid_ipv4() {
+    local a b c d part
+    [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS=. read -r a b c d <<< "$1"
+    for part in "$a" "$b" "$c" "$d"; do
+        ((10#$part <= 255)) || return 1
     done
-    while num=$(iptables -L FORWARD --line-numbers | grep "dnat_rule" | awk '{print $1}' | head -n 1) && [ -n "$num" ]; do
-        iptables -D FORWARD $num
-    done
-    ipset flush $ipset_v4 2>/dev/null
 }
 
-clear_v6_rules() {
-    # 仅清理 IPv6 相关
-    for chain in PREROUTING POSTROUTING; do
-        while num=$(ip6tables -t nat -L $chain --line-numbers | grep "dnat_rule" | awk '{print $1}' | head -n 1) && [ -n "$num" ]; do
-            ip6tables -t nat -D $chain $num
-        done
-    done
-    while num=$(ip6tables -L FORWARD --line-numbers | grep "dnat_rule" | awk '{print $1}' | head -n 1) && [ -n "$num" ]; do
-        ip6tables -D FORWARD $num
-    done
-    ipset flush $ipset_v6 2>/dev/null
-}
-
-apply_rules() {
-    local lport=$1; local rhost=$2; local rport=$3; local lip=$4; local version=$5
-    if [ "$version" = "v4" ]; then
-        iptables -t nat -A PREROUTING -p tcp --dport $lport -m comment --comment "dnat_rule" -j DNAT --to-destination $rhost:$rport
-        iptables -t nat -A PREROUTING -p udp --dport $lport -m comment --comment "dnat_rule" -j DNAT --to-destination $rhost:$rport
-        iptables -t nat -A POSTROUTING -p tcp -d $rhost --dport $rport -m comment --comment "dnat_rule" -j SNAT --to-source $lip
-        iptables -t nat -A POSTROUTING -p udp -d $rhost --dport $rport -m comment --comment "dnat_rule" -j SNAT --to-source $lip
-        ipset add $ipset_v4 $rhost,tcp:$rport -exist
-        ipset add $ipset_v4 $rhost,udp:$rport -exist
+valid_host() {
+    local host=$1
+    if [[ $host == *:* ]]; then
+        [[ $host =~ ^[0-9a-fA-F:.]+$ ]] && getent hosts "$host" >/dev/null 2>&1
+    elif [[ $host =~ ^[0-9.]+$ ]]; then
+        valid_ipv4 "$host"
     else
-        ip6tables -t nat -A PREROUTING -p tcp --dport $lport -m comment --comment "dnat_rule" -j DNAT --to-destination [$rhost]:$rport
-        ip6tables -t nat -A PREROUTING -p udp --dport $lport -m comment --comment "dnat_rule" -j DNAT --to-destination [$rhost]:$rport
-        ip6tables -t nat -A POSTROUTING -p tcp -d $rhost --dport $rport -m comment --comment "dnat_rule" -j SNAT --to-source $lip
-        ip6tables -t nat -A POSTROUTING -p udp -d $rhost --dport $rport -m comment --comment "dnat_rule" -j SNAT --to-source $lip
-        ipset add $ipset_v6 $rhost,tcp:$rport -exist
-        ipset add $ipset_v6 $rhost,udp:$rport -exist
+        [[ ${#host} -le 253 && $host =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.?$ && $host != *..* ]]
     fi
 }
 
-init_kernel
-last_md5=""
-last_lip4=""
-last_lip6=""
-
-while true; do
-    # 确保 ipset 存在（防止被意外删除）
-    init_ipset
-    # 每次循环都检查一次基础规则是否存在，不存在则补上
-    ensure_base_policy
-
-    # 预先探测本地双栈能力
-    localIP4=$(ip -4 route get 119.29.29.29 2>/dev/null | grep -Po '(?<=src )(\d{1,3}.){3}\d{1,3}' || ip -o -4 addr list | grep 'scope global' | awk '{print $4}' | cut -d/ -f1 | head -n 1)
-    # 获取全球单播 IPv6 (排除 ::1, fe80, tentative)
-    localIP6=$(ip -6 route get 2400:3200::1 2>/dev/null | grep -Po '(?<=src )[0-9a-fA-F:]+' | grep -vE '^::1$|^fe80')
-    if [ -z "$localIP6" ]; then
-        localIP6=$(ip -o -6 addr list | grep 'scope global' | grep -vE 'temporary|tentative' | awk '{print $4}' | cut -d/ -f1 | head -n 1)
+# 输出通过校验的端口、目标和端口；格式错误时保留现有规则。
+read_config() {
+    local line lport target host rport seen=" "
+    if [[ ! -f $conf || ! -r $conf ]]; then
+        log "[ERROR] 配置文件不存在或不可读取: $conf；保留现有规则"
+        return 1
     fi
-
-    [ -n "$localIP4" ] && HAS_LOCAL_V4=true || HAS_LOCAL_V4=false
-    [ -n "$localIP6" ] && [ "$localIP6" != "::1" ] && HAS_LOCAL_V6=true || HAS_LOCAL_V6=false
-
-    # 判断本地 IP 是否发生变化
-    ip_changed=false
-    [[ "$localIP4" != "$last_lip4" || "$localIP6" != "$last_lip6" ]] && ip_changed=true
-
-    # 统计 ipset 条目数
-    v4_ipset_count=$(ipset list $ipset_v4 2>/dev/null | awk '/Number of entries:/ {print $4}')
-    : ${v4_ipset_count:=0} # 如果为空则设为 0
-    v6_ipset_count=$(ipset list $ipset_v6 2>/dev/null | awk '/Number of entries:/ {print $4}')
-    : ${v6_ipset_count:=0} # 如果为空则设为 0
-
-    # 准备本轮解析的内存缓存
-    valid_v4_configs=()
-    valid_v6_configs=()
-    conf_line_count=0
-    dns_changed=false
-
-    # 解析配置文件
-    while read -r line || [ -n "$line" ]; do
-        [[ -z "$line" || "$line" == "#"* ]] && continue
-        ((conf_line_count++))
-        lport=$(echo $line | cut -d'>' -f1)
-        r_part=$(echo $line | cut -d'>' -f2)
-        rhost_name=$(echo $r_part | cut -d':' -f1)
-        rport=$(echo $r_part | cut -d':' -f2)
-
-        # IPv4 解析
-        if [ "$HAS_LOCAL_V4" = "true" ]; then
-            [[ $rhost_name =~ ^[0-9.]+$ ]] && rip4=$rhost_name || rip4=$(dig +short +time=1 +tries=1 A $rhost_name | grep -E '^[0-9.]+$' | head -n1)
-            old_v4=$(cat "$base/${lport}.v4" 2>/dev/null)
-            [ -z "$rip4" ] && rip4=$old_v4
-            if [ -n "$rip4" ]; then
-                valid_v4_configs+=("$lport|$rip4|$rport")
-                [ "$rip4" != "$old_v4" ] && dns_changed=true
-            fi
+    : > "$work/config"
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ -z $line || $line =~ ^[[:space:]]*# ]] && continue
+        if [[ $line != *'>'* ]]; then
+            log "[ERROR] 配置格式错误: $line"
+            return 1
         fi
-
-        # IPv6 解析
-        if [ "$HAS_LOCAL_V6" = "true" ]; then
-            [[ $rhost_name =~ : ]] && rip6=$rhost_name || rip6=$(dig +short +time=1 +tries=1 AAAA $rhost_name | grep -E '^[0-9a-fA-F:]+$' | head -n1)
-            old_v6=$(cat "$base/${lport}.v6" 2>/dev/null)
-            [ -z "$rip6" ] && rip6=$old_v6
-            if [ -n "$rip6" ]; then
-                valid_v6_configs+=("$lport|$rip6|$rport")
-                [ "$rip6" != "$old_v6" ] && dns_changed=true
-            fi
+        lport=${line%%>*}
+        target=${line#*>}
+        host=${target%:*}
+        rport=${target##*:}
+        if [[ $target != *:* ]] || ! valid_port "$lport" || ! valid_port "$rport"; then
+            log "[ERROR] 配置端口或格式错误: $line"
+            return 1
         fi
+        lport=$((10#$lport))
+        rport=$((10#$rport))
+        if [[ $host == \[*\] ]]; then host=${host:1:${#host}-2}; fi
+        if ! valid_host "$host" || [[ $seen == *" $lport "* ]]; then
+            log "[ERROR] 目标无效或本地端口重复: $line"
+            return 1
+        fi
+        seen+="$lport "
+        printf '%s %s %s\n' "$lport" "$host" "$rport" >> "$work/config"
     done < "$conf"
+}
 
-    # 配置文件 MD5 变化检查
-    current_md5=$(md5sum "$conf" 2>/dev/null | awk '{print $1}')
-    md5_changed=$([ "$current_md5" != "$last_md5" ] && echo true || echo false)
-
-    # 检测 ipset 丢失 (配置有但 ipset 没数据)
-    v4_lost=$([ ${#valid_v4_configs[@]} -gt 0 ] && [ "$v4_ipset_count" -eq 0 ] && echo true || echo false)
-    v6_lost=$([ ${#valid_v6_configs[@]} -gt 0 ] && [ "$v6_ipset_count" -eq 0 ] && echo true || echo false)
-
-    if [ "$md5_changed" = "true" ] || [ "$dns_changed" = "true" ] || [ "$v4_lost" = "true" ] || [ "$v6_lost" = "true" ] || [ "$ip_changed" = "true" ]; then
-
-        # 如果配置里有行数，但解析出的 v4 和 v6 都是 0
-        if [ "$conf_line_count" -gt 0 ] && [ ${#valid_v4_configs[@]} -eq 0 ] && [ ${#valid_v6_configs[@]} -eq 0 ]; then
-            echo "[CRITICAL] 配置文件有更新，但 V4/V6 解析全部失败且无缓存！为防止误删，本次不执行更新。"
-            last_md5="RETRY" # 强制下次循环继续进入此判断，直到解析成功
-            sleep 5
-            continue
-        fi
-
-        echo "[$(date '+%m-%d %H:%M:%S')] 变更检测: MD5($md5_changed) DNS($dns_changed) v4丢失($v4_lost) v6丢失($v6_lost) 本机IP变动($ip_changed)"
-
-        # 处理 IPv4
-        if ([ ${#valid_v4_configs[@]} -gt 0 ] || [ "$conf_line_count" -eq 0 ]) && ([ "$md5_changed" = "true" ] || [ "$dns_changed" = "true" ] || [ "$v4_lost" = "true" ] || [ "$ip_changed" = "true" ]); then
-           if [ "$conf_line_count" -eq 0 ]; then
-               echo "[INFO] 配置文件已清空，正在清理所有 IPv4 转发规则..."
-               init_ipset
-               clear_v4_rules
-               rm -f $base/*.v4
-           elif [ "$HAS_LOCAL_V4" = "true" ]; then
-              init_ipset
-              clear_v4_rules
-              ensure_base_policy
-              for cfg in "${valid_v4_configs[@]}"; do
-                  IFS='|' read -r lp rp rpt <<< "$cfg"
-                  apply_rules $lp $rp $rpt $localIP4 v4
-                  echo "$rp" > "$base/${lp}.v4"
-              done
-              last_lip4=$localIP4
-              echo "[IPv4] 同步完成: ${#valid_v4_configs[@]} 条规则，(IP: $localIP4)"
-           fi
-        fi
-
-        if ([ ${#valid_v6_configs[@]} -gt 0 ] || [ "$conf_line_count" -eq 0 ]) && ([ "$md5_changed" = "true" ] || [ "$dns_changed" = "true" ] || [ "$v6_lost" = "true" ] || [ "$ip_changed" = "true" ]); then
-           if [ "$conf_line_count" -eq 0 ]; then
-               echo "[INFO] 配置文件已清空，正在清理所有 IPv6 转发规则..."
-               init_ipset
-               clear_v6_rules
-               rm -f $base/*.v6
-           elif [ "$HAS_LOCAL_V6" = "true" ]; then
-              init_ipset
-              clear_v6_rules
-              ensure_base_policy
-              for cfg in "${valid_v6_configs[@]}"; do
-                  IFS='|' read -r lp rp rpt <<< "$cfg"
-                  apply_rules $lp $rp $rpt $localIP6 v6
-                  echo "$rp" > "$base/${lp}.v6"
-              done
-              last_lip6=$localIP6
-              echo "[IPv6] 同步完成: ${#valid_v6_configs[@]} 条规则，(IP: $localIP6)"
-           else
-              echo "[WARN] IPv6 配置存在但本地公网 IPv6 未就绪，暂存请求"
-           fi
-        fi
-
-        last_md5=$current_md5
+# 结果通过全局变量返回：0 有地址，1 无该地址族记录，2 暂时失败且无缓存。
+resolve() {
+    local host=$1 family=$2 port=$3 type output status addresses cached_host cached_ip
+    result=
+    if [[ $host == *:* ]]; then
+        [[ $family == 6 ]] && result=$host
+        [[ -n $result ]]
+        return
     fi
+    if valid_ipv4 "$host"; then
+        [[ $family == 4 ]] && result=$host
+        [[ -n $result ]]
+        return
+    fi
+    type=A
+    [[ $family == 6 ]] && type=AAAA
+    cached_host='' cached_ip=''
+    if [[ -r $base/$port.v$family ]]; then
+        read -r cached_host cached_ip < "$base/$port.v$family"
+        [[ $cached_host == "$host" ]] || cached_ip=
+    fi
+    if output=$(dig +time=1 +tries=1 +noall +comments +answer "$host" "$type" 2>&1); then
+        status=$(printf '%s\n' "$output" | sed -n 's/.*status: \([A-Z]*\),.*/\1/p' | head -n 1)
+        if [[ $status == NOERROR ]]; then
+            addresses=$(printf '%s\n' "$output" | awk -v type="$type" '$4 == type {print $5}')
+            if [[ -n $addresses ]]; then
+                if [[ -n $cached_ip ]] && grep -Fxq -- "$cached_ip" <<< "$addresses"; then
+                    result=$cached_ip
+                else
+                    result=${addresses%%$'\n'*}
+                fi
+                return 0
+            fi
+            return 1
+        fi
+    fi
+    if [[ -n $cached_ip ]]; then
+        log "[WARN] $host 的 $type 解析失败，使用该域名的缓存 $cached_ip"
+        result=$cached_ip
+        return 0
+    fi
+    log "[WARN] $host 的 $type 解析失败且没有匹配的缓存，暂停该目标的 IPv$family 转发"
+    return 2
+}
+
+prepare_family() {
+    local family=$1 lport host rport rc
+    : > "$work/entries$family"
+    while read -r lport host rport; do
+        resolve "$host" "$family" "$lport"
+        rc=$?
+        ((rc != 0)) && continue
+        if [[ $family == 4 ]]; then
+            valid_ipv4 "$result" || { log "[ERROR] 无效 IPv4 地址: $result"; return 1; }
+        else
+            [[ $result =~ ^[0-9a-fA-F:.]+$ ]] || { log "[ERROR] 无效 IPv6 地址: $result"; return 1; }
+        fi
+        printf '%s %s %s %s\n' "$lport" "$host" "$result" "$rport" >> "$work/entries$family"
+    done < "$work/config"
+}
+
+enable_forwarding() {
+    local family=$1 lport host address rport route iface ra forwarding
+    if [[ $family == 4 && -s $work/entries4 ]]; then
+        [[ $(sysctl -n net.ipv4.ip_forward) == 1 ]] || sysctl -w net.ipv4.ip_forward=1 >/dev/null || return 1
+    elif [[ $family == 6 && -s $work/entries6 ]]; then
+        forwarding=$(sysctl -n net.ipv6.conf.all.forwarding) || return 1
+        while read -r lport host address rport; do
+            route=$(ip -6 route get "$address" 2>/dev/null) || {
+                log "[WARN] IPv6 目标 $address 没有可用路由"
+                return 1
+            }
+            iface=$(awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}' <<< "$route")
+            [[ -n $iface && -r /proc/sys/net/ipv6/conf/$iface/accept_ra ]] || return 1
+            read -r ra < "/proc/sys/net/ipv6/conf/$iface/accept_ra"
+            if [[ $forwarding != 1 && $ra == 1 ]]; then
+                echo 2 > "/proc/sys/net/ipv6/conf/$iface/accept_ra" || return 1
+                log "[INFO] 保留 $iface 的 IPv6 RA 接收能力 (accept_ra=2)"
+            fi
+        done < "$work/entries6"
+        [[ $forwarding == 1 ]] || sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null || return 1
+    fi
+}
+
+build_rules() {
+    local family=$1 cmd=$2 lport host address rport proto dst
+    local filter=$work/filter$family nat=$work/nat$family
+    {
+        echo '*filter'
+        echo ':DNATCFG_FWD - [0:0]'
+        if ! "$cmd" -w -C FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null; then
+            echo '-A FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD'
+        fi
+        while read -r lport host address rport; do
+            for proto in tcp udp; do
+                printf '%s\n' "-A DNATCFG_FWD -p $proto -d $address --dport $rport -m conntrack --ctstate DNAT --ctdir ORIGINAL --ctorigdstport $lport -j ACCEPT"
+                printf '%s\n' "-A DNATCFG_FWD -p $proto -s $address --sport $rport -m conntrack --ctstate DNAT --ctdir REPLY --ctorigdstport $lport -j ACCEPT"
+            done
+            printf '%s\n' "-A DNATCFG_FWD -m conntrack --ctstate RELATED --ctorigdstport $lport --ctreplsrc $address --ctreplsrcport $rport -j ACCEPT"
+        done < "$work/entries$family"
+        echo COMMIT
+    } > "$filter"
+    {
+        echo '*nat'
+        echo ':DNATCFG_PRE - [0:0]'
+        echo ':DNATCFG_POST - [0:0]'
+        if ! "$cmd" -w -t nat -C PREROUTING -m comment --comment dnatcfg -j DNATCFG_PRE 2>/dev/null; then
+            echo '-A PREROUTING -m comment --comment dnatcfg -j DNATCFG_PRE'
+        fi
+        if ! "$cmd" -w -t nat -C POSTROUTING -m comment --comment dnatcfg -j DNATCFG_POST 2>/dev/null; then
+            echo '-A POSTROUTING -m comment --comment dnatcfg -j DNATCFG_POST'
+        fi
+        while read -r lport host address rport; do
+            dst="$address:$rport"
+            [[ $family == 6 ]] && dst="[$address]:$rport"
+            for proto in tcp udp; do
+                printf '%s\n' "-A DNATCFG_PRE -p $proto --dport $lport -j DNAT --to-destination $dst"
+                printf '%s\n' "-A DNATCFG_POST -p $proto -d $address --dport $rport -m conntrack --ctstate DNAT --ctorigdstport $lport -j MASQUERADE"
+            done
+        done < "$work/entries$family"
+        echo COMMIT
+    } > "$nat"
+}
+
+fingerprint() {
+    local save=$1 rules
+    rules=$("$save") || return 1
+    printf '%s\n' "$rules" | grep -E '^:DNATCFG_|^-A DNATCFG_|^-A (FORWARD|PREROUTING|POSTROUTING) .* -j DNATCFG_' | md5sum | awk '{print $1}'
+}
+
+clear_legacy() {
+    local cmd=$1 table chain num output
+    for table in nat filter; do
+        if [[ $table == nat ]]; then
+            set -- PREROUTING POSTROUTING
+        else
+            set -- FORWARD
+        fi
+        for chain in "$@"; do
+            while :; do
+                output=$("$cmd" -w -t "$table" -L "$chain" -n --line-numbers) || return 1
+                num=$(awk '/\/\* dnat_rule \*\// {print $1; exit}' <<< "$output")
+                [[ -n $num ]] || break
+                "$cmd" -w -t "$table" -D "$chain" "$num" || return 1
+            done
+        done
+    done
+}
+
+save_cache() {
+    local family=$1 lport host address rport file port keep=" "
+    while read -r lport host address rport; do
+        if [[ ! -f $base/$lport.v$family || $(<"$base/$lport.v$family") != "$host $address" ]]; then
+            if ! printf '%s %s\n' "$host" "$address" > "$work/cache$family" ||
+                ! mv -f "$work/cache$family" "$base/$lport.v$family"; then
+                log "[ERROR] IPv$family 缓存写入失败"
+                return 1
+            fi
+        fi
+        keep+="$lport "
+    done < "$work/entries$family"
+    for file in "$base"/*.v"$family"; do
+        [[ -e $file || -L $file ]] || continue
+        port=${file##*/}
+        port=${port%.v"$family"}
+        [[ $port =~ ^[0-9]+$ ]] || continue
+        if [[ $keep != *" $port "* ]]; then
+            rm -f "$file" || { log "[ERROR] 无法清理缓存 $file"; return 1; }
+        fi
+    done
+}
+
+sync_family() {
+    local family=$1 cmd save restore desired live old_digest old_live snapshot
+    if [[ $family == 4 ]]; then
+        cmd=iptables; save=iptables-save; restore=iptables-restore
+        old_digest=$last_desired4; old_live=$last_live4
+    else
+        cmd=ip6tables; save=ip6tables-save; restore=ip6tables-restore
+        old_digest=$last_desired6; old_live=$last_live6
+    fi
+    desired=$(md5sum "$work/entries$family" | awk '{print $1}')
+    live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
+    if [[ $desired == "$old_digest" && $live == "$old_live" ]]; then
+        save_cache "$family"
+        return $?
+    fi
+    enable_forwarding "$family" || { log "[ERROR] IPv$family 转发初始化失败"; return 1; }
+    build_rules "$family" "$cmd"
+    if ! "$restore" -w --test --noflush < "$work/filter$family" ||
+        ! "$restore" -w --test --noflush < "$work/nat$family"; then
+        log "[ERROR] IPv$family 规则检查失败，保留旧规则"
+        return 1
+    fi
+
+    # 仅保存本服务的 filter 链，NAT 更新失败时回滚它。
+    snapshot=$("$save" -t filter) || { log "[ERROR] 无法备份 IPv$family FORWARD 链"; return 1; }
+    {
+        echo '*filter'
+        echo ':DNATCFG_FWD - [0:0]'
+        grep '^-A DNATCFG_FWD ' <<< "$snapshot" || true
+        echo COMMIT
+    } > "$work/rollback$family"
+    "$restore" -w --noflush < "$work/filter$family" || {
+        log "[ERROR] IPv$family FORWARD 更新失败"
+        return 1
+    }
+    if ! "$restore" -w --noflush < "$work/nat$family"; then
+        log "[ERROR] IPv$family NAT 更新失败，回滚 FORWARD 链"
+        "$restore" -w --noflush < "$work/rollback$family" || log "[CRITICAL] IPv$family FORWARD 回滚失败，请立即检查规则"
+        return 1
+    fi
+    clear_legacy "$cmd" || { log "[ERROR] IPv$family 旧规则清理失败，将重试"; return 1; }
+    save_cache "$family" || return 1
+    live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
+    if [[ $family == 4 ]]; then
+        last_desired4=$desired; last_live4=$live
+    else
+        last_desired6=$desired; last_live6=$live
+    fi
+    log "[INFO] IPv$family 规则同步完成"
+}
+
+cleanup() {
+    [[ -n ${work:-} && -d $work ]] || return 0
+    rm -f "$work/config" "$work/entries4" "$work/entries6" "$work/filter4" "$work/filter6" \
+        "$work/nat4" "$work/nat6" "$work/rollback4" "$work/rollback6" "$work/cache4" "$work/cache6"
+    rmdir "$work" || log "[WARN] 无法删除临时目录 $work"
+    work=
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+
+last_desired4='' last_desired6='' last_live4='' last_live6=''
+while :; do
+    work=$(mktemp -d "$base/.dnat.XXXXXX") || { log "[ERROR] 无法创建临时目录"; exit 1; }
+    if load_config_path && read_config; then
+        if prepare_family 4; then sync_family 4 || true; fi
+        if prepare_family 6; then sync_family 6 || true; fi
+    fi
+    cleanup
     sleep 5
 done
-AAAA
-    chmod +x /usr/local/bin/dnat.sh
-
-    cat > /lib/systemd/system/dnat.service <<EOF
+SERVICE
+    if ! bash -n "$service_tmp" || ! chmod 755 "$service_tmp" || ! mv -f "$service_tmp" /usr/local/bin/dnat.sh; then
+        rm -f "$service_tmp"
+        return 1
+    fi
+    unit_tmp=$(mktemp /lib/systemd/system/.dnat.service.XXXXXX) || return 1
+    cat > "$unit_tmp" <<'UNIT' || { rm -f "$unit_tmp"; return 1; }
 [Unit]
-Description=Dynamic DNAT with ipset
+Description=Dynamic DNAT
+Wants=network-online.target
 After=network-online.target
 
 [Service]
@@ -263,65 +379,141 @@ RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
-EOF
-
-    systemctl daemon-reload
-    systemctl enable dnat > /dev/null 2>&1
-    systemctl restart dnat > /dev/null 2>&1
-    echo -e "${red}服务已刷新并启动，正在监控 /etc/dnat/conf${black}"
+UNIT
+    if ! chmod 644 "$unit_tmp" || ! mv -f "$unit_tmp" /lib/systemd/system/dnat.service; then
+        rm -f "$unit_tmp"
+        return 1
+    fi
+    if ! systemctl daemon-reload || ! systemctl enable dnat || ! systemctl restart dnat ||
+        ! systemctl is-active --quiet dnat; then
+        echo "服务启动失败，请运行 journalctl -u dnat -n 100 查看详情" >&2
+        return 1
+    fi
+    echo -e "${red}服务已启动；规则应用结果请查看 journalctl -u dnat -f${black}"
 }
 
-# 管理端函数
-addDnat(){
-    echo -n "本地端口号:" ;read lport
-    echo -n "远程端口号:" ;read rport
-    echo -n "目标域名/IP:" ;read rhost
+write_config() {
+    local port=$1 entry=${2:-} target tmp
+    target=$(readlink -f "$conf") || return 1
+    tmp=$(mktemp "${target}.XXXXXX") || return 1
+    if ! cp -p "$target" "$tmp" || ! sed -i "/^$port>.*/d" "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [[ -n $entry ]]; then
+        if [[ -n $(tail -c1 "$tmp") ]]; then echo >> "$tmp"; fi
+        if ! printf '%s\n' "$entry" >> "$tmp"; then
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+    if ! mv -f "$tmp" "$target"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
 
-    # 简单格式校验
-    [[ ! $lport =~ ^[0-9]+$ || ! $rport =~ ^[0-9]+$ ]] && echo "端口必须是数字" && return
+valid_input_host() {
+    local host=$1 a b c d part
+    [[ $host == \[*\] ]] && host=${host:1:${#host}-2}
+    if [[ $host == *:* ]]; then
+        [[ $host =~ ^[0-9a-fA-F:.]+$ ]] && getent hosts "$host" >/dev/null 2>&1
+    elif [[ $host =~ ^[0-9.]+$ ]]; then
+        [[ $host =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+        IFS=. read -r a b c d <<< "$host"
+        for part in "$a" "$b" "$c" "$d"; do
+            ((10#$part <= 255)) || return 1
+        done
+    else
+        [[ ${#host} -le 253 && $host =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.?$ && $host != *..* ]]
+    fi
+}
 
-    # 先清除旧配置行
-    sed -i --follow-symlinks "/^$lport>.*/d" $conf
-    # 确保文件末尾有换行并追加
-    [ -n "$(tail -c1 $conf 2>/dev/null)" ] && echo "" >> $conf
-    echo "$lport>$rhost:$rport" >> $conf
-
+addDnat() {
+    local lport rport rhost
+    load_config_path || return 1
+    read -r -p "本地端口号: " lport
+    read -r -p "远程端口号: " rport
+    read -r -p "目标域名/IP: " rhost
+    if [[ ! $lport =~ ^[0-9]{1,5}$ || ! $rport =~ ^[0-9]{1,5}$ ]] ||
+        ((10#$lport < 1 || 10#$lport > 65535 || 10#$rport < 1 || 10#$rport > 65535)) ||
+        ! valid_input_host "$rhost"; then
+        echo "端口或目标无效" >&2
+        return 1
+    fi
+    lport=$((10#$lport))
+    rport=$((10#$rport))
+    write_config "$lport" "$lport>$rhost:$rport" || {
+        echo "保存配置失败" >&2
+        return 1
+    }
     echo "已添加: $lport>$rhost:$rport"
     setupService
 }
 
-rmDnat(){
-    echo -n "要删除的本地端口号:" ;read lport
-    sed -i --follow-symlinks "/^$lport>.*/d" $conf
-    # 顺便清理历史缓存文件
-    rm -f $base/${lport}.v4 $base/${lport}.v6
+rmDnat() {
+    local lport
+    load_config_path || return 1
+    read -r -p "要删除的本地端口号: " lport
+    if [[ ! $lport =~ ^[0-9]{1,5}$ ]] || ((10#$lport < 1 || 10#$lport > 65535)); then
+        echo "端口无效" >&2
+        return 1
+    fi
+    lport=$((10#$lport))
+    write_config "$lport" || { echo "保存配置失败" >&2; return 1; }
+    rm -f "$base/$lport.v4" "$base/$lport.v6" || return 1
     setupService
 }
 
-init_dependency
+setConfigPath() {
+    local path tmp confirm
+    load_config_path || return 1
+    echo "当前配置文件: $conf"
+    read -r -p "配置文件绝对路径（留空恢复 /etc/dnat/conf）: " path
+    [[ -n $path ]] || path=$base/conf
+    if [[ $path != /* || $path == *$'\r'* || ! -f $path || ! -r $path ]]; then
+        echo "请输入已存在且可读取的文件绝对路径: $path" >&2
+        return 1
+    fi
+    if [[ $path -ef $base/config-path || $path -ef $base/service.lock ]]; then
+        echo "不能将服务内部文件作为转发配置: $path" >&2
+        return 1
+    fi
+    echo "切换后将按 $path 更新转发规则；如果文件为空，将清空现有转发。"
+    read -r -p "确认切换？[y/N]: " confirm
+    [[ $confirm == [yY] ]] || { echo "已取消"; return 0; }
+    tmp=$(mktemp "$base/.config-path.XXXXXX") || return 1
+    if ! printf '%s\n' "$path" > "$tmp" || ! mv -f "$tmp" "$base/config-path"; then
+        rm -f "$tmp"
+        echo "保存配置文件路径失败" >&2
+        return 1
+    fi
+    conf=$path
+    if ! setupService; then
+        echo "路径已保存，但服务刷新失败；请检查服务状态并重试。" >&2
+        return 1
+    fi
+    echo "配置文件路径已设置为: $conf"
+}
+
+init_dependency || exit 1
 clear
 echo -e "${red}>>> iptables DNAT 管理脚本 <<<${black}"
-
-select todo in 增加转发规则 删除转发规则 强制刷新服务 查看当前ipset放行名单 查看iptables配置
-do
+echo "当前配置文件: $conf"
+select todo in 增加转发规则 删除转发规则 强制刷新服务 查看iptables配置 设置配置文件路径; do
     case $todo in
-    增加转发规则) addDnat ;;
-    删除转发规则) rmDnat ;;
-    强制刷新服务) setupService && ipset list dnat_whitelist && ipset list dnat_whitelist_v6 ;;
-    查看当前ipset放行名单)
-        echo "--- IPv4 Set ---"; ipset list dnat_whitelist
-        echo "--- IPv6 Set ---"; ipset list dnat_whitelist_v6
-        ;;
-    查看iptables配置)
-        echo "--- IPv4 NAT ---";
-        iptables -t nat -L -n --line-numbers
-        echo "--- IPv4 FORWARD链 ---"
-        iptables -L FORWARD -n --line-numbers
-        echo "--- IPv6 NAT ---";
-        ip6tables -t nat -L -n --line-numbers
-        echo "--- IPv6 FORWARD链 ---"
-        ip6tables -L FORWARD -n --line-numbers
-        ;;
-    *) exit ;;
+        增加转发规则) addDnat ;;
+        删除转发规则) rmDnat ;;
+        强制刷新服务) setupService ;;
+        设置配置文件路径) setConfigPath ;;
+        查看iptables配置)
+            for cmd in iptables ip6tables; do
+                echo "--- $cmd NAT ---"
+                "$cmd" -w -t nat -L -n --line-numbers
+                echo "--- $cmd FORWARD ---"
+                "$cmd" -w -L FORWARD -n --line-numbers
+            done
+            ;;
+        *) exit ;;
     esac
 done

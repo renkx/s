@@ -66,8 +66,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/renkx/s/main/iptablesUtils/n
 bash <(curl -fsSL https://gitee.com/renkx/ss/raw/main/iptablesUtils/natcfg.sh)
 # 卸载
 bash <(curl -fsSL https://raw.githubusercontent.com/renkx/s/main/iptablesUtils/dnat-uninstall.sh)
-## iptables转发配置，创建软连接（创建完成后，执行脚本的时候选择：强制刷新服务，就可以了）
-mkdir -p /etc/dnat && ln -sf ~/ag/conf/default/dnatconf /etc/dnat/conf
+# 上传配置文件后，选择“设置配置文件路径”，输入其绝对路径；留空可恢复默认路径
+# 旧的 /etc/dnat/conf 软链接方式仍然兼容
 # 实时查看日志
 journalctl -u dnat -f
 # 说明：其他用户态（比如 realm、nginx）比 iptables（内核态/NAT）会在转发机上产生 2 条 conntrack 记录（客户端<->转发机，转发机<->落地机）
@@ -75,6 +75,29 @@ journalctl -u dnat -f
 # Nginx 是 worker进程隔离，不会出现一个不行都不行的情况，但只要是用户态的，conntrack消耗都会是内核态的2倍
 # 但是 iptables是内核态，【用户态的重试机制和缓存优化】就压根不会，导致会出问题（AI可查关键词）
 ```
+
+`natcfg.sh` 默认使用 `/etc/dnat/conf`。也可在菜单中选择“设置配置文件路径”，输入已存在、
+可读取的配置文件绝对路径，例如 `/root/ag/conf/default/dnatconf`；路径会被记住，以后直接上传更新该文件即可。
+留空可恢复默认路径，现有软链接仍可使用。切换路径时会确认：空配置会清空现有转发；
+配置文件不存在或无法读取时会保留现有规则并记录错误。建议先上传临时文件再原子重命名，
+避免服务读到上传过程中的不完整内容。菜单中的增加和删除操作也会修改选定的配置文件。
+卸载会删除 `/etc/dnat`，但不会删除该目录外的自定义配置文件。
+
+配置每行格式为 `本地端口>目标域名或IP:目标端口`，例如
+`443>example.com:443` 或 `443>[2001:db8::1]:443`。同时转发 TCP 和 UDP，默认允许所有来源访问这些端口。
+脚本使用独立的 iptables/ip6tables 链和 MASQUERADE，DNS 暂时失败时仅复用相同域名的缓存；
+DNS 正常返回无对应地址族记录时会移除该地址族的规则。没有匹配缓存时会暂停该目标的对应地址族转发；
+旧版无域名信息的缓存不会被复用，因此升级时若 DNS 失败可能暂时中断该目标。
+
+升级前请先备份配置及现有防火墙规则，并确保有控制台等带外登录方式。首次启动会迁移带
+`dnat_rule` 注释的旧规则；现有防火墙、Docker 和云安全组的规则顺序仍可能阻止转发。
+规则按地址族及表分阶段提交，并非跨表原子更新；失败会记录日志并尝试回滚 FORWARD 链。
+修改或删除规则不会清除已有 conntrack 连接，已有连接可能继续使用旧目标直到超时。
+
+启用 IPv6 转发前，脚本会为实际出口上原本启用 RA 的接口设置 `accept_ra=2`，以保持 RA 接收；
+如果 IPv6 转发已开启，则不更改 RA 设置。卸载不会恢复这些内核参数，请按机器网络配置自行检查。
+缓存存放在 `/etc/dnat/`；新版本不再依赖 ipset。可在 Linux 上运行
+`bash iptablesUtils/test_natcfg.sh` 检查配置解析及 DNS 缓存行为。
 
 ##### NextTrace [github](https://github.com/nxtrace/NTrace-core) [github cn](https://github.com/nxtrace/NTrace-core/blob/main/README_zh_CN.md)
 ```shell
