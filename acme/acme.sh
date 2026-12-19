@@ -112,6 +112,18 @@ check_network_env() {
   log "📍 网络定位: $ENV_TIP"
 }
 
+# acme.sh 安装时可能自动创建内置 cron。
+# 如果保留它，会绕过当前脚本的 25 天计时与后置 Hook。
+disable_acme_builtin_cron() {
+  log "正在禁用 acme.sh 内置 cron..."
+  if "$ACME_INS" --uninstall-cronjob; then
+      log "✅ acme.sh 内置 cron 已禁用，当前脚本为唯一续期入口"
+  else
+      log "❌ 禁用 acme.sh 内置 cron 失败，停止执行以避免重复续期"
+      exit 1
+  fi
+}
+
 # 检测证书过期时间
 check_cert_expiry() {
   local cert_path="$1"
@@ -158,7 +170,7 @@ check_cert_expiry() {
   local passed_days=$(( (now_timestamp - start_timestamp) / 86400 ))
   local remaining_days=$(( (expire_timestamp - now_timestamp) / 86400 ))
 
-  # 7. 判断逻辑：已过天数达到阈值则更新
+  # 7. 判断逻辑：证书使用时间达到 25 天后强制更新
   if [ "$passed_days" -ge "$renew_limit" ]; then
     log "📅 证书已使用 $passed_days 天 (剩余 $remaining_days 天)，准备更新 (阈值: $renew_limit 天已到)"
     return 0 # 需要更新
@@ -171,6 +183,7 @@ check_cert_expiry() {
 # 生成并安装证书
 gen_install_cert() {
   local any_success=0
+  local any_failure=0
   # 从配置文件读取 RENEW_AFTER_DAYS，若无则默认为 25
   local renew_limit="${RENEW_AFTER_DAYS:-${RENEW_BEFORE_DAYS:-25}}"
 
@@ -217,6 +230,7 @@ gen_install_cert() {
 
             if [ -z "$TOKEN" ] || [ -z "$ACCOUNT_ID" ] || [ -z "$ZONE_ID" ]; then
               log "⚠️ 跳过 $domain：CF 参数不完整"
+              any_failure=1
               continue
             fi
             export CF_Token="$TOKEN" CF_Account_ID="$ACCOUNT_ID" CF_Zone_ID="$ZONE_ID"
@@ -228,6 +242,7 @@ gen_install_cert() {
 
             if [ -z "$KEY" ] || [ -z "$SECRET" ]; then
               log "⚠️ 跳过 $domain：Aliyun 参数不完整"
+              any_failure=1
               continue
             fi
             export Ali_Key="$KEY" Ali_Secret="$SECRET"
@@ -235,6 +250,7 @@ gen_install_cert() {
             ;;
           *)
             log "❌ 未知 DNS provider: $provider"
+            any_failure=1
             continue
             ;;
         esac
@@ -247,15 +263,17 @@ gen_install_cert() {
                 any_success=1  # 只有这里真正成功了，才会把状态置为 1
             else
                 log "❌ 证书安装失败: $domain"
+                any_failure=1
             fi
         else
             log "❌ 申请证书失败: $domain"
+            any_failure=1
         fi
     fi
   done
 
   # 后置命令执行逻辑
-  if [ "$any_success" -eq 1 ] && [ "${#POST_HOOK_COMMANDS[@]}" -gt 0 ]; then
+  if [ "$any_success" -eq 1 ] && [ "$any_failure" -eq 0 ] && [ "${#POST_HOOK_COMMANDS[@]}" -gt 0 ]; then
     log "👉 执行证书后置命令"
     for cmd in "${POST_HOOK_COMMANDS[@]}"; do
       log "➡️ $cmd"
@@ -263,6 +281,8 @@ gen_install_cert() {
         log "⚠️ 后置命令执行失败: $cmd"
       fi
     done
+  elif [ "$any_failure" -eq 1 ]; then
+    log "⚠️ 本轮有证书更新失败，跳过所有后置命令"
   fi
 }
 
@@ -471,6 +491,7 @@ fi
 # 使用letsencrypt为默认服务 zerossl的网络有时候不通
 # ${ACME_INS} --register-account -m m@renkx.com --server zerossl && ${ACME_INS} --set-default-ca --server zerossl
 "$ACME_INS" --set-default-ca --server letsencrypt
+disable_acme_builtin_cron
 
 generate_acme
 set_cronjob
