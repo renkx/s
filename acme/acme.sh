@@ -301,6 +301,7 @@ set_cronjob() {
   local rand_hour=$(( seed % 6 ))
 
   local cmd_part="bash \"$RUNNER\" \"$CONF_FILE\""
+  local legacy_cmd_part="bash $RUNNER $CONF_FILE"
   local cron_time="$rand_min $rand_hour * * *"
   local full_entry="$cron_time $cmd_part > /dev/null 2>&1"
 
@@ -308,21 +309,39 @@ set_cronjob() {
   local current_cron
   current_cron="$(crontab -l 2>/dev/null || true)"
 
-  # 幂等检查：完全一致则跳过
-  if echo "$current_cron" | grep -qF "$full_entry"; then
-    log "ℹ️ 任务 [$CONF_FILE] 已在 $cron_time 运行，无需更新"
-    return 0
+  local new_cron
+  local found=0
+
+  if printf '%s\n' "$current_cron" | grep -qF -e "$cmd_part" -e "$legacy_cmd_part"; then
+    found=1
   fi
 
-  local new_cron
-  if echo "$current_cron" | grep -qF "$cmd_part"; then
-    # 使用 awk 进行精确匹配替换
-    new_cron=$(export SEARCH="$cmd_part" REPLACE="$full_entry"; \
-                   echo "$current_cron" | awk '{ if (index($0, ENVIRON["SEARCH"]) > 0) print ENVIRON["REPLACE"]; else print $0 }')
-    log "🔄 任务 [$CONF_FILE] 配置已原位更新"
+  new_cron=$(
+    export NEW_ENTRY="$full_entry" RUNNER="$RUNNER" CONF_FILE="$CONF_FILE"
+    printf '%s\n' "$current_cron" |
+      awk '
+        {
+          line=$0
+          is_ours=(index(line, "bash \"" ENVIRON["RUNNER"] "\" \"" ENVIRON["CONF_FILE"] "\"") > 0 ||
+                   index(line, "bash " ENVIRON["RUNNER"] " " ENVIRON["CONF_FILE"]) > 0)
+          if (is_ours) {
+            if (!found) {
+              print ENVIRON["NEW_ENTRY"]
+              found=1
+            }
+            next
+          }
+          print line
+        }
+        END {
+          if (!found) print ENVIRON["NEW_ENTRY"]
+        }
+      '
+  )
+
+  if [ "$found" -eq 1 ]; then
+    log "🔄 任务 [$CONF_FILE] 已清理重复项并保留唯一一条"
   else
-    # 使用 printf 确保换行符干净，避免 echo 产生的兼容性问题
-    new_cron=$(printf "%s\n%s" "$current_cron" "$full_entry")
     log "✅ 任务 [$CONF_FILE] 已新增至末尾"
   fi
 
