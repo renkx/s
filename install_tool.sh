@@ -129,6 +129,28 @@ fi
 
 setup_apt_lock_wrapper
 
+# 确保 sudo 命令可用，部分最小化 Debian/Ubuntu 镜像不会预装 sudo
+ensure_sudo_command() {
+  if command -v sudo >/dev/null 2>&1; then
+      return 0
+  fi
+
+  if ! command -v apt-get >/dev/null 2>&1; then
+      echo_error "当前系统缺少 apt-get，无法安装 sudo"
+      return 1
+  fi
+
+  echo_info "检测到 sudo 未安装，正在安装 sudo..."
+  if ! apt-get install -y sudo; then
+      echo_error "sudo 安装失败"
+      return 1
+  fi
+
+  echo_ok "sudo 安装完成"
+}
+
+ensure_sudo_command
+
 # 获取系统相关参数
 if [ ! -r /etc/os-release ]; then
   echo_error "无法读取 /etc/os-release，无法识别操作系统"
