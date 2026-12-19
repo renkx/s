@@ -1,20 +1,23 @@
 #!/bin/bash
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin
 export PATH
-set -e
+set -Eeuo pipefail
 
 # 获取绝对路径，确保 cron 执行时逻辑一致
 HOME_DIR="${HOME:-/root}"
 # 将 CONF_FILE 转为绝对路径
-CONF_FILE=$(realpath "$1" 2>/dev/null || echo "$1")
+CONF_FILE="${1:-}"
+if [ -n "$CONF_FILE" ]; then
+  CONF_FILE=$(realpath "$CONF_FILE" 2>/dev/null || printf '%s' "$CONF_FILE")
+fi
 # 判断是否是手动强制执行 (crontab 任务不会带这个参数)
 FORCE_RENEW=0
-[[ "$2" == "--force" ]] && FORCE_RENEW=1
-# 证书默认已用天数阈值 25天（cf系统默认是30天更新，而ali是默认60天，我们要比默认的要更早更新）
-RENEW_BEFORE_DAYS=25
+[[ "${2:-}" == "--force" ]] && FORCE_RENEW=1
+# 证书强制更新间隔：每 25 天更新一次
+RENEW_AFTER_DAYS=25
 
 # 加锁，保证唯一执行
-LOCK_FILE="/tmp/acme_install_cert.lock"
+LOCK_FILE="/run/lock/acme_install_cert.lock"
 exec 200>"$LOCK_FILE"
 if ! flock -n 200; then
     echo "❌ 脚本已经在运行中，退出"
@@ -85,7 +88,7 @@ check_network_env() {
   # --connect-timeout 2: 尝试建立连接的最长等待时间
   # -m 4: 整个请求（包括下载数据）的总限时
   local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null)
+  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
 
   if [ "$check_code" = "204" ]; then
     ENV_TIP="🌍 海外 (Global)"
@@ -94,7 +97,7 @@ check_network_env() {
     # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
     # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
     local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null)
+    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
 
     if [ "$cn_code" = "200" ]; then
       ENV_TIP="🇨🇳 国内 (Mainland China)"
@@ -168,8 +171,8 @@ check_cert_expiry() {
 # 生成并安装证书
 gen_install_cert() {
   local any_success=0
-  # 从配置文件读取 RENEW_BEFORE_DAYS，若无则默认为 25
-  local renew_limit="${RENEW_BEFORE_DAYS:-25}"
+  # 从配置文件读取 RENEW_AFTER_DAYS，若无则默认为 25
+  local renew_limit="${RENEW_AFTER_DAYS:-${RENEW_BEFORE_DAYS:-25}}"
 
   for item in "${CERT_ITEMS[@]}"; do
     IFS='|' read -r domain provider key_file fullchain_file VALUE1 VALUE2 VALUE3 <<< "$item"
@@ -277,7 +280,7 @@ set_cronjob() {
   # 比如限制在凌晨 0-5 点之间随机
   local rand_hour=$(( seed % 6 ))
 
-  local cmd_part="bash $RUNNER $CONF_FILE"
+  local cmd_part="bash \"$RUNNER\" \"$CONF_FILE\""
   local cron_time="$rand_min $rand_hour * * *"
   local full_entry="$cron_time $cmd_part > /dev/null 2>&1"
 
@@ -309,17 +312,19 @@ set_cronjob() {
 
 # 生成本地可执行脚本
 generate_acme() {
-  cat > "$RUNNER" <<'EOF'
+  local runner_tmp
+  runner_tmp=$(mktemp)
+
+  cat > "$runner_tmp" <<'EOF'
 #!/usr/bin/env bash
-# 增加 set -u，如果变量没定义就报错，方便我们定位
-set -u
+set -Eeuo pipefail
 
 # 加上这行，确保 cron 自动执行时能认得 curl 等命令
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin
 export PATH
 
 # 接收配置文件路径参数
-CONF_FILE="$1"
+CONF_FILE="${1:-}"
 if [ -z "$CONF_FILE" ] || [ ! -f "$CONF_FILE" ]; then
     echo "❌ 配置文件不存在: $CONF_FILE"
     exit 1
@@ -336,7 +341,7 @@ check_network_env() {
   # --connect-timeout 2: 尝试建立连接的最长等待时间
   # -m 4: 整个请求（包括下载数据）的总限时
   local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null)
+  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
 
   if [ "$check_code" = "204" ]; then
     ENV_TIP="🌍 海外 (Global)"
@@ -345,7 +350,7 @@ check_network_env() {
     # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
     # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
     local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null)
+    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
 
     if [ "$cn_code" = "200" ]; then
       ENV_TIP="🇨🇳 国内 (Mainland China)"
@@ -368,6 +373,7 @@ CURL_OPTS=(
   --silent
   --show-error
   --location
+  --fail
   --connect-timeout 6
   --max-time 30
   --retry 2
@@ -376,42 +382,40 @@ CURL_OPTS=(
 
 GITHUB_URL="https://raw.githubusercontent.com/renkx/s/main/acme/acme.sh"
 GITEE_URL="https://gitee.com/renkx/ss/raw/main/acme/acme.sh"
+DOWNLOAD_TMP=$(mktemp)
+trap 'rm -f "$DOWNLOAD_TMP"' EXIT
 
 if [[ "$IsGlobal" == "1" ]]; then
   echo "🌍 检测到海外环境，优先使用 GitHub 源：$GITHUB_URL"
   # 尝试读取 GitHub，如果失败则自动切换到 Gitee
-  if curl "${CURL_OPTS[@]}" "$GITHUB_URL" > /tmp/dynamic_acme.sh 2>/tmp/acme_curl_err.log; then
+  if curl "${CURL_OPTS[@]}" "$GITHUB_URL" > "$DOWNLOAD_TMP"; then
     echo "🚀 GitHub 源下载成功"
   else
-    echo "⚠️ GitHub 连接超时或失败，错误日志如下："
-    cat /tmp/acme_curl_err.log
-    rm -f /tmp/acme_curl_err.log
+    echo "⚠️ GitHub 连接超时或失败"
     echo "🔄 正在尝试切换到 Gitee 备用源：$GITEE_URL"
-    if ! curl "${CURL_OPTS[@]}" "$GITEE_URL" > /tmp/dynamic_acme.sh; then
+    if ! curl "${CURL_OPTS[@]}" "$GITEE_URL" > "$DOWNLOAD_TMP"; then
       echo "❌ 所有更新源均不可用，执行失败"
       exit 1
     fi
   fi
 else
   echo "🇨🇳 检测到国内环境，使用 Gitee 源：$GITEE_URL"
-  if ! curl "${CURL_OPTS[@]}" "$GITEE_URL" > /tmp/dynamic_acme.sh; then
+  if ! curl "${CURL_OPTS[@]}" "$GITEE_URL" > "$DOWNLOAD_TMP"; then
     echo "❌ Gitee 源下载失败"
     exit 1
   fi
 fi
 
 # 直接执行下载好的临时脚本
-if ! bash /tmp/dynamic_acme.sh "$@"; then
+if ! bash "$DOWNLOAD_TMP" "$@"; then
   echo "❌ 更新脚本执行失败"
-  rm -f /tmp/dynamic_acme.sh
   exit 1
 fi
-rm -f /tmp/dynamic_acme.sh
-rm -f /tmp/acme_curl_err.log
 
 EOF
 
-  chmod +x "$RUNNER"
+  install -m 0755 "$runner_tmp" "$RUNNER"
+  rm -f "$runner_tmp"
   log "✅ 已生成 cron 脚本: $RUNNER"
 }
 
@@ -420,36 +424,36 @@ if [ ! -f "$ACME_INS" ]; then
 
   check_network_env
 
-  CURL_INSTALL_OPTS=(--silent --show-error --location --connect-timeout 6 --max-time 30 --retry 2)
+  CURL_INSTALL_OPTS=(--fail --silent --show-error --location --connect-timeout 6 --max-time 30 --retry 2)
+  INSTALL_TMP=$(mktemp)
+  GIT_TMP=$(mktemp -d)
+  trap 'rm -f "$INSTALL_TMP"; rm -rf -- "$GIT_TMP"; exec 200>&-; rm -f "$LOCK_FILE"' EXIT
+
+  install_ok=0
 
   if [[ "$IsGlobal" == "1" ]]; then
       log "✅ 尝试从 GitHub 下载官方安装脚本..."
-      if curl "${CURL_INSTALL_OPTS[@]}" "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh" > /tmp/acme_installer.sh; then
-          sh /tmp/acme_installer.sh --install-online -m m@renkx.com
-          rm -f /tmp/acme_installer.sh
-      else
-          log "⚠️ GitHub 下载官方脚本超时，自动降级为国内方案..."
-          IsGlobal=0
+      if curl "${CURL_INSTALL_OPTS[@]}" "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh" > "$INSTALL_TMP"; then
+          if sh "$INSTALL_TMP" --install-online -m m@renkx.com; then
+              install_ok=1
+          fi
       fi
   fi
 
-  if [[ "$IsGlobal" == "0" ]]; then
-      if command -v git >/dev/null 2>&1; then
-          log "⚠️ 采用官方推荐国内 Git 方案"
-          rm -rf /tmp/acme_git_src
-          if git clone --depth 1 https://gitee.com/neilpang/acme.sh.git /tmp/acme_git_src; then
-              cd /tmp/acme_git_src
-              ./acme.sh --install -m m@renkx.com
-              cd - > /dev/null
-              rm -rf /tmp/acme_git_src
+  if [ "$install_ok" -eq 0 ] && command -v git >/dev/null 2>&1; then
+      log "⚠️ 尝试官方推荐国内 Git 方案..."
+      if git clone --depth 1 https://gitee.com/neilpang/acme.sh.git "$GIT_TMP/acme.sh"; then
+          if (cd "$GIT_TMP/acme.sh" && ./acme.sh --install -m m@renkx.com); then
+              install_ok=1
           fi
-      else
-          log "⚠️ 未发现 git，采用 Gitee Curl 落地文件方案"
-          if curl "${CURL_INSTALL_OPTS[@]}" "https://gitee.com/neilpang/acme.sh/raw/master/acme.sh" > /tmp/acme_installer.sh; then
-              sh /tmp/acme_installer.sh --install-online -m m@renkx.com
-              rm -f /tmp/acme_installer.sh
-          else
-              log "❌ 从 Gitee 下载官方脚本也失败了"
+      fi
+  fi
+
+  if [ "$install_ok" -eq 0 ]; then
+      log "⚠️ 尝试 Gitee Curl 落地文件方案..."
+      if curl "${CURL_INSTALL_OPTS[@]}" "https://gitee.com/neilpang/acme.sh/raw/master/acme.sh" > "$INSTALL_TMP"; then
+          if sh "$INSTALL_TMP" --install-online -m m@renkx.com; then
+              install_ok=1
           fi
       fi
   fi

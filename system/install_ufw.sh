@@ -172,6 +172,165 @@ EOF
 EOF
 }
 
+install_port_monitor() {
+  PORT_HELPER_CHANGED=0
+  PORT_SERVICE_CHANGED=0
+  PORT_TIMER_CHANGED=0
+
+  write_with_diff /usr/local/sbin/ufw-port-sync.sh 0755 PORT_HELPER_CHANGED <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+get_current_ssh_port() {
+  local port
+  port=$(ss -tlnp 2>/dev/null | grep sshd | awk '{print $4}' | grep -oE '[0-9]+$' | head -n1) || port=""
+  echo "${port:-22}"
+}
+
+current_port=$(get_current_ssh_port)
+
+desired_ports=$( {
+  echo "$current_port/tcp"
+  ss -tunlpH 2>/dev/null |
+    awk '$1 ~ /^(tcp|udp)$/ && $5 !~ /127\.0\.0\.1/ && $5 !~ /::1/ {print $1 "\t" $5}' |
+    while read -r proto addr; do
+      port=$(printf '%s' "$addr" | grep -oE '[0-9]+$') || port=""
+      [ -n "$port" ] && echo "$port/$proto"
+    done
+} | sort -u)
+
+current_all_ports=$(
+  ufw status numbered 2>/dev/null |
+    awk '
+      {
+        for (i=1; i<=NF; i++) {
+          if ($i ~ /^[0-9]+\/(tcp|udp)$/) {
+            print $i
+            break
+          }
+        }
+      }
+    ' | sort -u
+) || current_all_ports=""
+
+current_managed_ports=$(
+  ufw status numbered 2>/dev/null |
+    awk '
+      {
+        line=$0
+        if (index(line, "# SSH (Auto-sync)") ||
+            index(line, "# Auto-sync tcp") ||
+            index(line, "# Auto-sync udp")) {
+          for (i=1; i<=NF; i++) {
+            if ($i ~ /^[0-9]+\/(tcp|udp)$/) {
+              print $i
+              break
+            }
+          }
+        }
+      }
+    ' | sort -u
+) || current_managed_ports=""
+
+missing_ports=$(comm -23 \
+  <(printf '%s\n' "$desired_ports") \
+  <(printf '%s\n' "$current_all_ports")) || missing_ports=""
+
+stale_managed_ports=$(comm -23 \
+  <(printf '%s\n' "$current_managed_ports") \
+  <(printf '%s\n' "$desired_ports")) || stale_managed_ports=""
+
+if [ -z "$missing_ports" ] && [ -z "$stale_managed_ports" ]; then
+  echo "[INFO] UFW 自动端口规则未变化"
+  ufw --force enable >/dev/null
+  exit 0
+fi
+
+managed_numbers=$(
+  ufw status numbered 2>/dev/null |
+    awk -v stale_ports="$stale_managed_ports" '
+      BEGIN {
+        stale_count=split(stale_ports, stale_list, "\n")
+        for (i=1; i<=stale_count; i++) stale[stale_list[i]]=1
+      }
+      {
+        line=$0
+        if (index(line, "# SSH (Auto-sync)") ||
+            index(line, "# Auto-sync tcp") ||
+            index(line, "# Auto-sync udp")) {
+          for (i=1; i<=NF; i++) {
+            if ($i ~ /^[0-9]+\/(tcp|udp)$/ && ($i in stale)) {
+              number=$2
+              sub(/\]$/, "", number)
+              print number
+              break
+            }
+          }
+        }
+      }
+    ' | sort -rn
+) || managed_numbers=""
+
+while read -r number; do
+  [ -n "$number" ] || continue
+  ufw --force delete "$number" >/dev/null
+done <<< "$managed_numbers"
+
+while read -r rule; do
+  [ -n "$rule" ] || continue
+  proto=${rule##*/}
+  port=${rule%/*}
+  if [ "$port" = "$current_port" ] && [ "$proto" = "tcp" ]; then
+      ufw allow "$rule" comment "SSH (Auto-sync)" >/dev/null
+  else
+      ufw allow "$rule" comment "Auto-sync $proto" >/dev/null
+  fi
+done <<< "$missing_ports"
+
+ufw --force enable >/dev/null
+echo "[OK] UFW 自动端口规则已同步"
+EOF
+
+  write_with_diff /etc/systemd/system/ufw-port-sync.service 0644 PORT_SERVICE_CHANGED <<'EOF'
+[Unit]
+Description=Synchronize UFW rules with listening ports
+After=network.target ufw.service
+ConditionPathExists=/usr/sbin/ufw
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ufw-port-sync.sh
+EOF
+
+  write_with_diff /etc/systemd/system/ufw-port-sync.timer 0644 PORT_TIMER_CHANGED <<'EOF'
+[Unit]
+Description=Periodically synchronize UFW listening ports
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=5s
+AccuracySec=1s
+Unit=ufw-port-sync.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  if [ "$PORT_SERVICE_CHANGED" -eq 1 ] || [ "$PORT_TIMER_CHANGED" -eq 1 ]; then
+      systemctl daemon-reload
+  fi
+
+  if [ "$PORT_TIMER_CHANGED" -eq 1 ]; then
+      systemctl enable ufw-port-sync.timer
+      systemctl restart ufw-port-sync.timer
+  else
+      systemctl enable --now ufw-port-sync.timer
+  fi
+  if [ "$PORT_HELPER_CHANGED" -eq 1 ] || [ "$PORT_SERVICE_CHANGED" -eq 1 ]; then
+      systemctl restart ufw-port-sync.service
+  fi
+}
+
 # --- 核心同步与维护逻辑 ---
 sync_all() {
   FAIL2BAN_CHANGED=0
@@ -209,43 +368,10 @@ sync_all() {
   ufw --force default deny incoming > /dev/null
   ufw --force default allow outgoing > /dev/null
 
-  # --- SSH 端口放行 ---
-  # 开启必要端口：SSH
-  local current_port
-  current_port=$(get_current_ssh_port)
-  echo_info "获取 SSH 当前端口: $current_port ..."
-  ufw allow "$current_port/tcp" comment 'SSH (Auto-sync)' > /dev/null
+  install_port_monitor
 
-  # --- 动态扫描并同步公网端口 ---
-  # [理解] 核心优化：利用 ss 扫描，并通过 sort -u 去重，解决 Nginx 多进程导致的重复输出问题
-  echo_info "开始扫描系统活跃端口并同步 UFW..."
-
-  # [优化] 更加稳健的扫描逻辑
-  # 1. awk 提取协议和本地地址列
-  # 2. 排除所有包含 127.0.0.1 或 ::1 的行
-  # 3. 使用 grep -oE '[0-9]+$' 仅提取行尾的端口数字
-  # 4. 最后 sort -u 彻底去重
-  port_list=$(ss -tunlp | grep -E 'LISTEN|UNCONN' | grep -vE '127\.0\.0\.1|::1' | awk '{print $1, $5}' | while read -r proto addr; do
-    port=$(echo "$addr" | grep -oE '[0-9]+$')
-    echo "$port $proto"
-  done | sort -u) || port_list=""
-
-  while read -r port proto; do
-    [ -z "$port" ] && continue
-
-    # 跳过已显式处理的 SSH 端口
-    if [ "$port" == "$current_port" ] && [ "$proto" == "tcp" ]; then continue; fi
-
-    # [原有注释] 不指定 /tcp，同时开启 443/tcp 和 443/udp
-    # [理解] 这里根据真实协议动态放行，完美支持 HTTP/3 (UDP 443)
-    echo -e "  \033[34m+ 发现活跃服务:\033[0m \033[1m$port\033[0m ($proto)"
-    ufw allow "$port/$proto" comment "Auto-sync $proto" > /dev/null
-  done <<< "$port_list"
-
-  # --- 激活防火墙 ---
-  # [原有注释] 激活 UFW 并强制应用
-  # [理解] reset 之后必须重新 enable 才能使内核开始拦截并实现开机自启
-  echo "y" | ufw enable > /dev/null
+  echo_info "正在同步当前监听端口..."
+  /usr/local/sbin/ufw-port-sync.sh
 
   echo_info "正在同步 Fail2ban 配置..."
 
