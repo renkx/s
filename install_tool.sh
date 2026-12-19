@@ -20,22 +20,23 @@ OK="${Green}[OK]${Font}"
 Error="${Red}[错误]${Font}"
 
 echo_info() {
-  # shellcheck disable=SC2145
-  echo -e "${Info} ${GreenBG} $@ ${Font}"
+  printf '%b %b %s %b\n' "$Info" "$GreenBG" "$*" "$Font"
 }
 
 echo_ok() {
-  # shellcheck disable=SC2145
-  echo -e "${OK} ${GreenBG} $@ ${Font}"
+  printf '%b %b %s %b\n' "$OK" "$GreenBG" "$*" "$Font"
 }
 
 echo_error() {
-  # shellcheck disable=SC2145
-  echo -e "${Error} ${RedBG} $@ ${Font}" >&2
+  printf '%b %b %s %b\n' "$Error" "$RedBG" "$*" "$Font" >&2
 }
 
 run_step() {
-  local cmd=$1
+  local cmd=${1:-}
+  if [ -z "$cmd" ]; then
+      echo_error "缺少要执行的函数"
+      return 1
+  fi
   shift
   echo "------------------------------------------------------"
   echo_info "正在执行: $cmd $*"
@@ -54,7 +55,20 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 # 获取系统相关参数
+if [ ! -r /etc/os-release ]; then
+  echo_error "无法读取 /etc/os-release，无法识别操作系统"
+  exit 1
+fi
 source '/etc/os-release'
+
+OS_ID="${ID:-}"
+OS_ID_LIKE="${ID_LIKE:-}"
+if [[ "$OS_ID" != "debian" && "$OS_ID" != "ubuntu" &&
+      " $OS_ID_LIKE " != *" debian "* &&
+      " $OS_ID_LIKE " != *" ubuntu "* ]]; then
+  echo_error "此脚本仅支持 Debian/Ubuntu 系统，当前系统: ${PRETTY_NAME:-$OS_ID}"
+  exit 1
+fi
 
 # 从VERSION中提取发行版系统的英文名称，为了在debian/ubuntu下添加相对应的Nginx apt源
 VERSION=$(echo "${VERSION}" | awk -F "[()]" '{print $2}')
@@ -71,7 +85,7 @@ check_network_env() {
   # --connect-timeout 2: 尝试建立连接的最长等待时间
   # -m 4: 整个请求（包括下载数据）的总限时
   local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
+  check_code=$(curl -sL --proto '=https' --tlsv1.2 --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
 
   if [ "$check_code" = "204" ]; then
     ENV_TIP="🌍 海外 (Global)"
@@ -80,7 +94,7 @@ check_network_env() {
     # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
     # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
     local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
+    cn_code=$(curl -sL --proto '=https' --tlsv1.2 --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
 
     if [ "$cn_code" = "200" ]; then
       ENV_TIP="🇨🇳 国内 (Mainland China)"
@@ -97,8 +111,17 @@ check_network_env() {
 
 # 远程脚本执行函数
 remote_execute() {
-    local file_path=$1
+    local file_path=${1:-}
+    if [ -z "$file_path" ]; then
+        echo_error "缺少远程脚本路径"
+        return 1
+    fi
     shift # 移除 file_path，剩下的就是传给脚本的参数
+
+    if [[ "$file_path" == *".."* || "$file_path" == /* ]]; then
+        echo_error "远程脚本路径非法: ${file_path}"
+        return 1
+    fi
 
     # 检查网络
     check_network_env
@@ -108,28 +131,51 @@ remote_execute() {
 
     echo_info "正在获取脚本: ${file_path} ..."
 
-    # 下载失败时必须立即返回，避免把错误页或空内容交给 bash 执行
-    local script_content
-    if ! script_content=$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "${base_url}/${file_path}"); then
+    local temp_file
+    temp_file=$(mktemp "${TMPDIR:-/tmp}/install_tool.XXXXXX") || {
+        echo_error "无法创建临时文件"
+        return 1
+    }
+
+    if ! curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+        --connect-timeout 10 --max-time 120 \
+        -o "$temp_file" "${base_url}/${file_path}"; then
+        rm -f "$temp_file"
         echo_error "脚本下载失败，请检查网络连接。"
         return 1
     fi
 
-    if [ -z "$script_content" ]; then
+    if [ ! -s "$temp_file" ]; then
+        rm -f "$temp_file"
         echo_error "脚本下载内容为空: ${file_path}"
         return 1
     fi
 
-    # 将当前的参数列表 "$@" 传递给 bash 执行的脚本
-    bash <(printf '%s\n' "$script_content") "$@"
+    if ! bash -n "$temp_file"; then
+        rm -f "$temp_file"
+        echo_error "远程脚本语法检查失败: ${file_path}"
+        return 1
+    fi
+
+    bash "$temp_file" "$@"
+    local status=$?
+    rm -f "$temp_file"
+    return "$status"
 }
 
 # 更新 nameserver
 update_nameserver() {
   check_network_env
 
-  chattr -i /etc/resolv.conf
-  echo_ok "chattr -i /etc/resolv.conf 解锁"
+  if ! command -v chattr >/dev/null 2>&1; then
+      echo_error "当前系统缺少 chattr，无法安全更新并锁定 resolv.conf"
+      return 1
+  fi
+
+  if ! chattr -i /etc/resolv.conf 2>/dev/null; then
+      echo_error "无法解锁 /etc/resolv.conf"
+      return 1
+  fi
 
   # 锁定DNS解析（第一个异常会请求第二个，为了防止docker容器还没启动。比如warp就会出问题）
   local dns_server="8.8.8.8"
@@ -139,19 +185,32 @@ update_nameserver() {
 nameserver 127.0.0.1
 nameserver $dns_server
 EOF
-    chattr +i /etc/resolv.conf
-    echo_ok "DNS 已更新为 $dns_server 并加锁"
+    if chattr +i /etc/resolv.conf 2>/dev/null; then
+        echo_ok "DNS 已更新为 $dns_server 并加锁"
+    else
+        echo_error "DNS 已更新，但无法锁定 /etc/resolv.conf"
+        return 1
+    fi
 }
 
 # 移除云厂商软件
 remove_cloud_pkg() {
+  if ! command -v dpkg-query >/dev/null 2>&1 || ! command -v apt-get >/dev/null 2>&1; then
+      echo_error "当前系统缺少 dpkg 或 apt-get"
+      return 1
+  fi
+
   # 清理云厂商组件 (qemu-guest-agent 等)
-  # 存在才删，不浪费性能
   local CLOUD_PACKS="qemu-guest-agent cloud-init"
   for pkg in $CLOUD_PACKS; do
-      if dpkg -l | grep -q "$pkg"; then
+      if dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null | grep -q '^ii'; then
           echo_info "检测到残留组件: $pkg，正在彻底卸载..."
-          apt-get purge -y "$pkg"
+          if ! apt-get purge -y "$pkg"; then
+              echo_error "卸载组件失败: $pkg"
+              return 1
+          fi
+      else
+          echo_info "未检测到已安装组件: $pkg"
       fi
   done
 }
@@ -161,68 +220,77 @@ clean_system_rubbish() {
   echo_info "开始系统保养与深度清理..."
   export DEBIAN_FRONTEND=noninteractive
 
-  # 清理残余配置文件 (rc状态)
-  # 只要系统在运行，就可能产生 rc 状态的残留
-  local RC_LIST
-  RC_LIST=$(dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\n' 2>/dev/null | awk '$1 == "rc" {print $2}')
-  if [ -n "$RC_LIST" ]; then
-      echo_info "清理残余配置文件..."
-      printf '%s\n' "$RC_LIST" | xargs -r apt-get -y purge
+  local apt_available=false
+  if command -v dpkg-query >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && command -v xargs >/dev/null 2>&1; then
+      apt_available=true
+
+      # 清理残余配置文件 (rc状态)
+      local RC_LIST
+      RC_LIST=$(dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\n' 2>/dev/null | awk '$1 == "rc" {print $2}')
+      if [ -n "$RC_LIST" ]; then
+          echo_info "清理残余配置文件..."
+          printf '%s\n' "$RC_LIST" | xargs -r apt-get -y purge || echo_error "残余配置文件清理失败"
+      fi
+
+      # 基础包管理清理 (保留 clean，清理下载缓存)
+      echo_info "清理冗余软件包及缓存..."
+      apt-get autoremove --purge -y || echo_error "apt autoremove 执行失败"
+      apt-get autoclean -y || echo_error "apt autoclean 执行失败"
+      apt-get clean -y || echo_error "apt clean 执行失败"
+  else
+      echo_info "未检测到完整的 Debian/APT 工具，跳过软件包清理"
   fi
 
-  # 基础包管理清理 (保留 clean，清理下载缓存)
-  echo_info "清理冗余软件包及缓存..."
-  apt-get autoremove --purge -y
-  apt-get autoclean -y
-  apt-get clean -y
-
   # 日志清理
-  # 日常维护建议保留 7 天， size 限制在 100M
-  echo_info "压缩并清理系统日志..."
-  journalctl --rotate
-  journalctl --vacuum-size=100M
-  journalctl --vacuum-time=7d
+  if command -v journalctl >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
+      # 日常维护建议保留 7 天， size 限制在 100M
+      echo_info "压缩并清理系统日志..."
+      journalctl --rotate || echo_error "journal 日志轮转失败"
+      journalctl --vacuum-size=100M || echo_error "journal 日志大小清理失败"
+      journalctl --vacuum-time=7d || echo_error "journal 日志时间清理失败"
+  else
+      echo_info "未检测到可用的 systemd journal，跳过系统日志清理"
+  fi
 
   # 临时文件清理 (只删 24 小时前的普通文件，更安全)
-  echo_info "清理 24 小时前的临时文件..."
-  find /tmp /var/tmp -xdev -mindepth 1 -type f -mtime +1 -delete 2>/dev/null
+  if command -v find >/dev/null 2>&1; then
+      echo_info "清理 24 小时前的临时文件..."
+      find /tmp /var/tmp -xdev -mindepth 1 -type f -mtime +1 -delete 2>/dev/null
+  fi
 
   # 安全清理 APT 列表缓存
-  # 直接删除 /var/lib/apt/lists/ 下的文件是清理索引最彻底且安全的方法
-  # 下次执行 apt update 会自动重新下载最干净的索引
-  echo_info "深度清理 APT 索引缓存..."
-  find /var/lib/apt/lists/ -type f -delete
+  if [[ "$apt_available" == true && -d /var/lib/apt/lists ]]; then
+      echo_info "深度清理 APT 索引缓存..."
+      find /var/lib/apt/lists/ -type f -delete || echo_error "APT 索引缓存清理失败"
+  fi
 
   # 只清理超过 7 天的 Docker 构建缓存，不删除容器、镜像或卷
-  if command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker; then
+  if command -v docker >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet docker; then
       echo_info "检测到 Docker 运行中，清理旧构建缓存..."
-      docker builder prune -f --filter until=168h
+      docker builder prune -f --filter until=168h || echo_error "Docker 构建缓存清理失败"
   fi
 
   echo_info "系统清理完成！"
-  echo_info "提示：APT 索引已清理，下次安装软件前请执行 apt update"
+  if [[ "$apt_available" == true ]]; then
+      echo_info "提示：APT 索引已清理，下次安装软件前请执行 apt update"
+  fi
 }
 
 # 获取操作系统名称
 get_opsy() {
-    if [ -f /etc/os-release ]; then
-        . /etc/os-release && echo "$PRETTY_NAME"
-    elif [ -f /etc/system-release ]; then
-        head -n1 /etc/system-release
-    else
-        echo "Unknown OS"
-    fi
+    echo "${PRETTY_NAME:-$OS_ID}"
 }
 
 # 检查虚拟化环境
 virt_check() {
-  if [ -f "/usr/bin/systemd-detect-virt" ]; then
-      Var_VirtType=$(/usr/bin/systemd-detect-virt 2>/dev/null)
-  else
-      Var_VirtType=$(virt-what 2>/dev/null | tail -n1)
+  local virt_type="none"
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+      virt_type=$(systemd-detect-virt 2>/dev/null || true)
+  elif command -v virt-what >/dev/null 2>&1; then
+      virt_type=$(virt-what 2>/dev/null | tail -n1)
   fi
 
-  case "${Var_VirtType:-none}" in
+  case "${virt_type:-none}" in
       qemu)           virtual="QEMU" ;;
       kvm)            virtual="KVM" ;;
       vmware)         virtual="VMware" ;;
@@ -238,13 +306,17 @@ virt_check() {
 
 # 检查内核与加速状态
 check_status() {
-  # 基础信息
   opsy=$(get_opsy)
   virt_check
-  kern=$(uname -r)
-  arch=$(uname -m)
-  net_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
-  net_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
+  kern=$(uname -r 2>/dev/null || echo "未知")
+  arch=$(uname -m 2>/dev/null || echo "未知")
+  if command -v sysctl >/dev/null 2>&1; then
+      net_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+      net_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
+  else
+      net_congestion_control="unknown"
+      net_qdisc="unknown"
+  fi
 
   # 1. 内核类型判定
   if [[ "$kern" == *bbrplus* ]]; then
@@ -326,95 +398,90 @@ install_supervisor() {
   remote_execute "system/supervisor_auto.sh" deploy
 }
 
-# 将所有功能逻辑封装到一个独立的函数中
-action_logic() {
-    local cmd_num=$1
-    shift # 移除第一个参数（编号），剩下的 $@ 就是要传递给子脚本的参数
+# 菜单项注册表：编号、菜单文字和执行函数共用同一份数据
+MENU_ITEMS=(
+    "0|退出|exit_menu"
+    "1|系统优化|optimizing_system"
+    "2|安装 系统基础|install_base"
+    "3|安装 ufw、fail2ban|install_ufw"
+    "4|安装 docker|install_docker"
+    "5|安装 on-my-zsh|install_on_my_zsh"
+    "6|更新 motd|update_motd"
+    "7|更新 nameserver|update_nameserver"
+    "8|部署 supervisor|install_supervisor"
+    "9|清理系统垃圾|clean_system_rubbish"
+    "10|移除云厂商软件|remove_cloud_pkg"
+    "100|虚拟内存设置|update_swap"
+    "110|安装acme命令动态配置域名证书|install_acme"
+    "120|安装docker容器自动更新|install_docker_auto_update"
+    "666|一键 100、1、2、3、4、5、6、8、9|run_all"
+)
 
-    case $cmd_num in
-    0)
-        exit 0
-        ;;
-    1)
-        optimizing_system
-        ;;
-    2)
-        install_base
-        ;;
-    3)
-        install_ufw
-        ;;
-    4)
-        install_docker
-        ;;
-    5)
-        install_on_my_zsh
-        ;;
-    6)
-        update_motd
-        ;;
-    7)
-        update_nameserver
-        ;;
-    8)
-        install_supervisor
-        ;;
-    9)
-        clean_system_rubbish
-        ;;
-    10)
-        remove_cloud_pkg
-        ;;
-    100)
-        update_swap "$@"
-        ;;
-    110)
-        install_acme
-        ;;
-    120)
-        install_docker_auto_update
-        ;;
-    666)
-        echo_info "🚀 开始全自动化安装与优化..."
-        # 创建1024M虚拟内存
-        run_step update_swap 1025
-        for cmd in optimizing_system install_base install_ufw install_docker install_on_my_zsh update_motd install_supervisor clean_system_rubbish; do
-            run_step "$cmd"
-        done
-        echo_ok "✅ 所有任务已完成！"
-        ;;
-    *)
-        echo -e "${RedBG}错误: 无效的指令 [$cmd_num]${Font}"
+exit_menu() {
+    exit 0
+}
+
+run_all() {
+    echo_info "🚀 开始全自动化安装与优化..."
+    echo_info "将依次运行以下步骤:"
+    echo "  100. 虚拟内存设置（1025M）"
+    echo "  1. 系统优化"
+    echo "  2. 安装 系统基础"
+    echo "  3. 安装 ufw、fail2ban"
+    echo "  4. 安装 docker"
+    echo "  5. 安装 on-my-zsh"
+    echo "  6. 更新 motd"
+    echo "  8. 部署 supervisor"
+    echo "  9. 清理系统垃圾"
+
+    # 创建1024M虚拟内存
+    run_step update_swap 1025
+    for cmd in optimizing_system install_base install_ufw install_docker install_on_my_zsh update_motd install_supervisor clean_system_rubbish; do
+        run_step "$cmd"
+    done
+    echo_ok "✅ 所有任务已完成！"
+}
+
+action_logic() {
+    local cmd_num=${1:-}
+    [[ -n "$cmd_num" ]] || {
+        echo_error "缺少指令"
         return 1
-        ;;
-    esac
+    }
+    shift
+
+    local item id action
+    for item in "${MENU_ITEMS[@]}"; do
+        IFS='|' read -r id _ action <<< "$item"
+        if [[ "$id" == "$cmd_num" ]]; then
+            if ! declare -F "$action" >/dev/null; then
+                echo_error "未找到指令对应的函数 [$action]"
+                return 1
+            fi
+            "$action" "$@"
+            return
+        fi
+    done
+
+    echo_error "无效的指令 [$cmd_num]"
+    return 1
 }
 
 # 交互式菜单界面
 menu() {
     clear
     echo -e "${GreenBG}—————————————— 安装向导 ——————————————${Font}"
-    echo -e "${Green}0.${Font} 退出"
-    echo -e "${Green}1.${Font} 系统优化"
-    echo -e "${Green}2.${Font} 安装 系统基础"
-    echo -e "${Green}3.${Font} 安装 ufw、fail2ban"
-    echo -e "${Green}4.${Font} 安装 docker"
-    echo -e "${Green}5.${Font} 安装 on-my-zsh"
-    echo -e "${Green}6.${Font} 更新 motd"
-    echo -e "${Green}7.${Font} 更新 nameserver"
-    echo -e "${Green}8.${Font} 部署 supervisor"
-    echo -e "${Green}9.${Font} 清理系统垃圾"
-    echo -e "${Green}10.${Font} 移除云厂商软件"
-    echo -e "${Green}100.${Font} 虚拟内存设置"
-    echo -e "${Green}110.${Font} 安装acme命令动态配置域名证书"
-    echo -e "${Green}120.${Font} 安装docker容器自动更新"
-
-    echo -e "${Green}666.${Font} 一键 100、1、2、3、4、5、6、8、9"
+    local item menu_id menu_label _
+    for item in "${MENU_ITEMS[@]}"; do
+        IFS='|' read -r menu_id menu_label _ <<< "$item"
+        echo -e "${Green}${menu_id}.${Font} ${menu_label}"
+    done
     echo -e "————————————————————————————————————————————————————————————————"
 
     check_status
 
-    echo -e " 系统信息: $opsy ${Green}$virtual${Font} $arch ${Green}$kern${Font} "
+    echo -e " 系统信息: ${Green}${opsy:-未知}${Font} | 虚拟化: ${Green}${virtual:-未知}${Font}"
+    echo -e " 系统架构: ${Green}${arch:-未知}${Font} | 内核版本: ${Green}${kern:-未知}${Font}"
 
     if [[ "${kernel_status}" == "noinstall" ]]; then
         echo -e " 当前状态: ${Red}未安装${Font} 加速内核 请先安装内核"
@@ -428,7 +495,17 @@ menu() {
         read -e -rp " 请输入数字：" menu_num < /dev/tty || return 1
         menu_num=$(printf '%s' "$menu_num" | tr -d '[:space:]')
 
-        if [[ "$menu_num" =~ ^(0|1|2|3|4|5|6|7|8|9|10|11|100|110|120|666)$ ]]; then
+        local item menu_id _
+        local valid_menu_item=false
+        for item in "${MENU_ITEMS[@]}"; do
+            IFS='|' read -r menu_id _ _ <<< "$item"
+            if [[ "$menu_id" == "$menu_num" ]]; then
+                valid_menu_item=true
+                break
+            fi
+        done
+
+        if [[ "$valid_menu_item" == true ]]; then
             action_logic "$menu_num"
             break
         fi
