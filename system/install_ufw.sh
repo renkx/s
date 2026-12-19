@@ -242,7 +242,7 @@ stale_managed_ports=$(comm -23 \
 
 if [ -z "$missing_ports" ] && [ -z "$stale_managed_ports" ]; then
   echo "[INFO] UFW 自动端口规则未变化"
-  ufw --force enable >/dev/null
+  printf 'y\n' | ufw enable >/dev/null
   exit 0
 fi
 
@@ -273,7 +273,10 @@ managed_numbers=$(
 
 while read -r number; do
   [ -n "$number" ] || continue
-  ufw --force delete "$number" >/dev/null
+  if ! ufw --force delete "$number" >/dev/null; then
+      echo "[ERROR] 删除 UFW 自动规则失败: $number" >&2
+      exit 1
+  fi
 done <<< "$managed_numbers"
 
 while read -r rule; do
@@ -281,13 +284,19 @@ while read -r rule; do
   proto=${rule##*/}
   port=${rule%/*}
   if [ "$port" = "$current_port" ] && [ "$proto" = "tcp" ]; then
-      ufw allow "$rule" comment "SSH (Auto-sync)" >/dev/null
+      if ! ufw allow "$rule" comment "SSH (Auto-sync)" >/dev/null; then
+          echo "[ERROR] 添加 UFW 自动规则失败: $rule" >&2
+          exit 1
+      fi
   else
-      ufw allow "$rule" comment "Auto-sync $proto" >/dev/null
+      if ! ufw allow "$rule" comment "Auto-sync $proto" >/dev/null; then
+          echo "[ERROR] 添加 UFW 自动规则失败: $rule" >&2
+          exit 1
+      fi
   fi
 done <<< "$missing_ports"
 
-ufw --force enable >/dev/null
+printf 'y\n' | ufw enable >/dev/null
 echo "[OK] UFW 自动端口规则已同步"
 EOF
 
