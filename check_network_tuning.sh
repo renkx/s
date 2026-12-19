@@ -35,14 +35,17 @@ check_sysctl() {
   local key=$1
   local expected=$2
   local label=$3
-  local actual
+  local actual normalized_actual normalized_expected
 
   if ! actual=$(sysctl -n "$key" 2>/dev/null); then
       warn "$label: 参数不存在或当前内核不支持 ($key)"
       return
   fi
 
-  if [ "$actual" = "$expected" ]; then
+  normalized_actual=$(printf '%s' "$actual" | awk '{$1=$1; print}')
+  normalized_expected=$(printf '%s' "$expected" | awk '{$1=$1; print}')
+
+  if [ "$normalized_actual" = "$normalized_expected" ]; then
       pass "$label: $key=$actual"
   else
       fail "$label: $key 当前=$actual，期望=$expected"
@@ -53,14 +56,17 @@ check_sysctl_optional() {
   local key=$1
   local expected=$2
   local label=$3
-  local actual
+  local actual normalized_actual normalized_expected
 
   if ! actual=$(sysctl -n "$key" 2>/dev/null); then
       warn "$label: 参数不存在或当前内核不支持 ($key)"
       return
   fi
 
-  if [ "$actual" = "$expected" ]; then
+  normalized_actual=$(printf '%s' "$actual" | awk '{$1=$1; print}')
+  normalized_expected=$(printf '%s' "$expected" | awk '{$1=$1; print}')
+
+  if [ "$normalized_actual" = "$normalized_expected" ]; then
       pass "$label: $key=$actual"
   else
       warn "$label: $key 当前=$actual，期望=$expected"
