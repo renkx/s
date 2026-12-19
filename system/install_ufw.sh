@@ -264,10 +264,18 @@ managed_numbers=$(
         if (index(line, "# SSH (Auto-sync)") ||
             index(line, "# Auto-sync tcp") ||
             index(line, "# Auto-sync udp")) {
+          number=""
+          if (line ~ /^\[[[:space:]]*[0-9]+\]/) {
+            number=line
+            sub(/^\[[[:space:]]*/, "", number)
+            sub(/\].*$/, "", number)
+          } else if (line ~ /^[0-9]+\./) {
+            number=line
+            sub(/\..*$/, "", number)
+          }
+
           for (i=1; i<=NF; i++) {
-            if ($i ~ /^[0-9]+\/(tcp|udp)$/ && ($i in stale)) {
-              number=$2
-              sub(/\]$/, "", number)
+            if ($i ~ /^[0-9]+\/(tcp|udp)$/ && ($i in stale) && number != "") {
               print number
               break
             }
