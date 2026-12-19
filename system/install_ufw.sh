@@ -189,6 +189,12 @@ get_current_ssh_port() {
 
 current_port=$(get_current_ssh_port)
 
+ensure_ufw_enabled() {
+  if ! ufw status 2>/dev/null | grep -q '^Status: active'; then
+      printf 'y\n' | ufw enable >/dev/null
+  fi
+}
+
 desired_ports=$( {
   echo "$current_port/tcp"
   ss -tunlpH 2>/dev/null |
@@ -242,7 +248,7 @@ stale_managed_ports=$(comm -23 \
 
 if [ -z "$missing_ports" ] && [ -z "$stale_managed_ports" ]; then
   echo "[INFO] UFW 自动端口规则未变化"
-  printf 'y\n' | ufw enable >/dev/null
+  ensure_ufw_enabled
   exit 0
 fi
 
@@ -296,7 +302,7 @@ while read -r rule; do
   fi
 done <<< "$missing_ports"
 
-printf 'y\n' | ufw enable >/dev/null
+ensure_ufw_enabled
 echo "[OK] UFW 自动端口规则已同步"
 EOF
 
