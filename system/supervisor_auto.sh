@@ -14,6 +14,22 @@ GITEE_URL="https://gitee.com/renkx/ss/raw/main/system/supervisor_auto.sh"
 SOURCE_CONF="$HOME/ag/conf/default/supervisor.conf"
 TARGET_LINK="/etc/supervisor/conf.d/supervisor.conf"
 SERVICE_NAME="supervisor-auto"
+MONITOR_INTERVAL="${MONITOR_INTERVAL:-10}"
+TEMP_FILES=()
+
+cleanup() {
+  for temp in "${TEMP_FILES[@]:-}"; do
+    rm -f -- "$temp"
+  done
+}
+trap cleanup EXIT
+
+require_root() {
+  if [[ $EUID -ne 0 ]]; then
+    echo "错误：部署和运行模式需要 root 权限，请使用 sudo 执行。" >&2
+    exit 1
+  fi
+}
 
 write_with_diff() {
   local target=$1
@@ -21,6 +37,7 @@ write_with_diff() {
   local changed_var=$3
   local temp
   temp=$(mktemp)
+  TEMP_FILES+=("$temp")
   cat > "$temp"
 
   if [ -f "$target" ] && cmp -s "$target" "$temp"; then
@@ -35,7 +52,7 @@ write_with_diff() {
       install -m "$mode" "$temp" "$target"
       printf -v "$changed_var" 1
   fi
-  rm -f "$temp"
+  rm -f -- "$temp"
 }
 
 # --- 核心函数：网络环境判断 (决定后续下载源) ---
@@ -50,7 +67,7 @@ check_network_env() {
   # --connect-timeout 2: 尝试建立连接的最长等待时间
   # -m 4: 整个请求（包括下载数据）的总限时
   local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
+  check_code=$(curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
 
   if [ "$check_code" = "204" ]; then
     ENV_TIP="🌍 海外 (Global)"
@@ -59,7 +76,7 @@ check_network_env() {
     # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
     # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
     local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
+    cn_code=$(curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
 
     if [ "$cn_code" = "200" ]; then
       ENV_TIP="🇨🇳 国内 (Mainland China)"
@@ -76,6 +93,7 @@ check_network_env() {
 
 # --- 模式 1: 部署模式 (用户手动执行) ---
 if [[ "${1:-}" == "deploy" ]]; then
+    require_root
     echo "🚀 正在执行部署模式..."
 
     # 1. 运行网络检测并获取地址
@@ -95,19 +113,50 @@ if [[ "${1:-}" == "deploy" ]]; then
     # 2. 生成引导脚本：根据检测到的网络环境写入固定的远程地址
     write_with_diff /usr/local/bin/supervisor-boot.sh 0755 BOOT_CHANGED << EOF
 #!/bin/bash
-    set -Eeuo pipefail
+set -Eeuo pipefail
 
-# 自动生成的引导脚本，地址已根据部署时的网络环境优化
-REMOTE_URL="$SELECTED_URL"
-echo "🔄 [\$(date)] 正在同步远程逻辑: \$REMOTE_URL"
-curl -fsSL --connect-timeout 10 --retry 3 --max-time 120 "\$REMOTE_URL" | bash -s -- run
+# 引导脚本启动时重新检测网络，并保留部署时选择的地址作为备用
+GITHUB_URL="$GITHUB_URL"
+GITEE_URL="$GITEE_URL"
+REMOTE_SHA256="\${SUPERVISOR_AUTO_SHA256:-}"
+TEMP_SCRIPT=\$(mktemp)
+trap 'rm -f -- "\$TEMP_SCRIPT"' EXIT
+
+if curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 2 -m 4 "https://www.google.com/generate_204" -o /dev/null 2>/dev/null; then
+  REMOTE_URL="\$GITHUB_URL"
+else
+  REMOTE_URL="\$GITEE_URL"
+fi
+
+download_script() {
+  local url=\$1
+  echo "🔄 [\$(date)] 正在同步远程逻辑: \$url"
+  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --retry 3 --retry-delay 2 --max-time 120 "\$url" -o "\$TEMP_SCRIPT"
+  bash -n "\$TEMP_SCRIPT"
+  if [ -n "\$REMOTE_SHA256" ]; then
+    printf '%s  %s\n' "\$REMOTE_SHA256" "\$TEMP_SCRIPT" | sha256sum -c -
+  fi
+}
+
+if ! download_script "\$REMOTE_URL"; then
+  echo "⚠️ 首选脚本下载失败，尝试备用源..." >&2
+  if [ "\$REMOTE_URL" = "\$GITHUB_URL" ]; then
+    FALLBACK_URL="\$GITEE_URL"
+  else
+    FALLBACK_URL="\$GITHUB_URL"
+  fi
+  download_script "\$FALLBACK_URL"
+fi
+
+bash "\$TEMP_SCRIPT" run
 EOF
 
     # 3. 写入 Systemd 服务配置
     write_with_diff "/etc/systemd/system/${SERVICE_NAME}.service" 0644 SERVICE_CHANGED << EOF
 [Unit]
 Description=Supervisor Remote Auto-Monitor
-After=network.target
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=simple
@@ -115,6 +164,9 @@ ExecStart=/usr/local/bin/supervisor-boot.sh
 User=root
 Restart=always
 RestartSec=15
+TimeoutStopSec=10
+StartLimitIntervalSec=300
+StartLimitBurst=10
 # 确保无人值守安装
 Environment=DEBIAN_FRONTEND=noninteractive
 
@@ -139,7 +191,22 @@ fi
 
 # --- 模式 2: 运行模式 (由引导脚本调用) ---
 if [[ "${1:-}" == "run" ]]; then
-    LAST_MD5=""
+    require_root
+
+    if command -v flock >/dev/null 2>&1; then
+        mkdir -p /run/lock
+        exec 9>/run/lock/supervisor-auto.lock
+        if ! flock -n 9; then
+            echo "⚠️ supervisor-auto 已有一个运行实例，本进程退出"
+            exit 0
+        fi
+    else
+        echo "⚠️ 未找到 flock，无法加锁；请手动确保只运行一个实例" >&2
+    fi
+
+    trap 'echo "🛑 收到停止信号，退出监控"; exit 0' TERM INT
+
+    LAST_HASH=""
     echo "👀 远程监控逻辑已激活 (PID: $$)..."
 
     while true; do
@@ -149,15 +216,26 @@ if [[ "${1:-}" == "run" ]]; then
             # A. 确保安装 Supervisor
             if ! command -v supervisorctl &> /dev/null; then
                 echo "📦 正在安装 Supervisor..."
-                apt-get update -qq && apt-get install -y -qq supervisor
+                if ! apt-get update -qq || ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq supervisor; then
+                    echo "⚠️ Supervisor 安装失败，稍后重试..."
+                    sleep "$MONITOR_INTERVAL"
+                    continue
+                fi
             fi
 
             # B. 检查并修正软链接
-            if [ "$(readlink -f "$TARGET_LINK")" != "$SOURCE_CONF" ]; then
+            TARGET_RESOLVED=$(readlink -f -- "$TARGET_LINK" 2>/dev/null || true)
+            SOURCE_RESOLVED=$(readlink -f -- "$SOURCE_CONF" 2>/dev/null || true)
+            if [ "$TARGET_RESOLVED" != "$SOURCE_RESOLVED" ]; then
                 echo "🔗 建立/修正软链接: $TARGET_LINK -> $SOURCE_CONF"
                 mkdir -p "$(dirname "$TARGET_LINK")"
-                ln -sf "$SOURCE_CONF" "$TARGET_LINK"
-                systemctl restart supervisor
+                if ln -sfn -- "$SOURCE_CONF" "$TARGET_LINK"; then
+                    systemctl restart supervisor
+                else
+                    echo "⚠️ 无法修正 Supervisor 配置软链接"
+                    sleep "$MONITOR_INTERVAL"
+                    continue
+                fi
             fi
 
             # C. 确保服务在线
@@ -166,14 +244,19 @@ if [[ "${1:-}" == "run" ]]; then
                 systemctl start supervisor
             fi
 
-            # D. 配置变动检测 (MD5 校验)
-            CURRENT_MD5=$(md5sum "$SOURCE_CONF" | awk '{print $1}')
-            if [ "$CURRENT_MD5" != "$LAST_MD5" ]; then
-                if [ -n "$LAST_MD5" ]; then
+            # D. 配置变动检测 (SHA-256 校验)
+            CURRENT_HASH=$(sha256sum "$SOURCE_CONF" | awk '{print $1}')
+            if [ "$CURRENT_HASH" != "$LAST_HASH" ]; then
+                if [ -n "$LAST_HASH" ]; then
                     echo "⚡ 检测到配置变更，执行 supervisorctl update..."
-                    supervisorctl update
+                    if supervisorctl reread && supervisorctl update; then
+                        LAST_HASH="$CURRENT_HASH"
+                    else
+                        echo "⚠️ Supervisor 配置更新失败，将在下次轮询重试"
+                    fi
+                else
+                    LAST_HASH="$CURRENT_HASH"
                 fi
-                LAST_MD5="$CURRENT_MD5"
             fi
 
         else
@@ -182,10 +265,10 @@ if [[ "${1:-}" == "run" ]]; then
                 echo "💤 未发现配置，停止 Supervisor..."
                 systemctl stop supervisor
             fi
-            LAST_MD5=""
+            LAST_HASH=""
         fi
 
-        sleep 10
+        sleep "$MONITOR_INTERVAL"
     done
 fi
 
