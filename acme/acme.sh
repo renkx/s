@@ -13,8 +13,8 @@ fi
 # 判断是否是手动强制执行 (crontab 任务不会带这个参数)
 FORCE_RENEW=0
 [[ "${2:-}" == "--force" ]] && FORCE_RENEW=1
-# 证书强制更新间隔：每 25 天更新一次
-RENEW_AFTER_DAYS=25
+# 证书剩余有效天数小于或等于 25 天时更新
+RENEW_BEFORE_DAYS=25
 
 # 加锁，保证唯一执行
 LOCK_FILE="/run/lock/acme_install_cert.lock"
@@ -170,12 +170,12 @@ check_cert_expiry() {
   local passed_days=$(( (now_timestamp - start_timestamp) / 86400 ))
   local remaining_days=$(( (expire_timestamp - now_timestamp) / 86400 ))
 
-  # 7. 判断逻辑：证书使用时间达到 25 天后强制更新
-  if [ "$passed_days" -ge "$renew_limit" ]; then
-    log "📅 证书已使用 $passed_days 天 (剩余 $remaining_days 天)，准备更新 (阈值: $renew_limit 天已到)"
+  # 7. 判断逻辑：证书剩余有效天数达到阈值时更新
+  if [ "$remaining_days" -le "$renew_limit" ]; then
+    log "📅 证书剩余 $remaining_days 天，准备更新 (阈值: 剩余 $renew_limit 天)"
     return 0 # 需要更新
   else
-    log "✅ 证书已使用 $passed_days 天 (剩余 $remaining_days 天)，跳过更新 (阈值: $renew_limit )"
+    log "✅ 证书已使用 $passed_days 天 (剩余 $remaining_days 天)，跳过更新 (阈值: 剩余 $renew_limit 天)"
     return 1 # 跳过
   fi
 }
@@ -184,8 +184,8 @@ check_cert_expiry() {
 gen_install_cert() {
   local any_success=0
   local any_failure=0
-  # 从配置文件读取 RENEW_AFTER_DAYS，若无则默认为 25
-  local renew_limit="${RENEW_AFTER_DAYS:-${RENEW_BEFORE_DAYS:-25}}"
+  # 从配置文件读取 RENEW_BEFORE_DAYS，若无则默认为 25
+  local renew_limit="${RENEW_BEFORE_DAYS:-25}"
 
   for item in "${CERT_ITEMS[@]}"; do
     IFS='|' read -r domain provider key_file fullchain_file VALUE1 VALUE2 VALUE3 <<< "$item"
