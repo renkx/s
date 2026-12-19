@@ -535,6 +535,7 @@ setConfigPath() {
     local path tmp confirm
     load_config_path || return 1
     echo "当前配置文件: $conf"
+    echo "需要输入绝对路径，比如: /root/ag/conf/default/dnatconf"
     read -r -p "配置文件绝对路径（留空恢复 /etc/dnat/conf）: " path
     [[ -n $path ]] || path=$base/conf
     if [[ $path != /* || $path == *$'\r'* || ! -f $path || ! -r $path ]]; then
