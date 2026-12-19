@@ -326,9 +326,6 @@ EOF
   else
       systemctl enable --now ufw-port-sync.timer
   fi
-  if [ "$PORT_HELPER_CHANGED" -eq 1 ] || [ "$PORT_SERVICE_CHANGED" -eq 1 ]; then
-      systemctl restart ufw-port-sync.service
-  fi
 }
 
 # --- 核心同步与维护逻辑 ---
@@ -371,7 +368,10 @@ sync_all() {
   install_port_monitor
 
   echo_info "正在同步当前监听端口..."
-  /usr/local/sbin/ufw-port-sync.sh
+  if ! /usr/local/sbin/ufw-port-sync.sh; then
+      echo_warn "UFW 监听端口同步失败，请检查: journalctl -u ufw-port-sync.service"
+      return 1
+  fi
 
   echo_info "正在同步 Fail2ban 配置..."
 
