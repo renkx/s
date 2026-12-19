@@ -31,6 +31,79 @@ echo_error() {
   printf '%b %b %s %b\n' "$Error" "$RedBG" "$*" "$Font" >&2
 }
 
+# APT 可能正在由 unattended-upgrades 等进程占用。
+# 使用临时包装器拦截 apt/apt-get，使远程关联脚本也会等待锁释放。
+setup_apt_lock_wrapper() {
+  command -v fuser >/dev/null 2>&1 || return 0
+
+  local wrapper_dir="${TMPDIR:-/tmp}/renkx-apt-lock-bin"
+  mkdir -p "$wrapper_dir"
+
+  cat > "$wrapper_dir/apt" <<'EOF'
+#!/bin/bash
+set -uo pipefail
+
+real_apt="/usr/bin/apt"
+[[ -x "$real_apt" ]] || real_apt="$(command -v apt 2>/dev/null)"
+real_apt="$(readlink -f "$real_apt" 2>/dev/null || printf '%s' "$real_apt")"
+timeout="${APT_LOCK_WAIT_TIMEOUT:-300}"
+interval=5
+elapsed=0
+
+locks=(/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock)
+wait_for_lock() {
+  while true; do
+    busy=false
+    for lock in "${locks[@]}"; do
+      if fuser -s "$lock" 2>/dev/null; then
+        busy=true
+      fi
+    done
+    if [[ "$busy" == false ]]; then
+      return 0
+    fi
+    if (( elapsed >= timeout )); then
+      echo "[ERROR] 等待 APT/DPKG 锁超过 ${timeout} 秒，仍被其他进程占用" >&2
+      return 1
+    fi
+    echo "[INFO] 检测到 APT/DPKG 正被占用，${interval} 秒后重试..." >&2
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+  done
+}
+
+wait_for_lock || exit 1
+export DEBIAN_FRONTEND=noninteractive
+for attempt in 1 2 3 4 5 6; do
+  wait_for_lock || exit 1
+  output="$(mktemp)"
+  "$real_apt" "$@" 2>&1 | tee "$output"
+  status="${PIPESTATUS[0]}"
+  if (( status == 0)); then
+    rm -f "$output"
+    exit 0
+  fi
+  if grep -Eqi "Could not get lock|Unable to acquire the dpkg frontend lock|is another process using it" "$output"; then
+    rm -f "$output"
+    echo "[INFO] APT/DPKG 遇到锁，${interval} 秒后重试 ($attempt/6)" >&2
+    sleep "$interval"
+    continue
+  fi
+  rm -f "$output"
+  exit "$status"
+done
+exit 1
+EOF
+
+  sed 's|real_apt="/usr/bin/apt"|real_apt="/usr/bin/apt-get"|;
+       s|apt 2>/dev/null|apt-get 2>/dev/null|' \
+    "$wrapper_dir/apt" > "$wrapper_dir/apt-get"
+
+  chmod 0755 "$wrapper_dir/apt" "$wrapper_dir/apt-get"
+  export PATH="$wrapper_dir:$PATH"
+  export APT_LOCK_WAIT_TIMEOUT="${APT_LOCK_WAIT_TIMEOUT:-300}"
+}
+
 run_step() {
   local cmd=${1:-}
   if [ -z "$cmd" ]; then
@@ -53,6 +126,8 @@ if [ "$EUID" -ne 0 ]; then
   echo_error "请使用 root 用户身份运行此脚本"
   exit 1
 fi
+
+setup_apt_lock_wrapper
 
 # 获取系统相关参数
 if [ ! -r /etc/os-release ]; then

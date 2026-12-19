@@ -23,6 +23,34 @@ echo_info() { echo -e "${CYAN}[INFO]${NC} $1"; }
 echo_ok()   { echo -e "${GREEN}[OK]${NC} $1"; }
 echo_err()  { echo -e "${RED}[ERROR]${NC} $1"; }
 
+wait_for_apt_lock() {
+  command -v fuser >/dev/null 2>&1 || return 0
+  local timeout="${APT_LOCK_WAIT_TIMEOUT:-300}"
+  local interval=5
+  local elapsed=0
+  local lock busy
+  while true; do
+    busy=false
+    for lock in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock; do
+      fuser -s "$lock" 2>/dev/null && busy=true
+    done
+    [[ "$busy" == false ]] && return 0
+    if (( elapsed >= timeout)); then
+      echo_err "等待 APT/DPKG 锁超过 ${timeout} 秒，仍被其他进程占用"
+      return 1
+    fi
+    echo_info "检测到 APT/DPKG 正被占用，${interval} 秒后重试..."
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+  done
+}
+
+apt_run() {
+  wait_for_apt_lock || return 1
+  export DEBIAN_FRONTEND=noninteractive
+  "$@"
+}
+
 write_with_diff() {
   local target=$1
   local mode=$2
@@ -104,11 +132,11 @@ optimizing_system() {
   JOURNALD_CHANGED=0
 
   # 更新软件源
-  apt update
+  apt_run apt update
 
   # 安装必要组件
   if ! command -v ethtool >/dev/null 2>&1 || ! command -v tc >/dev/null 2>&1; then
-      apt -y install ethtool iproute2
+      apt_run apt -y install ethtool iproute2
   fi
 
   # BBR 与 Conntrack 可能是模块，也可能编译进内核；modprobe 在两种情况下都可安全调用
@@ -117,7 +145,7 @@ optimizing_system() {
   modprobe nf_conntrack
 
   echo_info "正在配置 haveged 增强系统随机数性能..."
-  apt install haveged -y
+  apt_run apt install haveged -y
   systemctl disable --now haveged
   systemctl enable --now haveged
   echo_ok "haveged 配置完成"

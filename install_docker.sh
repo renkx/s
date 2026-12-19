@@ -39,6 +39,34 @@ echo_error() {
   echo -e "${Error} ${RedBG} $@ ${Font}" >&2
 }
 
+wait_for_apt_lock() {
+  command -v fuser >/dev/null 2>&1 || return 0
+  local timeout="${APT_LOCK_WAIT_TIMEOUT:-300}"
+  local interval=5
+  local elapsed=0
+  local lock busy
+  while true; do
+    busy=false
+    for lock in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock; do
+      fuser -s "$lock" 2>/dev/null && busy=true
+    done
+    [[ "$busy" == false ]] && return 0
+    if (( elapsed >= timeout)); then
+      echo_error "等待 APT/DPKG 锁超过 ${timeout} 秒，仍被其他进程占用"
+      return 1
+    fi
+    echo_info "检测到 APT/DPKG 正被占用，${interval} 秒后重试..."
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+  done
+}
+
+apt_run() {
+  wait_for_apt_lock || return 1
+  export DEBIAN_FRONTEND=noninteractive
+  "$@"
+}
+
 # 依据上个命令是否成功，判断是否继续执行
 judge() {
   if [[ 0 -eq $? ]]; then
@@ -75,7 +103,7 @@ remove() {
 
   for package in "$@"; do
       if command -v apt &>/dev/null; then
-          apt purge -y "$package"
+          apt_run apt purge -y "$package"
       elif command -v yum &>/dev/null; then
           yum remove -y "$package"
       elif command -v apk &>/dev/null; then
@@ -93,7 +121,7 @@ check_system() {
   if [[ "${ID}" == "debian" && ${VERSION_ID} -ge 8 ]]; then
     echo_ok "当前系统为 Debian ${VERSION_ID} ${VERSION}"
     INS="apt"
-    $INS update
+    apt_run "$INS" update
   else
     echo_error "当前系统为 ${ID} ${VERSION_ID} ${VERSION} 不在支持的系统列表内，安装中断"
     exit 1
@@ -196,8 +224,8 @@ install_docker() {
 
   if [[ "${ID}" == "debian" ]]; then
       # 参考：https://docs.docker.com/engine/install/debian/#install-using-the-repository
-    $INS update
-    $INS install -y ca-certificates curl jq
+    apt_run "$INS" update
+    apt_run "$INS" install -y ca-certificates curl jq
     install -m 0755 -d /etc/apt/keyrings
     judge "安装 docker 依赖"
 
@@ -217,9 +245,9 @@ install_docker() {
         $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
         tee /etc/apt/sources.list.d/docker.list > /dev/null
       judge "设置 docker 源"
-      $INS update
+      apt_run "$INS" update
       judge "更新 apt 缓存"
-      $INS install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      apt_run "$INS" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
       judge "安装 docker"
 
       local desired_config
@@ -252,9 +280,9 @@ EOF
         $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
         tee /etc/apt/sources.list.d/docker.list > /dev/null
       judge "设置 docker 源"
-      $INS update
+      apt_run "$INS" update
       judge "更新 apt 缓存"
-      $INS install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      apt_run "$INS" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
       judge "安装 docker"
 
       local desired_config

@@ -9,6 +9,34 @@ echo_warn() { echo -e "\033[33m[WARN]\033[0m $1"; }
 # 判断上一步命令是否执行成功
 judge() { if [ $? -eq 0 ]; then echo_ok "$1 成功"; else echo "[ERROR] $1 失败"; exit 1; fi }
 
+wait_for_apt_lock() {
+  command -v fuser >/dev/null 2>&1 || return 0
+  local timeout="${APT_LOCK_WAIT_TIMEOUT:-300}"
+  local interval=5
+  local elapsed=0
+  local lock busy
+  while true; do
+    busy=false
+    for lock in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock; do
+      fuser -s "$lock" 2>/dev/null && busy=true
+    done
+    [[ "$busy" == false ]] && return 0
+    if (( elapsed >= timeout)); then
+      echo_warn "等待 APT/DPKG 锁超过 ${timeout} 秒，仍被其他进程占用"
+      return 1
+    fi
+    echo_info "检测到 APT/DPKG 正被占用，${interval} 秒后重试..."
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+  done
+}
+
+apt_run() {
+  wait_for_apt_lock || return 1
+  export DEBIAN_FRONTEND=noninteractive
+  "$@"
+}
+
 write_with_diff() {
   local target=$1
   local mode=$2
@@ -365,7 +393,7 @@ sync_all() {
   if dpkg -l | grep -q "iptables-persistent"; then
     echo_info "检测到旧的防火墙工具，正在卸载并迁移至 UFW..."
     export DEBIAN_FRONTEND=noninteractive
-    apt purge iptables-persistent netfilter-persistent -y >/dev/null 2>&1
+    apt_run apt purge iptables-persistent netfilter-persistent -y >/dev/null 2>&1
     rm -rf /etc/iptables/rules.v4
   fi
 
@@ -380,7 +408,7 @@ sync_all() {
 
   if [ ${#missing[@]} -gt 0 ]; then
     echo_info "正在安装缺失组件: ${missing[*]}..."
-    apt update >/dev/null 2>&1 && apt install -y "${missing[@]}" >/dev/null 2>&1
+    apt_run apt update >/dev/null 2>&1 && apt_run apt install -y "${missing[@]}" >/dev/null 2>&1
     judge "核心组件安装"
   fi
 

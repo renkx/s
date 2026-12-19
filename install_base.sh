@@ -39,6 +39,35 @@ echo_error() {
   echo -e "${Error} ${RedBG} $@ ${Font}" >&2
 }
 
+wait_for_apt_lock() {
+  command -v fuser >/dev/null 2>&1 || return 0
+  local timeout="${APT_LOCK_WAIT_TIMEOUT:-300}"
+  local interval=5
+  local elapsed=0
+  local lock busy
+
+  while true; do
+    busy=false
+    for lock in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock; do
+      fuser -s "$lock" 2>/dev/null && busy=true
+    done
+    [[ "$busy" == false ]] && return 0
+    if (( elapsed >= timeout)); then
+      echo_error "等待 APT/DPKG 锁超过 ${timeout} 秒，仍被其他进程占用"
+      return 1
+    fi
+    echo_info "检测到 APT/DPKG 正被占用，${interval} 秒后重试..."
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+  done
+}
+
+apt_run() {
+  wait_for_apt_lock || return 1
+  export DEBIAN_FRONTEND=noninteractive
+  "$@"
+}
+
 write_with_diff() {
   local target=$1
   local mode=$2
@@ -134,7 +163,7 @@ remove() {
 
   for package in "$@"; do
       if command -v apt &>/dev/null; then
-          apt purge -y "$package"
+          apt_run apt purge -y "$package"
       elif command -v yum &>/dev/null; then
           yum remove -y "$package"
       elif command -v apk &>/dev/null; then
@@ -152,7 +181,7 @@ check_system() {
   if [[ "${ID}" == "debian" && ${VERSION_ID} -ge 8 ]]; then
     echo_ok "当前系统为 Debian ${VERSION_ID} ${VERSION}"
     INS="apt-get"
-    $INS update
+    apt_run "$INS" update
   else
     echo_error "当前系统为 ${ID} ${VERSION_ID} ${VERSION} 不在支持的系统列表内，安装中断"
     exit 1
@@ -172,7 +201,7 @@ is_root() {
 chrony_install() {
   # 检查并安装 chrony
   if ! command -v chronyd &>/dev/null && ! command -v chrony &>/dev/null; then
-      ${INS} -y install chrony
+      apt_run "${INS}" -y install chrony
       judge "安装 chrony 时间同步服务 "
   fi
 
@@ -312,7 +341,7 @@ update_unattended_upgrades() {
   # 1. 安装自动更新工具
   export DEBIAN_FRONTEND=noninteractive
   # 建议确保 INS 变量已定义，否则回退到 apt-get
-  ${INS:-apt-get} install -y unattended-upgrades
+  apt_run "${INS:-apt-get}" install -y unattended-upgrades
 
   # 2. 更新周期配置 (20auto-upgrades)
   # 使用 cat 覆盖写入天然具有幂等性
@@ -379,27 +408,27 @@ dependency_install() {
   echo "iperf3 iperf3/start_daemon boolean false" | debconf-set-selections
 
   # DEBIAN_FRONTEND=noninteractive + -y 避免任何交互界面，放在一行 DEBIAN_FRONTEND 临时生效
-  DEBIAN_FRONTEND=noninteractive ${INS} install wget zsh vim curl net-tools lsof screen jq bc vnstat bind9-dnsutils iperf3 -y
+  apt_run "${INS}" install wget zsh vim curl net-tools lsof screen jq bc vnstat bind9-dnsutils iperf3 -y
   check_result "安装基础依赖"
 
   # 系统监控工具
-  ${INS} install -y htop
+  apt_run "${INS}" install -y htop
   judge "安装 系统监控工具 htop"
   # 网络流量监控工具
-  ${INS} install -y iftop
+  apt_run "${INS}" install -y iftop
   judge "安装 网络流量监控工具 iftop"
   # 现代化监控工具
-  ${INS} install -y btop
+  apt_run "${INS}" install -y btop
   judge "安装 现代化监控工具 btop"
   # 磁盘占用查看工具
-  ${INS} install -y gdu
+  apt_run "${INS}" install -y gdu
   judge "安装 磁盘占用查看工具 gdu"
 
   # debian 安装git
-  ${INS} install git -y
+  apt_run "${INS}" install git -y
   judge "安装 git"
 
-  ${INS} -y install cron
+  apt_run "${INS}" -y install cron
   judge "安装 crontab"
 
   touch /var/spool/cron/crontabs/root && chmod 600 /var/spool/cron/crontabs/root
@@ -409,10 +438,10 @@ dependency_install() {
 
   if [ "$(printf '%s\n' "$VERSION_ID" "13" | sort -V | head -n1)" = "13" ]; then
     # debian版本大于等于13
-    ${INS} -y install libpcre2-dev zlib1g-dev
+    apt_run "${INS}" -y install libpcre2-dev zlib1g-dev
     check_result "安装 libpcre2-dev zlib1g-dev"
   else
-    ${INS} -y install libpcre3 libpcre3-dev zlib1g-dev
+    apt_run "${INS}" -y install libpcre3 libpcre3-dev zlib1g-dev
     check_result "安装 libpcre3 libpcre3-dev zlib1g-dev"
   fi
 }
