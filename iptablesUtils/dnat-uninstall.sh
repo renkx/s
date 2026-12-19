@@ -70,7 +70,7 @@ fi
 echo "正在清理 ipset 集合..."
 if command -v ipset >/dev/null 2>&1; then
     sets=$(ipset list -n) || { echo "无法读取 ipset 集合" >&2; exit 1; }
-    for set_name in dnat_whitelist dnat_whitelist_v6; do
+    for set_name in dnatcfg4 dnatcfg4_stg dnatcfg6 dnatcfg6_stg dnat_whitelist dnat_whitelist_v6; do
         if grep -Fxq "$set_name" <<< "$sets"; then
             ipset destroy "$set_name" || {
                 echo "无法删除 $set_name；它可能仍被其他规则引用。" >&2
@@ -78,6 +78,9 @@ if command -v ipset >/dev/null 2>&1; then
             }
         fi
     done
+else
+    echo "未找到 ipset，无法确认集合已清理；请安装 ipset 后重试。" >&2
+    exit 1
 fi
 
 # 如果配置是软链接，只删除链接本身，不删除其目标。

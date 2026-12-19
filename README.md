@@ -85,7 +85,10 @@ journalctl -u dnat -f
 
 配置每行格式为 `本地端口>目标域名或IP:目标端口`，例如
 `443>example.com:443` 或 `443>[2001:db8::1]:443`。同时转发 TCP 和 UDP，默认允许所有来源访问这些端口。
-脚本使用独立的 iptables/ip6tables 链和 MASQUERADE，DNS 暂时失败时仅复用相同域名的缓存；
+脚本使用独立的 iptables/ip6tables 链、ipset 和 MASQUERADE。TCP/UDP 的 FORWARD 放行使用目标地址、
+协议和端口匹配 ipset，并要求连接经过 DNAT；其他规则若将不同入口端口 DNAT 到相同目标，也可能被放行。
+RELATED 连接仍按原始端口和目标逐条匹配；DNAT 和 SNAT 规则也仍然逐条匹配。
+DNS 暂时失败时仅复用相同域名的缓存；
 DNS 正常返回无对应地址族记录时会移除该地址族的规则。没有匹配缓存时会暂停该目标的对应地址族转发；
 旧版无域名信息的缓存不会被复用，因此升级时若 DNS 失败可能暂时中断该目标。
 
@@ -96,7 +99,8 @@ DNS 正常返回无对应地址族记录时会移除该地址族的规则。没�
 
 启用 IPv6 转发前，脚本会为实际出口上原本启用 RA 的接口设置 `accept_ra=2`，以保持 RA 接收；
 如果 IPv6 转发已开启，则不更改 RA 设置。卸载不会恢复这些内核参数，请按机器网络配置自行检查。
-缓存存放在 `/etc/dnat/`；新版本不再依赖 ipset。可在 Linux 上运行
+缓存存放在 `/etc/dnat/`；ipset 使用 `dnatcfg4`、`dnatcfg6` 及对应的 `_stg` 临时集合，
+更新时通过 swap 切换，卸载时会清理这些集合。可在 Linux 上运行
 `bash iptablesUtils/test_natcfg.sh` 检查配置解析及 DNS 缓存行为。
 
 ##### NextTrace [github](https://github.com/nxtrace/NTrace-core) [github cn](https://github.com/nxtrace/NTrace-core/blob/main/README_zh_CN.md)

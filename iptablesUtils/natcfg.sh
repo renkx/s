@@ -26,13 +26,13 @@ fi
 
 init_dependency() {
     local missing=() command
-    for command in dig getent ip iptables ip6tables iptables-save ip6tables-save iptables-restore ip6tables-restore flock; do
+    for command in dig getent ip ipset iptables ip6tables iptables-save ip6tables-save iptables-restore ip6tables-restore flock; do
         command -v "$command" >/dev/null 2>&1 || missing+=("$command")
     done
     if ((${#missing[@]})); then
         echo "缺少命令: ${missing[*]}，正在安装依赖..."
-        command -v apt-get >/dev/null 2>&1 || { echo "请手动安装 dnsutils、iproute2、iptables 和 util-linux" >&2; return 1; }
-        apt-get update && apt-get install -y dnsutils iproute2 iptables util-linux || return 1
+        command -v apt-get >/dev/null 2>&1 || { echo "请手动安装 dnsutils、iproute2、ipset、iptables 和 util-linux" >&2; return 1; }
+        apt-get update && apt-get install -y dnsutils iproute2 ipset iptables util-linux || return 1
         for command in "${missing[@]}"; do
             command -v "$command" >/dev/null 2>&1 || { echo "仍缺少命令: $command" >&2; return 1; }
         done
@@ -202,7 +202,7 @@ enable_forwarding() {
 }
 
 build_rules() {
-    local family=$1 cmd=$2 lport host address rport proto dst
+    local family=$1 cmd=$2 active_set=$3 lport host address rport proto dst
     local filter=$work/filter$family nat=$work/nat$family
     {
         echo '*filter'
@@ -210,11 +210,9 @@ build_rules() {
         if ! "$cmd" -w -C FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null; then
             echo '-A FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD'
         fi
+        printf '%s\n' "-A DNATCFG_FWD -m conntrack --ctstate DNAT --ctdir ORIGINAL -m set --match-set $active_set dst,dst -j ACCEPT"
+        printf '%s\n' "-A DNATCFG_FWD -m conntrack --ctstate DNAT --ctdir REPLY -m set --match-set $active_set src,src -j ACCEPT"
         while read -r lport host address rport; do
-            for proto in tcp udp; do
-                printf '%s\n' "-A DNATCFG_FWD -p $proto -d $address --dport $rport -m conntrack --ctstate DNAT --ctdir ORIGINAL --ctorigdstport $lport -j ACCEPT"
-                printf '%s\n' "-A DNATCFG_FWD -p $proto -s $address --sport $rport -m conntrack --ctstate DNAT --ctdir REPLY --ctorigdstport $lport -j ACCEPT"
-            done
             printf '%s\n' "-A DNATCFG_FWD -m conntrack --ctstate RELATED --ctorigdstport $lport --ctreplsrc $address --ctreplsrcport $rport -j ACCEPT"
         done < "$work/entries$family"
         echo COMMIT
@@ -239,6 +237,56 @@ build_rules() {
         done < "$work/entries$family"
         echo COMMIT
     } > "$nat"
+}
+
+ensure_set() {
+    local name=$1 family=$2 details set_type set_family
+    ipset create "$name" hash:ip,port family "$family" -exist || return 1
+    details=$(ipset list -terse "$name") || { log "[ERROR] 无法读取 ipset $name"; return 1; }
+    set_type=$(awk '$1 == "Type:" {print $2}' <<< "$details")
+    set_family=$(awk '$1 == "Header:" {for (i=1; i<=NF; i++) if ($i == "family") {print $(i+1); exit}}' <<< "$details")
+    if [[ $set_type != hash:ip,port || $set_family != "$family" ]]; then
+        log "[ERROR] ipset $name 的类型或地址族不匹配"
+        return 1
+    fi
+}
+
+check_active_references() {
+    local name=$1 save=$2 details refs snapshot owned
+    details=$(ipset list -terse "$name") || { log "[ERROR] 无法读取 ipset $name"; return 1; }
+    refs=$(awk '$1 == "References:" {print $2}' <<< "$details")
+    snapshot=$("$save" -t filter) || { log "[ERROR] 无法读取 $save 的 filter 规则"; return 1; }
+    owned=$(awk -v name="$name" '$1 == "-A" && $2 == "DNATCFG_FWD" {
+        for (i=3; i<NF; i++) if ($i == "--match-set" && $(i+1) == name) count++
+    } END {print count+0}' <<< "$snapshot")
+    if [[ ! $refs =~ ^[0-9]+$ || $refs != "$owned" ]]; then
+        log "[ERROR] ipset $name 被其他规则或集合引用，拒绝修改"
+        return 1
+    fi
+}
+
+set_fingerprint() {
+    local snapshot
+    snapshot=$(ipset save "$1") || return 1
+    printf '%s\n' "$snapshot" | LC_ALL=C sort | md5sum | awk '{print $1}'
+}
+
+stage_set() {
+    local family=$1 stage=$2 details refs lport host address rport
+    details=$(ipset list -terse "$stage") || return 1
+    refs=$(awk '$1 == "References:" {print $2}' <<< "$details")
+    if [[ $refs != 0 ]]; then
+        log "[ERROR] 临时 ipset $stage 正被其他规则引用，拒绝修改"
+        return 1
+    fi
+    {
+        printf 'flush %s\n' "$stage"
+        while read -r lport host address rport; do
+            printf 'add %s %s,tcp:%s -exist\n' "$stage" "$address" "$rport"
+            printf 'add %s %s,udp:%s -exist\n' "$stage" "$address" "$rport"
+        done < "$work/entries$family"
+    } > "$work/set$family"
+    ipset restore < "$work/set$family"
 }
 
 fingerprint() {
@@ -291,21 +339,31 @@ save_cache() {
 
 sync_family() {
     local family=$1 cmd save restore desired live old_digest old_live snapshot
+    local active stage set_family set_live old_set
     if [[ $family == 4 ]]; then
         cmd=iptables; save=iptables-save; restore=iptables-restore
         old_digest=$last_desired4; old_live=$last_live4
+        active=dnatcfg4; stage=dnatcfg4_stg; set_family=inet; old_set=$last_set4
     else
         cmd=ip6tables; save=ip6tables-save; restore=ip6tables-restore
         old_digest=$last_desired6; old_live=$last_live6
+        active=dnatcfg6; stage=dnatcfg6_stg; set_family=inet6; old_set=$last_set6
     fi
+    if ! ensure_set "$active" "$set_family" || ! ensure_set "$stage" "$set_family"; then
+        log "[ERROR] IPv$family ipset 初始化失败，保留旧规则"
+        return 1
+    fi
+    check_active_references "$active" "$save" || return 1
     desired=$(md5sum "$work/entries$family" | awk '{print $1}')
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
-    if [[ $desired == "$old_digest" && $live == "$old_live" ]]; then
+    set_live=$(set_fingerprint "$active") || { log "[ERROR] 无法读取 ipset $active"; return 1; }
+    if [[ $desired == "$old_digest" && $live == "$old_live" && $set_live == "$old_set" ]]; then
         save_cache "$family"
         return $?
     fi
     enable_forwarding "$family" || { log "[ERROR] IPv$family 转发初始化失败"; return 1; }
-    build_rules "$family" "$cmd"
+    stage_set "$family" "$stage" || { log "[ERROR] IPv$family ipset 构建失败，保留旧规则"; return 1; }
+    build_rules "$family" "$cmd" "$active"
     if ! "$restore" -w --test --noflush < "$work/filter$family" ||
         ! "$restore" -w --test --noflush < "$work/nat$family"; then
         log "[ERROR] IPv$family 规则检查失败，保留旧规则"
@@ -324,18 +382,25 @@ sync_family() {
         log "[ERROR] IPv$family FORWARD 更新失败"
         return 1
     }
+    if ! ipset swap "$stage" "$active"; then
+        log "[ERROR] IPv$family ipset 切换失败，回滚 FORWARD 链"
+        "$restore" -w --noflush < "$work/rollback$family" || log "[CRITICAL] IPv$family FORWARD 回滚失败，请立即检查规则"
+        return 1
+    fi
     if ! "$restore" -w --noflush < "$work/nat$family"; then
-        log "[ERROR] IPv$family NAT 更新失败，回滚 FORWARD 链"
+        log "[ERROR] IPv$family NAT 更新失败，回滚 ipset 和 FORWARD 链"
+        ipset swap "$stage" "$active" || log "[CRITICAL] IPv$family ipset 回滚失败，请立即检查规则"
         "$restore" -w --noflush < "$work/rollback$family" || log "[CRITICAL] IPv$family FORWARD 回滚失败，请立即检查规则"
         return 1
     fi
     clear_legacy "$cmd" || { log "[ERROR] IPv$family 旧规则清理失败，将重试"; return 1; }
     save_cache "$family" || return 1
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
+    set_live=$(set_fingerprint "$active") || { log "[ERROR] 无法读取 ipset $active"; return 1; }
     if [[ $family == 4 ]]; then
-        last_desired4=$desired; last_live4=$live
+        last_desired4=$desired; last_live4=$live; last_set4=$set_live
     else
-        last_desired6=$desired; last_live6=$live
+        last_desired6=$desired; last_live6=$live; last_set6=$set_live
     fi
     log "[INFO] IPv$family 规则同步完成"
 }
@@ -343,14 +408,15 @@ sync_family() {
 cleanup() {
     [[ -n ${work:-} && -d $work ]] || return 0
     rm -f "$work/config" "$work/entries4" "$work/entries6" "$work/filter4" "$work/filter6" \
-        "$work/nat4" "$work/nat6" "$work/rollback4" "$work/rollback6" "$work/cache4" "$work/cache6"
+        "$work/nat4" "$work/nat6" "$work/rollback4" "$work/rollback6" "$work/cache4" "$work/cache6" \
+        "$work/set4" "$work/set6"
     rmdir "$work" || log "[WARN] 无法删除临时目录 $work"
     work=
 }
 trap cleanup EXIT
 trap 'exit 0' INT TERM
 
-last_desired4='' last_desired6='' last_live4='' last_live6=''
+last_desired4='' last_desired6='' last_live4='' last_live6='' last_set4='' last_set6=''
 while :; do
     work=$(mktemp -d "$base/.dnat.XXXXXX") || { log "[ERROR] 无法创建临时目录"; exit 1; }
     if load_config_path && read_config; then
@@ -500,12 +566,17 @@ init_dependency || exit 1
 clear
 echo -e "${red}>>> iptables DNAT 管理脚本 <<<${black}"
 echo "当前配置文件: $conf"
-select todo in 增加转发规则 删除转发规则 强制刷新服务 查看iptables配置 设置配置文件路径; do
+select todo in 增加转发规则 删除转发规则 强制刷新服务 查看iptables配置 设置配置文件路径 查看ipset配置; do
     case $todo in
         增加转发规则) addDnat ;;
         删除转发规则) rmDnat ;;
         强制刷新服务) setupService ;;
         设置配置文件路径) setConfigPath ;;
+        查看ipset配置)
+            for set_name in dnatcfg4 dnatcfg6; do
+                ipset list "$set_name" || echo "无法读取 ipset: $set_name" >&2
+            done
+            ;;
         查看iptables配置)
             for cmd in iptables ip6tables; do
                 echo "--- $cmd NAT ---"
