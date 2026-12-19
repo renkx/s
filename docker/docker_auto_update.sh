@@ -2,12 +2,22 @@
 set -u
 set -o pipefail
 
+# ===== 单实例锁：防止手动执行与每小时 cron 重叠，导致同一批容器被并发 rm/up 或互抢临时文件/日志 =====
+# 用非阻塞 flock，拿不到锁说明已有实例在跑，直接退出（对幂等定时任务来说退出是安全的）
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"/var/lock/docker_auto_update.lock" 2>/dev/null || exec 9>"/tmp/docker_auto_update.lock"
+  if ! flock -n 9; then
+    echo "ℹ️ 已有一个 docker_auto_update 实例在运行，本次退出"
+    exit 0
+  fi
+fi
+
 COMPOSE_DIRS=("$@")
 
 # 有效compose目录
 VALID_COMPOSE_DIRS=()
 # 校验compose目录
-for dir in "${COMPOSE_DIRS[@]}"; do
+for dir in ${COMPOSE_DIRS[@]+"${COMPOSE_DIRS[@]}"}; do
   if [ ! -d "$dir" ]; then
     echo "❌ directory not found: $dir"
     continue
@@ -29,8 +39,34 @@ RUNNER="$HOME_DIR/docker_auto_update.sh"
 LOG="/var/log/docker_auto_update.log"
 LOGROTATE_CONF="/etc/logrotate.d/docker_auto_update"
 
-# ===== 自动创建 logrotate 配置（只在不存在时） =====
-if [ ! -f "$LOGROTATE_CONF" ]; then
+# ===== 前置校验：日志/runner 必须可写，否则 log() 里的 tee 会静默失败、cron 又丢弃 stderr，整轮空跑且毫无提示 =====
+preflight() {
+  local dir
+  # 日志文件所在目录是否可写（文件不存在时以目录可写为准）
+  dir="$(dirname "$LOG")"
+  if [ ! -w "$dir" ]; then
+    echo "❌ 日志目录不可写: $dir（通常需要 root 或 docker 组权限）"
+    exit 1
+  fi
+  if [ -e "$LOG" ] && [ ! -w "$LOG" ]; then
+    echo "❌ 日志文件不可写: $LOG"
+    exit 1
+  fi
+  # runner 所在目录是否可写
+  if [ ! -w "$(dirname "$RUNNER")" ]; then
+    echo "❌ runner 目录不可写: $(dirname "$RUNNER")"
+    exit 1
+  fi
+  # docker 是否可用
+  if ! docker info >/dev/null 2>&1; then
+    echo "❌ 无法访问 Docker daemon（未运行或当前用户无权限）"
+    exit 1
+  fi
+}
+preflight
+
+# ===== 自动创建 logrotate 配置（只在目录可写、且配置不存在时） =====
+if [ -w "$(dirname "$LOGROTATE_CONF")" ] && [ ! -f "$LOGROTATE_CONF" ]; then
   cat > "$LOGROTATE_CONF" <<EOF
 $LOG {
     # 超过 10MB 才轮转
@@ -66,19 +102,21 @@ set_cronjob() {
   }
 
   # 1. 生成随机分钟 (0-59)，基于主机名保证每台机器固定但各不相同
-  local seed=$(echo "$(hostname)" | cksum | cut -d' ' -f1)
+  local seed
+  seed="$(echo "$(hostname)" | cksum | cut -d' ' -f1)"
   local rand_min=$(( seed % 60 ))
 
   # 2. 构造命令部分和完整行
   # 唯一特征标识：bash $RUNNER
   local cmd_part="bash $RUNNER"
 
-  # 如果有参数，拼接到命令中
-  local full_cmd_with_args
+  # 如果有参数，拼接到命令中（每个参数单独加引号，防止目录名含空格被 crontab 拆开）
+  local full_cmd_with_args="$cmd_part"
   if [ "${#COMPOSE_DIRS[@]}" -gt 0 ]; then
-    full_cmd_with_args="$cmd_part ${COMPOSE_DIRS[*]}"
-  else
-    full_cmd_with_args="$cmd_part"
+    local d
+    for d in "${COMPOSE_DIRS[@]}"; do
+      full_cmd_with_args="$full_cmd_with_args '$d'"
+    done
   fi
 
   # 最终的 cron 行：随机分钟 每小时 执行
@@ -125,7 +163,7 @@ COMPOSE_DIRS=("$@")
 # 有效compose目录
 VALID_COMPOSE_DIRS=()
 # 校验compose目录
-for dir in "${COMPOSE_DIRS[@]}"; do
+for dir in ${COMPOSE_DIRS[@]+"${COMPOSE_DIRS[@]}"}; do
   if [ ! -d "$dir" ]; then
     echo "❌ directory not found: $dir"
     continue
@@ -178,6 +216,9 @@ check_network_env() {
 check_network_env
 
 CURL_OPTS=(
+  # 关键：HTTP >=400 时直接失败退出码非 0，否则 404 错误页会被当成脚本内容执行，
+  # 而且 GitHub -> Gitee 的备用源逻辑永远不会触发
+  --fail
   # 静默执行，不展示下载进度条
   --silent
   # 有错误提示
@@ -197,51 +238,89 @@ CURL_OPTS=(
 GITHUB_URL="https://raw.githubusercontent.com/renkx/s/main/docker/docker_auto_update.sh"
 GITEE_URL="https://gitee.com/renkx/ss/raw/main/docker/docker_auto_update.sh"
 
+# ===== 安全临时目录（避免 /tmp 固定文件名被本地用户预置/软链投毒，也避免并发互踩）=====
+umask 077
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/docker_auto_update.XXXXXX")" || {
+  echo "❌ 无法创建安全临时目录"
+  exit 1
+}
+TMP_SCRIPT="$TMP_DIR/update.sh"
+TMP_ERR="$TMP_DIR/curl.err"
+cleanup_tmp() { rm -rf "$TMP_DIR"; }
+trap cleanup_tmp EXIT INT TERM
+
+# 下载并校验：必须拿到真正的脚本（首行是 shebang），而不是 404/错误页/HTML
+download_from() {
+  local url="$1"
+  if ! curl "${CURL_OPTS[@]}" "$url" > "$TMP_SCRIPT" 2>"$TMP_ERR"; then
+    return 1
+  fi
+  if ! head -n 1 "$TMP_SCRIPT" | grep -q '^#!'; then
+    echo "⚠️ 下载内容不像脚本（可能是错误页），拒绝执行"
+    return 1
+  fi
+  return 0
+}
+
+OK_DL=0
 if [[ "$IsGlobal" == "1" ]]; then
   echo "🌍 检测到海外环境，优先使用 GitHub 源：$GITHUB_URL"
   # 尝试读取 GitHub，如果失败则自动切换到 Gitee
-  if curl "${CURL_OPTS[@]}" "$GITHUB_URL" > /tmp/dynamic_docker_auto_update.sh 2>/tmp/docker_auto_update_curl_err.log; then
+  if download_from "$GITHUB_URL"; then
     echo "🚀 GitHub 源下载成功"
+    OK_DL=1
   else
     echo "⚠️ GitHub 连接超时或失败，错误日志如下："
-    cat /tmp/docker_auto_update_curl_err.log
-    rm -f /tmp/docker_auto_update_curl_err.log
+    cat "$TMP_ERR"
     echo "🔄 正在尝试切换到 Gitee 备用源：$GITEE_URL"
-    if ! curl "${CURL_OPTS[@]}" "$GITEE_URL" > /tmp/dynamic_docker_auto_update.sh; then
-      echo "❌ 所有更新源均不可用，执行失败"
-      exit 1
+    if download_from "$GITEE_URL"; then
+      echo "🚀 Gitee 备用源下载成功"
+      OK_DL=1
     fi
   fi
 else
   echo "🇨🇳 检测到国内环境，使用 Gitee 源：$GITEE_URL"
-  if ! curl "${CURL_OPTS[@]}" "$GITEE_URL" > /tmp/dynamic_docker_auto_update.sh; then
-    echo "❌ Gitee 源下载失败"
-    exit 1
+  if download_from "$GITEE_URL"; then
+    echo "🚀 Gitee 源下载成功"
+    OK_DL=1
+  else
+    echo "⚠️ Gitee 源下载失败，错误日志如下："
+    cat "$TMP_ERR"
+    # 备用：尝试 GitHub
+    echo "🔄 正在尝试切换到 GitHub 备用源：$GITHUB_URL"
+    if download_from "$GITHUB_URL"; then
+      echo "🚀 GitHub 备用源下载成功"
+      OK_DL=1
+    fi
   fi
 fi
 
-# 直接执行下载好的临时脚本
+if [ "$OK_DL" -ne 1 ]; then
+  echo "❌ 所有更新源均不可用，执行失败"
+  exit 1
+fi
+
+# 直接执行下载好的临时脚本（退出时由 trap 统一清理临时目录）
 if [ "${#VALID_COMPOSE_DIRS[@]}" -gt 0 ]; then
-  if ! bash /tmp/dynamic_docker_auto_update.sh "${VALID_COMPOSE_DIRS[@]}"; then
+  if ! bash "$TMP_SCRIPT" "${VALID_COMPOSE_DIRS[@]}"; then
     echo "❌ 更新脚本执行失败"
-    rm -f /tmp/dynamic_docker_auto_update.sh
     exit 1
   fi
 else
-  if ! bash /tmp/dynamic_docker_auto_update.sh; then
+  if ! bash "$TMP_SCRIPT"; then
     echo "❌ 更新脚本执行失败"
-    rm -f /tmp/dynamic_docker_auto_update.sh
     exit 1
   fi
 fi
-rm -f /tmp/dynamic_docker_auto_update.sh
-rm -f /tmp/docker_auto_update_curl_err.log
 
 EOF
 
   chmod +x "$RUNNER"
   log "✅ 已生成 cron: $RUNNER"
 }
+
+# 本次运行是否真正更新过容器/镜像（决定末尾是否只做一次清理）
+CHANGED=0
 
 # compose更新
 docker_compose_update() {
@@ -252,19 +331,20 @@ docker_compose_update() {
     return
   }
 
-  # --- 新增：判断是否存在 deploy.sh ---
-  local COMPOSE_CMD
+  # --- 判断是否存在 deploy.sh（用数组保存命令，避免路径含空格时靠单词拆分出错）---
+  local -a COMPOSE_CMD
   if [ -f "./deploy.sh" ]; then
     chmod +x "./deploy.sh"  # 确保有执行权限
-    COMPOSE_CMD="./deploy.sh"
+    COMPOSE_CMD=(./deploy.sh)
     log "⚡️ 检测到 deploy.sh，将使用自定义脚本执行命令"
   else
-    COMPOSE_CMD="docker compose"
+    COMPOSE_CMD=(docker compose)
   fi
   # ---------------------------------
 
   # 读取 compose.yml 中的 services
-  SERVICES=$($COMPOSE_CMD config --services 2>/dev/null || true)
+  local SERVICES
+  SERVICES=$("${COMPOSE_CMD[@]}" config --services 2>/dev/null || true)
 
   [ -z "$SERVICES" ] && {
     log "⚠️ 未解析到任何 services，跳过: $dir"
@@ -272,15 +352,16 @@ docker_compose_update() {
   }
 
   # 严格找出“已运行”的 services（取交集）
-  RUNNING_SERVICES=()
+  local -a RUNNING_SERVICES=()
+  local svc status
 
   for svc in $SERVICES; do
-    status=$($COMPOSE_CMD ps "$svc" --status running --services 2>/dev/null)
+    status=$("${COMPOSE_CMD[@]}" ps "$svc" --status running --services 2>/dev/null)
     if [ -n "$status" ]; then
       # --- 校验 auto.update 标签 ---
       # 获取该服务对应容器的 ID (取第一个)
       local container_id
-      container_id=$($COMPOSE_CMD ps -q "$svc" | head -n 1)
+      container_id=$("${COMPOSE_CMD[@]}" ps -q "$svc" | head -n 1)
 
       if [ -n "$container_id" ]; then
         local auto_update
@@ -303,18 +384,27 @@ docker_compose_update() {
 
   log "待更新 services: ${RUNNING_SERVICES[*]}"
 
-  # pull 已运行 service 的镜像
+  # pull 已运行 service 的镜像（检查退出码，失败记入日志，方便排查；单个失败不阻断其余）
+  local pull_failed=0
   for svc in "${RUNNING_SERVICES[@]}"; do
     log "拉取镜像: $svc"
-    $COMPOSE_CMD pull "$svc" >> "$LOG" 2>&1
+    if ! "${COMPOSE_CMD[@]}" pull "$svc" >> "$LOG" 2>&1; then
+      log "⚠️ 拉取失败: $svc（继续，重建时可能沿用旧镜像）"
+      pull_failed=$((pull_failed + 1))
+    fi
   done
 
-  # 只重建待更新的 service
+  # 只重建待更新的 service（检查退出码；用输出里是否出现 Recreated/Created 判断是否真动了容器）
   log "重建 services"
-  $COMPOSE_CMD up -d "${RUNNING_SERVICES[@]}" >> "$LOG" 2>&1
-
-  # 清理无用镜像
-  cleanup_images
+  local up_out up_rc
+  up_out=$("${COMPOSE_CMD[@]}" up -d "${RUNNING_SERVICES[@]}" 2>&1); up_rc=$?
+  printf '%s\n' "$up_out" >> "$LOG"
+  if [ "$up_rc" -ne 0 ]; then
+    log "❌ up -d 失败: $dir（详见日志）"
+  elif [[ "$up_out" == *"Created"* ]]; then
+    # 含 Recreated / Created，说明有容器被重建；仅 "Running" 表示什么都没变
+    CHANGED=1
+  fi
 
   log "===== 更新完成: $dir ====="
 }
@@ -323,8 +413,12 @@ docker_compose_update() {
 update_docker_run_containers() {
   log "===== 开始检查 docker run 野生容器 ====="
 
-  # 先获取符合条件的容器 ID
-  mapfile -t CONTAINERS < <(
+  # 先获取符合条件的容器 ID（用 while read 兼容 bash 3.2，避免 mapfile 缺失导致崩溃）
+  local -a CONTAINERS=()
+  local _line
+  while IFS= read -r _line; do
+    [ -n "$_line" ] && CONTAINERS+=("$_line")
+  done < <(
     docker ps \
       --filter "label=auto.update=true" \
       --format '{{.ID}}'
@@ -353,6 +447,13 @@ update_docker_run_containers() {
       continue
     fi
 
+    # 跳过 compose 管理的容器（compose 的 label 也会匹配 auto.update=true，
+    # 交给上面的 docker_compose_update 处理；注意 docker 的 label=!key 负向过滤在 29.x 上不生效，只能显式排除）
+    compose_project=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' "$cid" 2>/dev/null || true)
+    if [ -n "$compose_project" ]; then
+      continue
+    fi
+
     log "🔍 检查镜像: $image ($name)"
     docker pull "$image" >> "$LOG" 2>&1 || {
       log "⚠️ 镜像拉取失败，跳过: $name"
@@ -367,39 +468,84 @@ update_docker_run_containers() {
       continue
     fi
 
-    # 取旧容器的 auto.update 相关 label
-    labels=$(
-      docker inspect "$cid" \
-        --format '{{ range $k, $v := .Config.Labels }}{{ $k }}={{ $v }}{{ "\n" }}{{ end }}' |
-      grep '^auto.update' |
-      sed "s/'/'\\\\''/g" | \
-      sed "s|^|--label '|; s|$|'|" |
-      tr '\n' ' '
-    )
-    # 防止以后 auto.update.run 里再带 label 自身，越更新越长
-    run_cmd="$(echo "$run_cmd" | sed -E "s/--label[[:space:]]+'?auto.update[^']*'?[[:space:]]*//g")"
-    # 把 label 注入到 docker run（只替换第一次出现的 docker run）
-    new_run_cmd="${run_cmd/docker run /docker run $labels}"
+    # ===== 用「按 token 解析」重建命令，替代原来会跨引号错配的 sed =====
+    # run_cmd 来自我们自己打的 label，内容可信；用 eval 分词后逐项处理，
+    # 既能精确剔除旧的 auto.update 系列 label，也不会破坏带空格/引号的参数
+    argv=()
+    # shellcheck disable=SC2086
+    eval "argv=($run_cmd)"
 
-    log "🔁 重建命令:"
-    log "$new_run_cmd"
+    filtered=()
+    idx=0
+    while [ "$idx" -lt ${#argv[@]} ]; do
+      tok="${argv[$idx]}"
+      # --label / -l 后面紧跟 auto.update* 时，整对一起丢掉
+      if { [ "$tok" = "--label" ] || [ "$tok" = "-l" ]; } && [[ "${argv[$((idx + 1))]:-}" == auto.update* ]]; then
+        idx=$((idx + 2))
+        continue
+      fi
+      # --label=auto.update* 这种等号写法
+      if [[ "$tok" == --label=auto.update* || "$tok" == -l=auto.update* ]]; then
+        idx=$((idx + 1))
+        continue
+      fi
+      filtered+=("$tok")
+      idx=$((idx + 1))
+    done
 
-    log "♻️ 更新 $name"
-    docker rm -f "$name" >> "$LOG" 2>&1 || {
-      log "❌ 删除失败，跳过: $name"
+    # 规范化后的 run 命令（不含 auto.update label），作为下一次更新的 label 存回去，
+    # 用 %q 转义，保证下次 eval 能原样还原，避免越更新越长的自我嵌套问题
+    base_run_cmd="$(printf '%q ' "${filtered[@]}")"
+
+    # 重新注入最新的 auto.update label，插在 `run` 之后、镜像名之前
+    new_argv=()
+    injected=0
+    for tok in "${filtered[@]}"; do
+      new_argv+=("$tok")
+      if [ "$injected" -eq 0 ] && [ "$tok" = "run" ]; then
+        new_argv+=(
+          --label "auto.update=true"
+          --label "auto.update.image=$image"
+          --label "auto.update.run=$base_run_cmd"
+        )
+        injected=1
+      fi
+    done
+
+    if [ "$injected" -eq 0 ]; then
+      log "❌ 未能在命令中定位 run 关键字，放弃重建: $name"
       continue
-    }
+    fi
 
-    bash -c "$new_run_cmd" >> "$LOG" 2>&1 || {
-      log "❌ 重建失败: $name"
+    log "🔁 重建命令: ${new_argv[*]}"
+
+    # ===== 先停旧容器并改名保留，等新容器确认起来后再删，失败则回滚，避免停机 =====
+    backup_name="${name}.old-$(date +%s)"
+    if ! docker stop "$name" >> "$LOG" 2>&1; then
+      log "❌ 停止旧容器失败，跳过: $name"
       continue
-    }
+    fi
+    if ! docker rename "$name" "$backup_name" >> "$LOG" 2>&1; then
+      log "❌ 备份改名失败，尝试启动原容器"
+      docker start "$name" >> "$LOG" 2>&1 || true
+      continue
+    fi
 
-    log "✅ $name 更新完成"
+    if "${new_argv[@]}" >> "$LOG" 2>&1 && [ -n "$(docker ps -qf "name=^/${name}$" 2>/dev/null)" ]; then
+      log "♻️ 新容器已启动，移除旧容器 $backup_name"
+      docker rm -f "$backup_name" >> "$LOG" 2>&1 || true
+      CHANGED=1
+      log "✅ $name 更新完成"
+    else
+      log "❌ 重建失败: $name，正在回滚到旧容器"
+      docker rm -f "$name" >> "$LOG" 2>&1 || true
+      if docker rename "$backup_name" "$name" >> "$LOG" 2>&1 && docker start "$name" >> "$LOG" 2>&1; then
+        log "↩️ $name 已回滚并恢复运行（镜像未更新）"
+      else
+        log "🚨 回滚失败！旧容器保留为 $backup_name，请手动检查"
+      fi
+    fi
   done
-
-  # 清理无用镜像
-  cleanup_images
 
   log "===== docker run 野生容器 更新完成 ====="
 }
@@ -428,3 +574,10 @@ else
 fi
 
 update_docker_run_containers
+
+# ===== 全量镜像清理只在末尾做一次，且仅当本次真正更新过才做，避免多项目重复 prune 与无谓扫描 =====
+if [ "$CHANGED" -eq 1 ]; then
+  cleanup_images
+else
+  log "ℹ️ 本次无镜像变更，跳过清理"
+fi
