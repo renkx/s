@@ -544,7 +544,8 @@ action_logic() {
 
 # 交互式菜单界面
 menu() {
-    clear
+    echo
+    echo -e "—————————————— 返回菜单 ——————————————"
     echo -e "${GreenBG}—————————————— 安装向导 ——————————————${Font}"
     local item menu_id menu_label _
     for item in "${MENU_ITEMS[@]}"; do
