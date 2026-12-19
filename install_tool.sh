@@ -443,8 +443,17 @@ menu() {
 
     echo -e " 当前拥塞控制算法为: ${Green}${net_congestion_control}${Font} 当前队列算法为: ${Green}${net_qdisc}${Font} "
 
-    read -rp " 请输入数字：" menu_num < /dev/tty
-    action_logic "$menu_num"
+    while true; do
+        read -e -rp " 请输入数字：" menu_num < /dev/tty || return 1
+        menu_num=$(printf '%s' "$menu_num" | tr -d '[:space:]')
+
+        if [[ "$menu_num" =~ ^(0|1|2|3|4|5|6|7|8|9|10|11|100|110|120|666)$ ]]; then
+            action_logic "$menu_num"
+            break
+        fi
+
+        echo_error "无效选项 [$menu_num]，请输入菜单中的数字"
+    done
 }
 
 # 脚本执行入口判断
@@ -460,6 +469,6 @@ else
         # 如果没有 exit，则在 menu 执行完后回到这里继续下一次循环
         # 增加一个简单的暂停，方便用户看清上一个命令的结果
         echo -e "\n${Info} 按任意键回到菜单..."
-        read -n 1 < /dev/tty
+        read -r -n 1 < /dev/tty || true
     done
 fi
