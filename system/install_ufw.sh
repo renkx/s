@@ -354,6 +354,7 @@ EOF
 # --- 核心同步与维护逻辑 ---
 sync_all() {
   FAIL2BAN_CHANGED=0
+  local current_port
   echo -e "\n\033[1m>>> 正在启动自动化安全配置同步 <<<\033[0m\n"
   # 同步 logrotate 配置
   sync_logrotate
@@ -397,6 +398,7 @@ sync_all() {
   fi
 
   echo_info "正在同步 Fail2ban 配置..."
+  current_port=$(get_current_ssh_port)
 
   # 只有当日志文件不存在时才初始化，避免干扰已有的日志流
   if [ ! -f /var/log/fail2ban.log ]; then
