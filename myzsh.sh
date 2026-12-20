@@ -65,13 +65,19 @@ OS_ID_LIKE=${ID_LIKE:-}
 zshrc_file="$HOME/.zshrc"
 ZSH="$HOME/.oh-my-zsh"
 TEMP_ZSHRC=""
+TEMP_ZSHRC_RESULT=""
 TEMP_CLONE_DIR=""
 OHMYZSH_REPO=""
 PLUGIN_REPO_PREFIX=""
+ZSHRC_START_MARKER="# >>> myzsh managed config >>>"
+ZSHRC_END_MARKER="# <<< myzsh managed config <<<"
 
 cleanup_temp_files() {
   if [[ -n "$TEMP_ZSHRC" ]] && ! rm -f "$TEMP_ZSHRC"; then
     echo_error "无法清理临时文件: $TEMP_ZSHRC"
+  fi
+  if [[ -n "$TEMP_ZSHRC_RESULT" ]] && ! rm -f "$TEMP_ZSHRC_RESULT"; then
+    echo_error "无法清理临时文件: $TEMP_ZSHRC_RESULT"
   fi
   if [[ -n "$TEMP_CLONE_DIR" ]] && ! rm -rf "$TEMP_CLONE_DIR"; then
     echo_error "无法清理临时目录: $TEMP_CLONE_DIR"
@@ -90,7 +96,7 @@ configure_repo_urls() {
   fi
 }
 
-required_commands=(cmp install mktemp dirname rm mkdir mv grep diff date cp)
+required_commands=(cat cmp install mktemp dirname rm mkdir mv grep date cp)
 for required_command in "${required_commands[@]}"; do
   if ! command_exists "$required_command"; then
     echo_error "缺少必要命令: $required_command"
@@ -197,8 +203,40 @@ configure_git_status() {
   echo_ok "已设置全局 Git 状态检查配置"
 }
 
+is_ohmyzsh_source() {
+  [[ "$1" =~ ^[[:space:]]*(source|\.)[[:space:]]+.*oh-my-zsh\.sh ]]
+}
+
+write_zshrc_block() {
+  printf '%s\n' "$ZSHRC_START_MARKER"
+  cat "$TEMP_ZSHRC"
+  printf '%s\n' "$ZSHRC_END_MARKER"
+}
+
 edit_zshrc() {
-  local backup_timestamp diff_status
+  local backup_timestamp start_count end_count source_count
+  local in_block found_source line
+
+  if [[ "$OS_TYPE" != "Linux" && "$OS_TYPE" != "Darwin" ]]; then
+    echo_error "暂不支持为此系统管理 .zshrc: $OS_TYPE"
+    return 1
+  fi
+
+  if [[ "$OS_TYPE" == "Darwin" && ( -e "$zshrc_file" || -L "$zshrc_file" ) ]]; then
+    if [[ -f "$zshrc_file" && ! -L "$zshrc_file" ]]; then
+      :
+    else
+      echo_error "macOS .zshrc 不是普通文件，拒绝修改: $zshrc_file"
+      return 1
+    fi
+  elif [[ -L "$zshrc_file" ]]; then
+    echo_error ".zshrc 是符号链接，拒绝自动修改: $zshrc_file"
+    return 1
+  elif [[ -e "$zshrc_file" && ! -f "$zshrc_file" ]]; then
+    echo_error ".zshrc 路径存在但不是普通文件: $zshrc_file"
+    return 1
+  fi
+
   TEMP_ZSHRC=$(mktemp)
   cat >"$TEMP_ZSHRC" <<'EOF'
 # 解决zsh:no matches found问题
@@ -247,8 +285,73 @@ proxy_off() {
 }
 EOF
 
-  if [[ -f "$zshrc_file" ]] && cmp -s "$zshrc_file" "$TEMP_ZSHRC"; then
-    echo_info ".zshrc 内容未变化，跳过替换"
+  TEMP_ZSHRC_RESULT=$(mktemp)
+
+  if [[ -f "$zshrc_file" ]]; then
+    start_count=$(grep -Fxc "$ZSHRC_START_MARKER" "$zshrc_file" || true)
+    end_count=$(grep -Fxc "$ZSHRC_END_MARKER" "$zshrc_file" || true)
+
+    if [[ "$start_count" == "1" && "$end_count" == "1" ]]; then
+      in_block=0
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == "$ZSHRC_START_MARKER" ]]; then
+          if [[ "$in_block" == "1" ]]; then
+            echo_error ".zshrc 中的 myzsh 区块标记顺序无效"
+            return 1
+          fi
+          printf '%s\n' "$ZSHRC_START_MARKER"
+          cat "$TEMP_ZSHRC"
+          in_block=1
+        elif [[ "$line" == "$ZSHRC_END_MARKER" ]]; then
+          if [[ "$in_block" != "1" ]]; then
+            echo_error ".zshrc 中的 myzsh 区块标记顺序无效"
+            return 1
+          fi
+          in_block=0
+          printf '%s\n' "$ZSHRC_END_MARKER"
+        elif [[ "$in_block" == "0" ]]; then
+          printf '%s\n' "$line"
+        fi
+      done <"$zshrc_file" >"$TEMP_ZSHRC_RESULT"
+      if [[ "$in_block" != "0" ]]; then
+        echo_error ".zshrc 中的 myzsh 区块没有结束标记"
+        return 1
+      fi
+    elif [[ "$start_count" != "0" || "$end_count" != "0" ]]; then
+      echo_error ".zshrc 中的 myzsh 标记缺失或重复，拒绝修改"
+      return 1
+    elif [[ "$OS_TYPE" == "Linux" ]]; then
+      write_zshrc_block >"$TEMP_ZSHRC_RESULT"
+    else
+      source_count=$(grep -Ec '^[[:space:]]*(source|\.)[[:space:]]+.*oh-my-zsh\.sh' "$zshrc_file" || true)
+      if (( source_count > 1 )); then
+        echo_error ".zshrc 中发现多个 Oh My Zsh 加载语句，拒绝自动迁移"
+        return 1
+      fi
+
+      found_source=0
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$found_source" == "0" ]] && is_ohmyzsh_source "$line"; then
+          write_zshrc_block
+          found_source=1
+        else
+          printf '%s\n' "$line"
+        fi
+      done <"$zshrc_file" >"$TEMP_ZSHRC_RESULT"
+
+      if [[ "$found_source" == "0" ]]; then
+        if [[ -s "$TEMP_ZSHRC_RESULT" ]]; then
+          printf '\n' >>"$TEMP_ZSHRC_RESULT"
+        fi
+        write_zshrc_block >>"$TEMP_ZSHRC_RESULT"
+      fi
+    fi
+  else
+    write_zshrc_block >"$TEMP_ZSHRC_RESULT"
+  fi
+
+  if [[ -f "$zshrc_file" ]] && cmp -s "$zshrc_file" "$TEMP_ZSHRC_RESULT"; then
+    echo_info ".zshrc 托管区块内容未变化"
   else
     if [[ -f "$zshrc_file" ]]; then
       if ! backup_timestamp=$(date +%Y%m%d%H%M%S); then
@@ -260,25 +363,20 @@ EOF
         return 1
       fi
       echo_info "已备份旧的 .zshrc"
-      diff_status=0
-      diff -u "$zshrc_file" "$TEMP_ZSHRC" || diff_status=$?
-      if (( diff_status > 1 )); then
-        echo_error "比较新旧 .zshrc 失败"
-        return 1
-      fi
     fi
-    if ! install -m 0600 "$TEMP_ZSHRC" "$zshrc_file"; then
-      echo_error "替换 .zshrc 失败"
+    if ! install -m 0600 "$TEMP_ZSHRC_RESULT" "$zshrc_file"; then
+      echo_error "写入 .zshrc 失败"
       return 1
     fi
-    echo_ok "替换 .zshrc 文件完成"
+    echo_ok "已写入 .zshrc 托管区块"
   fi
 
-  if ! rm -f "$TEMP_ZSHRC"; then
-    echo_error "无法清理临时文件: $TEMP_ZSHRC"
+  if ! rm -f "$TEMP_ZSHRC" "$TEMP_ZSHRC_RESULT"; then
+    echo_error "无法清理 .zshrc 临时文件"
     return 1
   fi
   TEMP_ZSHRC=""
+  TEMP_ZSHRC_RESULT=""
 
   configure_git_status
 }
@@ -453,5 +551,7 @@ edit_zshrc
 set_default_shell
 
 echo_ok "安装流程完成"
-echo_info "配置文件: $zshrc_file"
-echo_info "如需立即加载配置，请执行: source \"$zshrc_file\""
+if [[ -e "$zshrc_file" ]]; then
+  echo_info "配置文件: $zshrc_file"
+  echo_info "如需立即加载配置，请执行: source \"$zshrc_file\""
+fi
