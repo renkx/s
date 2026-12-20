@@ -31,11 +31,32 @@ echo_error() {
   printf '%b %b %s %b\n' "$Error" "$RedBG" "$*" "$Font" >&2
 }
 
+declare -a TEMP_FILES=()
+declare -a TEMP_DIRS=()
+
+cleanup_temp_resources() {
+  local path
+  for path in "${TEMP_FILES[@]}"; do
+    [[ -n "$path" ]] && rm -f -- "$path"
+  done
+  for path in "${TEMP_DIRS[@]}"; do
+    [[ -n "$path" && -d "$path" ]] && rm -rf -- "$path"
+  done
+}
+
+trap cleanup_temp_resources EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # APT 可能正在由 unattended-upgrades 等进程占用。
 # 使用临时包装器拦截 apt/apt-get，使远程关联脚本也会等待锁释放。
 setup_apt_lock_wrapper() {
-  local wrapper_dir="${TMPDIR:-/tmp}/renkx-apt-lock-bin"
-  mkdir -p "$wrapper_dir"
+  local wrapper_dir
+  wrapper_dir=$(mktemp -d "${TMPDIR:-/tmp}/renkx-apt-lock-bin.XXXXXX") || {
+    echo_error "无法创建安全的 APT 包装目录"
+    return 1
+  }
+  TEMP_DIRS+=("$wrapper_dir")
 
   cat > "$wrapper_dir/apt" <<'EOF'
 #!/bin/bash
@@ -85,6 +106,10 @@ EOF
   export APT_LOCK_WAIT_TIMEOUT="${APT_LOCK_WAIT_TIMEOUT:-600}"
 }
 
+current_timestamp() {
+  date '+%Y-%m-%d %H:%M:%S'
+}
+
 run_step() {
   local cmd=${1:-}
   if [ -z "$cmd" ]; then
@@ -92,12 +117,18 @@ run_step() {
       return 1
   fi
   shift
+  local start_seconds=$SECONDS
+  local start_time
+  start_time=$(current_timestamp)
   echo "------------------------------------------------------"
   echo_info "正在执行: $cmd $*"
+  echo_info "开始时间: $start_time"
   if "$cmd" "$@"; then
       echo_ok "$cmd 执行成功"
+      echo_info "耗时: $((SECONDS - start_seconds)) 秒"
   else
       echo_error "$cmd 执行失败，666 流程已停止"
+      echo_info "耗时: $((SECONDS - start_seconds)) 秒"
       return 1
   fi
 }
@@ -105,6 +136,23 @@ run_step() {
 # 检查当前用户是否为 root 用户
 if [ "$EUID" -ne 0 ]; then
   echo_error "请使用 root 用户身份运行此脚本"
+  exit 1
+fi
+
+# 在修改系统之前完成发行版检查。
+if [ ! -r /etc/os-release ]; then
+  echo_error "无法读取 /etc/os-release，无法识别操作系统"
+  exit 1
+fi
+# shellcheck disable=SC1091
+source '/etc/os-release'
+
+OS_ID="${ID:-}"
+OS_ID_LIKE="${ID_LIKE:-}"
+if [[ "$OS_ID" != "debian" && "$OS_ID" != "ubuntu" &&
+      " $OS_ID_LIKE " != *" debian "* &&
+      " $OS_ID_LIKE " != *" ubuntu "* ]]; then
+  echo_error "此脚本仅支持 Debian/Ubuntu 系统，当前系统: ${PRETTY_NAME:-$OS_ID}"
   exit 1
 fi
 
@@ -137,25 +185,6 @@ ensure_sudo_command() {
 }
 
 ensure_sudo_command
-
-# 获取系统相关参数
-if [ ! -r /etc/os-release ]; then
-  echo_error "无法读取 /etc/os-release，无法识别操作系统"
-  exit 1
-fi
-source '/etc/os-release'
-
-OS_ID="${ID:-}"
-OS_ID_LIKE="${ID_LIKE:-}"
-if [[ "$OS_ID" != "debian" && "$OS_ID" != "ubuntu" &&
-      " $OS_ID_LIKE " != *" debian "* &&
-      " $OS_ID_LIKE " != *" ubuntu "* ]]; then
-  echo_error "此脚本仅支持 Debian/Ubuntu 系统，当前系统: ${PRETTY_NAME:-$OS_ID}"
-  exit 1
-fi
-
-# 从VERSION中提取发行版系统的英文名称，为了在debian/ubuntu下添加相对应的Nginx apt源
-VERSION=$(echo "${VERSION}" | awk -F "[()]" '{print $2}')
 
 # 检测网络
 check_network_env() {
@@ -234,6 +263,7 @@ remote_execute() {
         echo_error "无法创建临时文件"
         return 1
     }
+    TEMP_FILES+=("$temp_file")
 
     if ! curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
         --connect-timeout 10 --max-time 120 \
@@ -329,6 +359,27 @@ clean_system_rubbish() {
   local journal_size="${CLEAN_JOURNAL_SIZE:-100M}"
   local docker_cache_hours="${CLEAN_DOCKER_CACHE_HOURS:-168}"
   local core_days="${CLEAN_CORE_DAYS:-7}"
+
+  if [[ ! "$tmp_days" =~ ^[0-9]+$ ]]; then
+      echo_error "CLEAN_TMP_DAYS 必须是非负整数，当前值: $tmp_days"
+      return 1
+  fi
+  if [[ ! "$journal_days" =~ ^[0-9]+$ ]]; then
+      echo_error "CLEAN_JOURNAL_DAYS 必须是非负整数，当前值: $journal_days"
+      return 1
+  fi
+  if [[ ! "$journal_size" =~ ^[1-9][0-9]*[KMG]?$ ]]; then
+      echo_error "CLEAN_JOURNAL_SIZE 格式无效，当前值: $journal_size"
+      return 1
+  fi
+  if [[ ! "$docker_cache_hours" =~ ^[0-9]+$ ]]; then
+      echo_error "CLEAN_DOCKER_CACHE_HOURS 必须是非负整数，当前值: $docker_cache_hours"
+      return 1
+  fi
+  if [[ ! "$core_days" =~ ^[0-9]+$ ]]; then
+      echo_error "CLEAN_CORE_DAYS 必须是非负整数，当前值: $core_days"
+      return 1
+  fi
 
   if [[ "$dry_run" == true ]]; then
       echo_info "预览模式：不会实际删除或卸载任何内容"
@@ -541,8 +592,15 @@ check_status() {
   case "$kernel_status" in
       "BBR"|"BBRplus")
           # 检查当前算法是否匹配内核类型，或者是否为常见的 bbr 变体
-          if [[ "$net_congestion_control" =~ (bbr|bbrplus|bbr2|tsunami|nanqinlang) ]] &&
-             [[ " $available_congestion_control " =~ " $net_congestion_control " ]]; then
+          local congestion_available=false algorithm
+          for algorithm in $available_congestion_control; do
+              if [[ "$algorithm" == "$net_congestion_control" ]]; then
+                  congestion_available=true
+                  break
+              fi
+          done
+          if [[ "$net_congestion_control" =~ ^(bbr|bbrplus|bbr2|tsunami|nanqinlang) ]] &&
+             [[ "$congestion_available" == true ]]; then
               run_status="${net_congestion_control} 启动成功"
           else
               run_status="插件未启动"
@@ -607,23 +665,46 @@ install_supervisor() {
   remote_execute "system/supervisor_auto.sh" deploy
 }
 
-# 菜单项注册表：编号、菜单文字和执行函数共用同一份数据
-MENU_ITEMS=(
-    "0|退出|exit_menu"
-    "1|系统优化|optimizing_system"
-    "2|安装 系统基础|install_base"
-    "3|安装 ufw、fail2ban|install_ufw"
-    "4|安装 docker|install_docker"
-    "5|安装 on-my-zsh|install_on_my_zsh"
-    "6|更新 motd|update_motd"
-    "7|更新 nameserver|update_nameserver"
-    "8|部署 supervisor|install_supervisor"
-    "9|清理系统垃圾|clean_system_rubbish"
-    "10|移除云厂商软件|remove_cloud_pkg"
-    "100|虚拟内存设置|update_swap"
-    "110|安装acme命令动态配置域名证书|install_acme"
-    "120|安装docker容器自动更新|install_docker_auto_update"
-    "666|一键 100、1、2、3、4、5、6、8、9|run_all"
+# 菜单项注册表：编号、菜单文字和执行函数分别维护。
+declare -a MENU_IDS=(
+    "0" "1" "2" "3" "4" "5" "6" "7" "8" "9"
+    "10" "100" "110" "120" "666"
+)
+
+declare -A MENU_LABELS=(
+    ["0"]="退出"
+    ["1"]="系统优化"
+    ["2"]="安装 系统基础"
+    ["3"]="安装 ufw、fail2ban"
+    ["4"]="安装 docker"
+    ["5"]="安装 on-my-zsh"
+    ["6"]="更新 motd"
+    ["7"]="更新 nameserver"
+    ["8"]="部署 supervisor"
+    ["9"]="清理系统垃圾"
+    ["10"]="移除云厂商软件"
+    ["100"]="虚拟内存设置"
+    ["110"]="安装acme命令动态配置域名证书"
+    ["120"]="安装docker容器自动更新"
+    ["666"]="一键 100、1、2、3、4、5、6、8、9"
+)
+
+declare -A MENU_ACTIONS=(
+    ["0"]="exit_menu"
+    ["1"]="optimizing_system"
+    ["2"]="install_base"
+    ["3"]="install_ufw"
+    ["4"]="install_docker"
+    ["5"]="install_on_my_zsh"
+    ["6"]="update_motd"
+    ["7"]="update_nameserver"
+    ["8"]="install_supervisor"
+    ["9"]="clean_system_rubbish"
+    ["10"]="remove_cloud_pkg"
+    ["100"]="update_swap"
+    ["110"]="install_acme"
+    ["120"]="install_docker_auto_update"
+    ["666"]="run_all"
 )
 
 exit_menu() {
@@ -659,18 +740,29 @@ action_logic() {
     }
     shift
 
-    local item id action
-    for item in "${MENU_ITEMS[@]}"; do
-        IFS='|' read -r id _ action <<< "$item"
-        if [[ "$id" == "$cmd_num" ]]; then
-            if ! declare -F "$action" >/dev/null; then
-                echo_error "未找到指令对应的函数 [$action]"
-                return 1
-            fi
-            "$action" "$@"
-            return
+    local action="${MENU_ACTIONS[$cmd_num]:-}"
+    if [[ -n "$action" ]]; then
+        if ! declare -F "$action" >/dev/null; then
+            echo_error "未找到指令对应的函数 [$action]"
+            return 1
         fi
-    done
+
+        local start_seconds=$SECONDS
+        local start_time
+        start_time=$(current_timestamp)
+        echo_info "开始时间: $start_time"
+        if "$action" "$@"; then
+            echo_ok "$action 执行成功"
+            echo_info "耗时: $((SECONDS - start_seconds)) 秒"
+            return 0
+        else
+            local status
+            status=$?
+            echo_error "$action 执行失败"
+            echo_info "耗时: $((SECONDS - start_seconds)) 秒"
+            return "$status"
+        fi
+    fi
 
     echo_error "无效的指令 [$cmd_num]"
     return 1
@@ -681,10 +773,9 @@ menu() {
     echo
     echo -e "—————————————— 返回菜单 ——————————————"
     echo -e "${GreenBG}—————————————— 安装向导 ——————————————${Font}"
-    local item menu_id menu_label _
-    for item in "${MENU_ITEMS[@]}"; do
-        IFS='|' read -r menu_id menu_label _ <<< "$item"
-        echo -e "${Green}${menu_id}.${Font} ${menu_label}"
+    local menu_id
+    for menu_id in "${MENU_IDS[@]}"; do
+        echo -e "${Green}${menu_id}.${Font} ${MENU_LABELS[$menu_id]}"
     done
     echo -e "————————————————————————————————————————————————————————————————"
 
@@ -707,10 +798,9 @@ menu() {
         read -e -rp " 请输入数字：" menu_num < /dev/tty || return 1
         menu_num=$(printf '%s' "$menu_num" | tr -d '[:space:]')
 
-        local item menu_id _
         local valid_menu_item=false
-        for item in "${MENU_ITEMS[@]}"; do
-            IFS='|' read -r menu_id _ _ <<< "$item"
+        local menu_id
+        for menu_id in "${MENU_IDS[@]}"; do
             if [[ "$menu_id" == "$menu_num" ]]; then
                 valid_menu_item=true
                 break
