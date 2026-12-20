@@ -66,6 +66,8 @@ zshrc_file="$HOME/.zshrc"
 ZSH="$HOME/.oh-my-zsh"
 TEMP_ZSHRC=""
 TEMP_CLONE_DIR=""
+OHMYZSH_REPO=""
+PLUGIN_REPO_PREFIX=""
 
 cleanup_temp_files() {
   if [[ -n "$TEMP_ZSHRC" ]] && ! rm -f "$TEMP_ZSHRC"; then
@@ -77,6 +79,16 @@ cleanup_temp_files() {
   return 0
 }
 trap cleanup_temp_files EXIT
+
+configure_repo_urls() {
+  if [[ "$IsGlobal" == "1" ]]; then
+    OHMYZSH_REPO="https://github.com/ohmyzsh/ohmyzsh.git"
+    PLUGIN_REPO_PREFIX="https://github.com/zsh-users"
+  else
+    OHMYZSH_REPO="https://gitee.com/renkx/ohmyzsh.git"
+    PLUGIN_REPO_PREFIX="https://gitee.com/renkx"
+  fi
+}
 
 required_commands=(cmp install mktemp dirname rm mkdir mv grep diff date cp)
 for required_command in "${required_commands[@]}"; do
@@ -92,11 +104,9 @@ check_network_env() {
   if [[ -n "${IsGlobal:-}" ]]; then
     case "$IsGlobal" in
       1)
-        REPO_BASE="https://github.com"
         echo_info "使用手动指定的 GitHub 源"
         ;;
       0)
-        REPO_BASE="https://gitee.com"
         echo_info "使用手动指定的 Gitee 源"
         ;;
       *)
@@ -105,6 +115,7 @@ check_network_env() {
         ;;
     esac
     export IsGlobal
+    configure_repo_urls
     return 0
   fi
 
@@ -119,7 +130,6 @@ check_network_env() {
 
   if [[ "$check_code" == "204" ]]; then
     IsGlobal=1
-    REPO_BASE="https://github.com"
     echo_info "Google 探测点可访问，选择 GitHub 源"
   else
     cn_code=$(curl -sS -L --connect-timeout 2 --max-time 3 \
@@ -127,7 +137,6 @@ check_network_env() {
 
     if [[ "$cn_code" == "200" ]]; then
       IsGlobal=0
-      REPO_BASE="https://gitee.com"
       echo_info "百度探测点可访问，选择 Gitee 源"
     else
       echo_error "Google 和百度探测点均不可访问；请检查网络或设置 IsGlobal=1/0 手动选择下载源"
@@ -136,6 +145,7 @@ check_network_env() {
   fi
 
   export IsGlobal
+  configure_repo_urls
 }
 
 configure_git_status() {
@@ -434,10 +444,10 @@ echo_info "系统: $OS_TYPE${OS_ID:+ ($OS_ID)}"
 echo_info "配置目录: $ZSH"
 check_network_env
 
-reinstall_git_repo "$ZSH" "$REPO_BASE/ohmyzsh/ohmyzsh.git" 1
-reinstall_git_repo "$ZSH/custom/plugins/zsh-autosuggestions" "$REPO_BASE/zsh-users/zsh-autosuggestions.git" 1
-reinstall_git_repo "$ZSH/custom/plugins/zsh-syntax-highlighting" "$REPO_BASE/zsh-users/zsh-syntax-highlighting.git" 1
-reinstall_git_repo "$ZSH/custom/plugins/zsh-history-substring-search" "$REPO_BASE/zsh-users/zsh-history-substring-search" 1
+reinstall_git_repo "$ZSH" "$OHMYZSH_REPO" 1
+reinstall_git_repo "$ZSH/custom/plugins/zsh-autosuggestions" "$PLUGIN_REPO_PREFIX/zsh-autosuggestions.git" 1
+reinstall_git_repo "$ZSH/custom/plugins/zsh-syntax-highlighting" "$PLUGIN_REPO_PREFIX/zsh-syntax-highlighting.git" 1
+reinstall_git_repo "$ZSH/custom/plugins/zsh-history-substring-search" "$PLUGIN_REPO_PREFIX/zsh-history-substring-search" 1
 
 edit_zshrc
 set_default_shell
