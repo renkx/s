@@ -318,59 +318,140 @@ clean_system_rubbish() {
   echo_info "开始系统保养与深度清理..."
   export DEBIAN_FRONTEND=noninteractive
 
-  local apt_available=false
-  if command -v dpkg-query >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && command -v xargs >/dev/null 2>&1; then
-      apt_available=true
+  local dry_run=false
+  case "${1:-}" in
+      --dry-run|-n) dry_run=true ;;
+  esac
 
+  local cleanup_failed=0
+  local tmp_days="${CLEAN_TMP_DAYS:-1}"
+  local journal_days="${CLEAN_JOURNAL_DAYS:-7}"
+  local journal_size="${CLEAN_JOURNAL_SIZE:-100M}"
+  local docker_cache_hours="${CLEAN_DOCKER_CACHE_HOURS:-168}"
+  local core_days="${CLEAN_CORE_DAYS:-7}"
+
+  if [[ "$dry_run" == true ]]; then
+      echo_info "预览模式：不会实际删除或卸载任何内容"
+  fi
+
+  local disk_before disk_after
+  disk_before=$(LC_ALL=C df -B1 / 2>/dev/null | awk 'NR == 2 {print $4}')
+  disk_before=${disk_before:-0}
+
+  if command -v dpkg-query >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
       # 清理残余配置文件 (rc状态)
-      local RC_LIST
-      RC_LIST=$(dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\n' 2>/dev/null | awk '$1 == "rc" {print $2}')
-      if [ -n "$RC_LIST" ]; then
+      local -a rc_packages=()
+      mapfile -t rc_packages < <(
+          dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\n' 2>/dev/null |
+          awk '$1 == "rc" {print $2}'
+      )
+      if ((${#rc_packages[@]} > 0)); then
           echo_info "清理残余配置文件..."
-          printf '%s\n' "$RC_LIST" | xargs -r apt-get -y purge || echo_error "残余配置文件清理失败"
+          if [[ "$dry_run" == true ]]; then
+              printf '  %s\n' "${rc_packages[@]}"
+          elif ! apt-get purge -y -- "${rc_packages[@]}"; then
+              echo_error "残余配置文件清理失败"
+              cleanup_failed=$((cleanup_failed + 1))
+          fi
       fi
 
-      # 基础包管理清理 (保留 clean，清理下载缓存)
+      # 基础包管理清理
       echo_info "清理冗余软件包及缓存..."
-      apt-get autoremove --purge -y || echo_error "apt autoremove 执行失败"
-      apt-get autoclean -y || echo_error "apt autoclean 执行失败"
-      apt-get clean -y || echo_error "apt clean 执行失败"
+      if [[ "$dry_run" == true ]]; then
+          apt-get --simulate autoremove --purge
+      elif ! apt-get autoremove --purge -y; then
+          echo_error "apt autoremove 执行失败"
+          cleanup_failed=$((cleanup_failed + 1))
+      fi
+      if [[ "$dry_run" == false ]]; then
+          if ! apt-get autoclean -y; then
+              echo_error "apt autoclean 执行失败"
+              cleanup_failed=$((cleanup_failed + 1))
+          fi
+          if ! apt-get clean -y; then
+              echo_error "apt clean 执行失败"
+              cleanup_failed=$((cleanup_failed + 1))
+          fi
+      fi
   else
       echo_info "未检测到完整的 Debian/APT 工具，跳过软件包清理"
   fi
 
   # 日志清理
   if command -v journalctl >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
-      # 日常维护建议保留 7 天， size 限制在 100M
       echo_info "压缩并清理系统日志..."
-      journalctl --rotate || echo_error "journal 日志轮转失败"
-      journalctl --vacuum-size=100M || echo_error "journal 日志大小清理失败"
-      journalctl --vacuum-time=7d || echo_error "journal 日志时间清理失败"
+      if [[ "$dry_run" == false ]]; then
+          if ! journalctl --rotate; then
+              echo_error "journal 日志轮转失败"
+              cleanup_failed=$((cleanup_failed + 1))
+          fi
+          if ! journalctl --vacuum-size="${journal_size}"; then
+              echo_error "journal 日志大小清理失败"
+              cleanup_failed=$((cleanup_failed + 1))
+          fi
+          if ! journalctl --vacuum-time="${journal_days}d"; then
+              echo_error "journal 日志时间清理失败"
+              cleanup_failed=$((cleanup_failed + 1))
+          fi
+      else
+          journalctl --disk-usage
+          echo "  保留策略：最近 ${journal_days} 天，最大 ${journal_size}"
+      fi
   else
       echo_info "未检测到可用的 systemd journal，跳过系统日志清理"
   fi
 
-  # 临时文件清理 (只删 24 小时前的普通文件，更安全)
+  # 临时文件和空目录清理
   if command -v find >/dev/null 2>&1; then
-      echo_info "清理 24 小时前的临时文件..."
-      find /tmp /var/tmp -xdev -mindepth 1 -type f -mtime +1 -delete 2>/dev/null
+      echo_info "清理 ${tmp_days} 天前的临时文件..."
+      if [[ "$dry_run" == true ]]; then
+          find /tmp /var/tmp -xdev -mindepth 1 -type f -mtime +"${tmp_days}" -print 2>/dev/null
+      elif ! find /tmp /var/tmp -xdev -mindepth 1 -type f -mtime +"${tmp_days}" -delete 2>/dev/null; then
+          echo_error "临时文件清理失败"
+          cleanup_failed=$((cleanup_failed + 1))
+      fi
+      if [[ "$dry_run" == false ]]; then
+          find /tmp /var/tmp -xdev -mindepth 1 -depth -type d -empty -mtime +"${tmp_days}" -delete 2>/dev/null
+      fi
   fi
 
-  # 安全清理 APT 列表缓存
-  if [[ "$apt_available" == true && -d /var/lib/apt/lists ]]; then
-      echo_info "深度清理 APT 索引缓存..."
-      find /var/lib/apt/lists/ -type f -delete || echo_error "APT 索引缓存清理失败"
+  # 清理旧系统崩溃转储，避免误删目录或正在使用的进程文件
+  if [[ -d /var/crash ]] && command -v find >/dev/null 2>&1; then
+      echo_info "清理 ${core_days} 天前的系统崩溃转储..."
+      if [[ "$dry_run" == true ]]; then
+          find /var/crash -xdev -mindepth 1 -type f -mtime +"${core_days}" -print 2>/dev/null
+      else
+          find /var/crash -xdev -mindepth 1 -type f -mtime +"${core_days}" -delete 2>/dev/null
+      fi
   fi
 
-  # 只清理超过 7 天的 Docker 构建缓存，不删除容器、镜像或卷
+  # 只清理超过指定时长的 Docker 构建缓存，不删除容器、镜像或卷
   if command -v docker >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet docker; then
       echo_info "检测到 Docker 运行中，清理旧构建缓存..."
-      docker builder prune -f --filter until=168h || echo_error "Docker 构建缓存清理失败"
+      if [[ "$dry_run" == true ]]; then
+          echo "  保留策略：超过 ${docker_cache_hours} 小时的构建缓存"
+      elif ! docker builder prune -f --filter "until=${docker_cache_hours}h"; then
+          echo_error "Docker 构建缓存清理失败"
+          cleanup_failed=$((cleanup_failed + 1))
+      fi
   fi
 
-  echo_info "系统清理完成！"
-  if [[ "$apt_available" == true ]]; then
-      echo_info "提示：APT 索引已清理，下次安装软件前请执行 apt update"
+  disk_after=$(LC_ALL=C df -B1 / 2>/dev/null | awk 'NR == 2 {print $4}')
+  disk_after=${disk_after:-0}
+  local freed=$((disk_after > disk_before ? disk_after - disk_before : 0))
+
+  if [[ "$dry_run" == true ]]; then
+      echo_ok "预览完成，未修改系统"
+  elif ((cleanup_failed > 0)); then
+      echo_error "系统清理完成，但有 ${cleanup_failed} 项失败"
+  else
+      echo_ok "系统清理完成"
+  fi
+
+  if ((freed > 0)); then
+      echo_info "根分区本次可用空间增加约 $((freed / 1024 / 1024)) MB"
+  elif [[ "$dry_run" == false ]]; then
+      echo_info "根分区可用空间未发生明显变化"
   fi
 }
 
