@@ -142,6 +142,7 @@ optimizing_system() {
   UDEV_CHANGED=0
   NETWORK_SCRIPT_CHANGED=0
   NETWORK_SERVICE_CHANGED=0
+  DOCKER_DROPIN_CHANGED=0
   SYSTEMD_CONF_CHANGED=0
   LIMITS_CHANGED=0
   JOURNALD_CHANGED=0
@@ -346,16 +347,41 @@ EOF
   echo "options nf_conntrack hashsize=$TARGET_HASHSIZE" > /etc/modprobe.d/nf_conntrack.conf
   echo_ok "已将 hashsize 写入 modprobe 配置"
 
-  # 参考：https://www.emqx.com/zh/blog/emqx-performance-tuning-linux-conntrack-and-mqtt-connections
-  # Docker 等应用正在依赖 conntrack 提供服务，我们无法直接关闭它
-  # 由于在 Linux 的启动过程中，sysctl 参数设置发生在 nf_conntrack 模块加载之前，
-  # 所以仅仅将nf_conntrack_max 等参数的配置写入 /etc/sysctl.conf 中并不能直接令其生效。这也是 sysctl 的一个已知问题
-  # 想要解决这个问题，我们可以在 /etc/udev/rules.d 中创建一个 50-nf_conntrack.rules 文件，
-  # 然后添加以下 udev 规则，表示 一旦内核检测到 nf_conntrack 模块被添加（ACTION=="add"），立刻重新触发一次 sysctl 命令来刷新该模块相关的网络参数：
+  # nf_conntrack 可能在脚本执行前后加载，或在 Docker 启动时加载。
+  # udev 负责模块加载后的兜底应用；Docker 和网络服务启动后继续按相同值应用一次。
   write_with_diff '/etc/udev/rules.d/50-nf_conntrack.rules' 0644 UDEV_CHANGED <<EOF
 ACTION=="add", SUBSYSTEM=="module", KERNEL=="nf_conntrack", RUN+="/usr/lib/systemd/systemd-sysctl --prefix=/net/netfilter"
 EOF
   echo_ok "udev 规则配置完成"
+
+  write_with_diff '/usr/local/sbin/vpn-reapply-netfilter.sh' 0755 NETFILTER_SCRIPT_CHANGED <<EOF
+#!/usr/bin/env bash
+set -u
+
+CONNTRACK_MAX="$CONNTRACK_MAX"
+TARGET_HASHSIZE="$TARGET_HASHSIZE"
+
+if [ -d /proc/sys/net/netfilter ]; then
+    sysctl -w net.netfilter.nf_conntrack_max="\$CONNTRACK_MAX" >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=3600 >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_close_wait=60 >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_fin_wait=120 >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=120 >/dev/null 2>&1 || true
+fi
+
+if [ -f /sys/module/nf_conntrack/parameters/hashsize ]; then
+    echo "\$TARGET_HASHSIZE" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
+fi
+EOF
+
+  if systemctl cat docker.service >/dev/null 2>&1; then
+      mkdir -p /etc/systemd/system/docker.service.d
+      write_with_diff '/etc/systemd/system/docker.service.d/99-vpn-netfilter.conf' 0644 DOCKER_DROPIN_CHANGED <<'EOF'
+[Service]
+ExecStartPost=/usr/local/sbin/vpn-reapply-netfilter.sh
+EOF
+      echo_ok "Docker 启动后 conntrack 重应用钩子已配置"
+  fi
 
   echo_info "配置物理网卡 fq qdisc 与 RPS..."
   write_with_diff '/usr/local/sbin/vpn-network-tuning.sh' 0755 NETWORK_SCRIPT_CHANGED <<'EOF'
@@ -429,18 +455,19 @@ EOF
 [Unit]
 Description=VPN server network tuning
 Wants=network-online.target
-After=network-online.target
+After=network-online.target docker.service containerd.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/vpn-network-tuning.sh
+ExecStartPost=/usr/local/sbin/vpn-reapply-netfilter.sh
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-  if [ "$NETWORK_SERVICE_CHANGED" -eq 1 ]; then
+  if [ "$NETWORK_SERVICE_CHANGED" -eq 1 ] || [ "$DOCKER_DROPIN_CHANGED" -eq 1 ]; then
       systemctl daemon-reload
   fi
   systemctl enable vpn-network-tuning.service
