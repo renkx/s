@@ -239,19 +239,25 @@ edit_zshrc() {
 
   TEMP_ZSHRC=$(mktemp)
   cat >"$TEMP_ZSHRC" <<'EOF'
-# 解决zsh:no matches found问题
+  # 允许未匹配的通配符原样保留，避免 zsh 因找不到匹配项而报错
 setopt no_nomatch
 
+  # 指定 Oh My Zsh 的安装目录
 export ZSH="$HOME/.oh-my-zsh"
 
+  # 设置默认主题
 ZSH_THEME="ys"
 
+  # 禁用 Oh My Zsh 自动更新提示
 zstyle ':omz:update' mode disabled
 
+  # 启用 Git、命令建议、历史搜索和语法高亮插件
 plugins=(git zsh-autosuggestions zsh-history-substring-search zsh-syntax-highlighting)
 
+  # 加载 Oh My Zsh 及上述插件
 source "$ZSH/oh-my-zsh.sh"
 
+  # 粘贴文本时临时调整输入处理，完成后恢复原有行为
 autoload -Uz url-quote-magic
 pasteinit() {
 	OLD_SELF_INSERT=${${(s.:.)widgets[self-insert]}[2,3]}
@@ -263,6 +269,7 @@ pastefinish() {
 zstyle :bracketed-paste-magic paste-init pasteinit
 zstyle :bracketed-paste-magic paste-finish pastefinish
 
+# 兼容 Docker Compose v2；若不可用则回退到独立的 docker-compose 命令
 docker-compose() {
 	if command docker compose version >/dev/null 2>&1; then
 		command docker compose "$@"
@@ -274,12 +281,14 @@ docker-compose() {
 	fi
 }
 
+# 开启本机代理；如代理地址或端口不同，请按实际情况修改
 proxy_on() {
 	export http_proxy=http://127.0.0.1:10801
 	export https_proxy=http://127.0.0.1:10801
 	export all_proxy=socks5://127.0.0.1:10800
 }
 
+# 关闭本脚本设置的代理环境变量
 proxy_off() {
 	unset http_proxy https_proxy all_proxy
 }
