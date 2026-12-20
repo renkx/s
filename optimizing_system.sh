@@ -396,13 +396,19 @@ fi
 for queue_dir in "/sys/class/net/$iface"/queues/rx-*; do
     [ -d "$queue_dir" ] || continue
     queue=$(basename "$queue_dir")
-    echo "$cpu_mask" > "/sys/class/net/$iface/queues/$queue/rps_cpus"
-    echo 2048 > "/sys/class/net/$iface/queues/$queue/rps_flow_cnt"
+    if ! echo "$cpu_mask" > "/sys/class/net/$iface/queues/$queue/rps_cpus" 2>/dev/null; then
+        echo "[WARN] $iface/$queue RPS CPU 配置不可写，已跳过" >&2
+    fi
+    if ! echo 2048 > "/sys/class/net/$iface/queues/$queue/rps_flow_cnt" 2>/dev/null; then
+        echo "[WARN] $iface/$queue RPS flow count 配置不可写，已跳过" >&2
+    fi
 done
 for queue_dir in "/sys/class/net/$iface"/queues/tx-*; do
     [ -d "$queue_dir" ] || continue
     queue=$(basename "$queue_dir")
-    echo "$cpu_mask" > "/sys/class/net/$iface/queues/$queue/xps_cpus"
+    if ! echo "$cpu_mask" > "/sys/class/net/$iface/queues/$queue/xps_cpus" 2>/dev/null; then
+        echo "[WARN] $iface/$queue XPS CPU 配置不可写，已跳过" >&2
+    fi
 done
 
 iface6=$(ip -6 route show default 2>/dev/null | awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
