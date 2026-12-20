@@ -139,6 +139,22 @@ echo -e " > 系统已运行: $(uptime -p | sed 's/^up //')"
 echo -e " > 系统负载: ${load_color}${load1} ${load5} ${load15} (1/5/15 min, ${load_percent}% CPU负载)${RESET} (基于 $core_count 核心 CPU)"
 echo -e " > 登录情况: ${CYAN}${total_login}${RESET} (总登录记录数), ${CYAN}${unique_user}${RESET} (不同用户名), ${CYAN}${session_count}${RESET} (真实会话数: 用户名+终端+远程IP)"
 
+# ---------- 1b. Debian cloud 内核状态 ----------
+running_kernel=$(uname -r)
+if [[ "$running_kernel" == *-cloud-amd64 ]]; then
+    latest_kernel=$(dpkg -l 'linux-image-*-cloud-amd64' 2>/dev/null |
+        awk '$1 == "ii" {print $2}' |
+        sed 's/^linux-image-//' |
+        sort -V |
+        tail -n 1)
+
+    if [ -n "$latest_kernel" ] && [ "$running_kernel" != "$latest_kernel" ]; then
+        echo -e " > 内核状态: ${RED}需要重启${RESET}，当前运行: ${running_kernel}，已安装: ${latest_kernel}"
+    elif [ -n "$latest_kernel" ]; then
+        echo -e " > 内核状态: ${GREEN}已运行最新 Debian cloud 内核${RESET} (${running_kernel})"
+    fi
+fi
+
 # ---------- 2. 内存使用 (含 Swap) ----------
 print_mem_usage() {
     local type=$1
