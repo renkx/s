@@ -41,7 +41,7 @@ echo_error() {
 
 wait_for_apt_lock() {
   command -v fuser >/dev/null 2>&1 || return 0
-  local timeout="${APT_LOCK_WAIT_TIMEOUT:-300}"
+  local timeout="${APT_LOCK_WAIT_TIMEOUT:-600}"
   local interval=5
   local elapsed=0
   local lock busy

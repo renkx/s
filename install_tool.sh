@@ -44,12 +44,13 @@ set -uo pipefail
 real_apt="/usr/bin/apt"
 [[ -x "$real_apt" ]] || real_apt="$(command -v apt 2>/dev/null)"
 real_apt="$(readlink -f "$real_apt" 2>/dev/null || printf '%s' "$real_apt")"
-timeout="${APT_LOCK_WAIT_TIMEOUT:-300}"
+timeout="${APT_LOCK_WAIT_TIMEOUT:-600}"
 interval=5
 elapsed=0
 
 locks=(/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock)
 wait_for_lock() {
+  command -v fuser >/dev/null 2>&1 || return 0
   while true; do
     busy=false
     for lock in "${locks[@]}"; do
@@ -81,7 +82,7 @@ EOF
 
   chmod 0755 "$wrapper_dir/apt" "$wrapper_dir/apt-get"
   export PATH="$wrapper_dir:$PATH"
-  export APT_LOCK_WAIT_TIMEOUT="${APT_LOCK_WAIT_TIMEOUT:-300}"
+  export APT_LOCK_WAIT_TIMEOUT="${APT_LOCK_WAIT_TIMEOUT:-600}"
 }
 
 run_step() {
@@ -204,6 +205,20 @@ remote_execute() {
     if [[ "$file_path" == *".."* || "$file_path" == /* ]]; then
         echo_error "远程脚本路径非法: ${file_path}"
         return 1
+    fi
+
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    local local_file="${script_dir}/${file_path}"
+    if [[ -f "$local_file" ]]; then
+        echo_info "使用本地脚本: ${local_file}"
+        if ! bash -n "$local_file"; then
+            echo_error "本地脚本语法检查失败: ${file_path}"
+            return 1
+        fi
+        bash "$local_file" "$@"
+        local status=$?
+        return "$status"
     fi
 
     # 检查网络
