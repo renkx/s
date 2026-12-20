@@ -1,4 +1,6 @@
 #!/bin/bash
+# -e 遇到未处理错误即退出，-u 拒绝未定义变量，pipefail 让管道报告内部命令失败。
+# -E 使 ERR trap 在函数等上下文继承，便于后续增加统一错误处理。
 set -Eeuo pipefail
 
 # --- 工具函数 ---
@@ -6,10 +8,12 @@ set -Eeuo pipefail
 echo_info() { echo -e "\033[34m[INFO]\033[0m $1"; }
 echo_ok() { echo -e "\033[32m[OK]\033[0m $1"; }
 echo_warn() { echo -e "\033[33m[WARN]\033[0m $1"; }
-# 判断上一步命令是否执行成功
+# 检查紧邻的上一条命令状态；调用时应紧跟在需要检查的命令之后。
 judge() { if [ $? -eq 0 ]; then echo_ok "$1 成功"; else echo "[ERROR] $1 失败"; exit 1; fi }
 
+# 等待常见 APT/DPKG 锁释放；不主动终止占锁进程，超时可用环境变量调整。
 wait_for_apt_lock() {
+  # 没有 fuser 时无法检查锁占用，交由 apt 自己处理锁冲突。
   command -v fuser >/dev/null 2>&1 || return 0
   local timeout="${APT_LOCK_WAIT_TIMEOUT:-600}"
   local interval=5
@@ -31,12 +35,15 @@ wait_for_apt_lock() {
   done
 }
 
+# 等待包管理器锁后，以非交互模式执行传入的 apt 命令。
 apt_run() {
   wait_for_apt_lock || return 1
   export DEBIAN_FRONTEND=noninteractive
   "$@"
 }
 
+# 将标准输入写入目标文件；内容变化时显示 diff、安装指定权限，并设置调用方的变更标志。
+# changed_var 是变量名，printf -v 会在调用作用域中更新对应标志。
 write_with_diff() {
   local target=$1
   local mode=$2
@@ -61,16 +68,37 @@ write_with_diff() {
 }
 
 # --- 全局变量获取 ---
-# 获取当前 SSH 服务监听的端口，若获取不到则默认为 22 (实时从内核获取)
-get_current_ssh_port() {
-  local port
-  port=$(ss -tlnp | grep sshd | awk '{print $4}' | grep -oE '[0-9]+$' | head -n1) || port=""
-  echo "${port:-22}"
+# 获取当前 SSH 服务实际监听的端口；无法确认时失败，禁止猜测默认端口
+get_current_ssh_ports() {
+  local listeners ports
+
+  if ! command -v ss >/dev/null 2>&1; then
+    echo "[ERROR] 找不到 ss 命令，无法确认 SSH 监听端口" >&2
+    return 1
+  fi
+
+  if ! listeners=$(ss -H -ltnp 2>/dev/null); then
+    echo "[ERROR] 读取监听端口失败，无法确认 SSH 监听端口" >&2
+    return 1
+  fi
+
+  ports=$(awk '$0 ~ /sshd/ {
+    address = $4
+    sub(/^.*:/, "", address)
+    if (address ~ /^[0-9]+$/) print address
+  }' <<< "$listeners" | sort -un | paste -sd, -)
+
+  if [ -z "$ports" ]; then
+    echo "[ERROR] 未检测到 sshd 的 TCP 监听端口，拒绝继续配置防火墙" >&2
+    return 1
+  fi
+
+  printf '%s\n' "$ports"
 }
 
 # --- 同步 Filter 配置 ---
 sync_filters() {
-
+  # Fail2ban 根据 Nginx 错误日志和访问日志匹配探测、异常请求及高频访问。
   echo_info "写入 Nginx 异常拦截规则..."
   # 针对 Stream TCP 层探测（127.0.0.1:9）
   write_with_diff /etc/fail2ban/filter.d/nginx-stream-nine-tcp.conf 0644 FAIL2BAN_CHANGED <<EOF
@@ -95,22 +123,18 @@ EOF
 [Definition]
 # 只要状态码是 444，不管请求的是什么路径，统统抓捕
 failregex = ^<HOST> - \S+ \[.*\] "(?:GET|POST|HEAD|CONNECT|PUT|DELETE) [^"]+ HTTP[^"]*" 444
-ignoregex =
+ignoreregex =
 EOF
 
   # 防恶意扫描（Bad Request）
   write_with_diff /etc/fail2ban/filter.d/nginx-http-bad-request.conf 0644 FAIL2BAN_CHANGED <<EOF
 [Definition]
-# 规则说明：
-# 1. 拦截敏感文件后缀 (php, sql, env 等)
-# 2. 拦截 CMS 管理后台路径 (admin, wp-login 等)
-# 3. 拦截特定语种/API 的 POST 探测 (en, api, shop 等)
+# 仅匹配高置信度的探测：敏感文件探测和常见 CMS/监控面板扫描路径。
+# 只计入 404，避免把正常的认证拒绝 (401/403) 或客户端错误当成扫描。
+failregex = ^<HOST> - \S+ \[.*\] "(?:GET|HEAD) [^"]+\.(?:env|git|ya?ml|sql|bak|tar|gz|zip|rar|sh)(?:\?[^"]*)? HTTP[^"]*" 404
+            ^<HOST> - \S+ \[.*\] "(?:GET|HEAD|POST) [^"]*/(?:phpmyadmin|wp-login(?:\.php)?|xmlrpc(?:\.php)?|actuator)(?:/[^"]*|\?[^"]*)? HTTP[^"]*" 404
 
-failregex = ^<HOST> - \S+ \[.*\] "(?:GET|POST|HEAD) [^"]+\.(?:php|asp|aspx|jsp|cgi|env|git|yml|sql|bak|tar|gz|zip|rar|sh)(?:[\s?][^"]*)? HTTP[^"]*" (?:400|401|403|404)
-            ^<HOST> - \S+ \[.*\] "(?:GET|POST|HEAD) [^"]*/(?:phpmyadmin|admin|setup|manager|dashboard|wp-login|xmlrpc|actuator|config|auth|login)[^"]* HTTP[^"]*" (?:400|403|404)
-            ^<HOST> - \S+ \[.*\] "POST /(?:en|de|es|fr|api|shop|posts) HTTP[^"]*" 404
-
-ignoregex =
+ignoreregex =
 EOF
 
   # 防高频 CC 攻击
@@ -121,7 +145,7 @@ EOF
 failregex = ^<HOST> - \S+ \[.*\] "(?:GET|POST|HEAD|OPTIONS) \S+ HTTP/\d(?:\.\d)?" (?:200|301|302|404|403|429)
 
 # 覆盖所有常见的静态资源后缀
-ignoregex = \.(?:jpg|jpeg|png|gif|ico|css|js|woff2?|ttf|svg|mp4|webm|map|json|xml)(?:\?.*)?(?=\s|")
+ignoreregex = \.(?:jpg|jpeg|png|gif|ico|css|js|woff2?|ttf|svg|mp4|webm|map|json|xml)(?:\?.*)?(?=\s|")
 EOF
 
   echo_ok "fail2ban 过滤器同步完成"
@@ -156,7 +180,7 @@ EOF
       echo_ok "logrotate.timer 配置未变化"
   fi
 
-  # 如果宿主机没有 Nginx 的轮转配置，则创建一个通用的
+  # 如果宿主机没有 Nginx 的轮转配置，则创建一个通用的；missingok 允许日志暂时不存在。
   echo_info "写入 logrotate 文件：/etc/logrotate.d/nginx-docker ..."
   write_with_diff /etc/logrotate.d/nginx-docker 0644 LOGROTATE_CHANGED <<EOF
 # http日志
@@ -200,6 +224,7 @@ EOF
 EOF
 }
 
+# 安装独立的端口同步脚本和 systemd timer；脚本会在启动时及周期运行时维护自动规则。
 install_port_monitor() {
   PORT_HELPER_CHANGED=0
   PORT_SERVICE_CHANGED=0
@@ -209,22 +234,49 @@ install_port_monitor() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-get_current_ssh_port() {
-  local port
-  port=$(ss -tlnp 2>/dev/null | grep sshd | awk '{print $4}' | grep -oE '[0-9]+$' | head -n1) || port=""
-  echo "${port:-22}"
+# 此函数随独立 helper 一起安装，因此不能依赖主安装脚本中的函数定义。
+get_current_ssh_ports() {
+  local listeners ports
+
+  if ! command -v ss >/dev/null 2>&1; then
+    echo "[ERROR] 找不到 ss 命令，无法确认 SSH 监听端口" >&2
+    return 1
+  fi
+
+  if ! listeners=$(ss -H -ltnp 2>/dev/null); then
+    echo "[ERROR] 读取监听端口失败，无法确认 SSH 监听端口" >&2
+    return 1
+  fi
+
+  # ss 的本地地址在第 4 列；提取 sshd 进程的端口并去重，输出逗号分隔列表。
+  ports=$(awk '$0 ~ /sshd/ {
+    address = $4
+    sub(/^.*:/, "", address)
+    if (address ~ /^[0-9]+$/) print address
+  }' <<< "$listeners" | sort -un | paste -sd, -)
+
+  if [ -z "$ports" ]; then
+    echo "[ERROR] 未检测到 sshd 的 TCP 监听端口，拒绝继续同步 UFW 规则" >&2
+    return 1
+  fi
+
+  printf '%s\n' "$ports"
 }
 
-current_port=$(get_current_ssh_port)
+ssh_ports=$(get_current_ssh_ports)
 
+# 若 UFW 尚未启用，在规则添加完成后启用，避免先启用再补 SSH 放行规则。
 ensure_ufw_enabled() {
   if ! ufw status 2>/dev/null | grep -q '^Status: active'; then
       printf 'y\n' | ufw enable >/dev/null
   fi
 }
 
+# 合并 SSH 端口与其他监听端口（过滤 127.0.0.1 和 ::1），排序去重后用于和现有规则比较。
 desired_ports=$( {
-  echo "$current_port/tcp"
+  while IFS= read -r port; do
+    [ -n "$port" ] && echo "$port/tcp"
+  done < <(tr ',' '\n' <<< "$ssh_ports")
   ss -tunlpH 2>/dev/null |
     awk '$1 ~ /^(tcp|udp)$/ && $5 !~ /127\.0\.0\.1/ && $5 !~ /::1/ {print $1 "\t" $5}' |
     while read -r proto addr; do
@@ -233,6 +285,7 @@ desired_ports=$( {
     done
 } | sort -u)
 
+# 只提取现有规则中的端口/协议，不区分 ALLOW/DENY 或方向；已有手工规则不会被改写。
 current_all_ports=$(
   ufw status numbered 2>/dev/null |
     awk '
@@ -247,6 +300,7 @@ current_all_ports=$(
     ' | sort -u
 ) || current_all_ports=""
 
+# 只把带本 helper 标记的规则视作自动管理规则，后续仅清理这部分过期规则。
 current_managed_ports=$(
   ufw status numbered 2>/dev/null |
     awk '
@@ -266,6 +320,7 @@ current_managed_ports=$(
     ' | sort -u
 ) || current_managed_ports=""
 
+# desired_ports 中尚未出现的规则需要补齐；自动管理但已不再监听的规则需要删除。
 missing_ports=$(comm -23 \
   <(printf '%s\n' "$desired_ports") \
   <(printf '%s\n' "$current_all_ports")) || missing_ports=""
@@ -274,6 +329,7 @@ stale_managed_ports=$(comm -23 \
   <(printf '%s\n' "$current_managed_ports") \
   <(printf '%s\n' "$desired_ports")) || stale_managed_ports=""
 
+  # 无规则差异时避免重复修改规则，但仍确保 UFW 处于启用状态。
 if [ -z "$missing_ports" ] && [ -z "$stale_managed_ports" ]; then
   echo "[INFO] UFW 自动端口规则未变化"
   ensure_ufw_enabled
@@ -313,6 +369,8 @@ managed_numbers=$(
     ' | sort -rn
 ) || managed_numbers=""
 
+# UFW 删除规则后编号会变化，因此按编号倒序删除，避免后续编号指向错误规则。
+# 同时兼容输出为 "[编号]" 或 "编号." 的 UFW 版本。
 while read -r number; do
   [ -n "$number" ] || continue
   if ! ufw --force delete "$number" >/dev/null; then
@@ -321,11 +379,12 @@ while read -r number; do
   fi
 done <<< "$managed_numbers"
 
+# SSH 监听端口使用专门注释标记，其余监听端口使用通用标记，便于后续识别和清理。
 while read -r rule; do
   [ -n "$rule" ] || continue
   proto=${rule##*/}
   port=${rule%/*}
-  if [ "$port" = "$current_port" ] && [ "$proto" = "tcp" ]; then
+  if [ "$proto" = "tcp" ] && [[ ",$ssh_ports," == *,"$port",* ]]; then
       if ! ufw allow "$rule" comment "SSH (Auto-sync)" >/dev/null; then
           echo "[ERROR] 添加 UFW 自动规则失败: $rule" >&2
           exit 1
@@ -353,6 +412,7 @@ Type=oneshot
 ExecStart=/usr/local/sbin/ufw-port-sync.sh
 EOF
 
+  # 通过 oneshot 服务定时检查监听端口；5 秒间隔用于较快发现服务启动或停止。
   write_with_diff /etc/systemd/system/ufw-port-sync.timer 0644 PORT_TIMER_CHANGED <<'EOF'
 [Unit]
 Description=Periodically synchronize UFW listening ports
@@ -382,19 +442,24 @@ EOF
 # --- 核心同步与维护逻辑 ---
 sync_all() {
   FAIL2BAN_CHANGED=0
-  local current_port
+  local current_ssh_ports
   echo -e "\n\033[1m>>> 正在启动自动化安全配置同步 <<<\033[0m\n"
+  # 在改动系统配置或防火墙策略前确认 SSH 监听端口，避免探测失败时继续操作。
+  if ! current_ssh_ports=$(get_current_ssh_ports); then
+      return 1
+  fi
+
   # 同步 logrotate 配置
   sync_logrotate
 
   # --- 环境清理 (幂等性保障) ---
-  # 如果检测到旧的 iptables-persistent，则彻底卸载清理，避免干扰 UFW
+  # 如果检测到旧的 iptables-persistent/netfilter-persistent，则彻底卸载清理，避免干扰 UFW
   # 必须清理 netfilter-persistent，否则重启后旧规则可能覆盖 UFW 规则
-  if dpkg -l | grep -q "iptables-persistent"; then
+  if dpkg -l | grep -Eq '^(ii|rc)[[:space:]]+(iptables-persistent|netfilter-persistent)[[:space:]]'; then
     echo_info "检测到旧的防火墙工具，正在卸载并迁移至 UFW..."
     export DEBIAN_FRONTEND=noninteractive
     apt_run apt purge iptables-persistent netfilter-persistent -y >/dev/null 2>&1
-    rm -rf /etc/iptables/rules.v4
+    rm -f /etc/iptables/rules.v4 /etc/iptables/rules.v6
   fi
 
   # --- 核心组件安装 ---
@@ -426,9 +491,8 @@ sync_all() {
   fi
 
   echo_info "正在同步 Fail2ban 配置..."
-  current_port=$(get_current_ssh_port)
 
-  # 只有当日志文件不存在时才初始化，避免干扰已有的日志流
+  # 只有当日志文件不存在时才初始化，避免截断或替换 Fail2ban 正在读取的日志。
   if [ ! -f /var/log/fail2ban.log ]; then
       echo_info "初始化 Fail2ban 日志文件..."
       touch /var/log/fail2ban.log
@@ -437,7 +501,7 @@ sync_all() {
       chown root:adm /var/log/fail2ban.log 2>/dev/null
   fi
 
-  # 幂等修复 Hostname 解析，防止 Fail2ban 启动时报 "无法解析主机" 的错误
+  # 幂等修复本机 Hostname 解析，防止 Fail2ban 启动时报“无法解析主机”。
   hn=$(hostname)
   if ! grep -q "127.0.0.1.*$hn" /etc/hosts; then
       echo_info "修复 Hostname 解析 ..."
@@ -445,6 +509,7 @@ sync_all() {
   fi
 
   # --- Nginx 环境预热与存量对齐 ---
+  # 预先创建日志目录和文件，使 Fail2ban 能立即启动并监控容器后续写入的日志。
   local nginx_log_dir="/var/log/nginx"
   local nginx_http_error_log="$nginx_log_dir/http_error.log"
   local nginx_http_access_log="$nginx_log_dir/http_access.log"
@@ -453,6 +518,7 @@ sync_all() {
   echo_info "同步 Nginx 日志环境 (处理存量与预热)..."
   [ ! -d "$nginx_log_dir" ] && mkdir -p "$nginx_log_dir"
   chmod 755 "$nginx_log_dir"
+  # 当前 666 权限允许容器内 Nginx 写入、宿主机 Fail2ban 读取；同时也允许本机其他用户写入。
   [ ! -f "$nginx_http_error_log" ] && touch "$nginx_http_error_log"
   chmod 666 "$nginx_http_error_log"
   [ ! -f "$nginx_http_access_log" ] && touch "$nginx_http_access_log"
@@ -483,7 +549,8 @@ ignoreip = 127.0.0.1/8 ::1 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12
 
 [sshd]
 enabled = true
-port = $current_port
+# 使用已确认的全部 sshd 监听端口，避免多端口部署只保护其中一个端口。
+port = $current_ssh_ports
 # 设定日志抓取后端为 systemd，去读取系统的 journald，sshd需要这个
 backend = systemd
 # 封禁时长：30天
@@ -503,9 +570,9 @@ action = iptables-ipset-proto6[name=nginx-stream-nine, protocol=tcp, port="80,44
 filter = nginx-stream-nine-tcp
 logpath = $nginx_stream_error_log
 backend = pyinotify
-bantime = 30d
-findtime = 1h
-maxretry = 2
+bantime = 1h
+findtime = 10m
+maxretry = 10
 
 # 针对 Stream UDP 层探测（127.0.0.1:9）
 [nginx-stream-nine-udp]
@@ -517,9 +584,9 @@ action = iptables-ipset-proto6[name=nginx-stream-nine, protocol=tcp, port="80,44
 filter = nginx-stream-nine-udp
 logpath = $nginx_stream_error_log
 backend = pyinotify
-bantime = 30d
+bantime = 1h
 findtime = 10m
-maxretry = 50
+maxretry = 100
 
 # 针对 HTTP 层陷阱（444）
 [nginx-444]
@@ -545,9 +612,9 @@ action = iptables-ipset-proto6[name=nginx-bad-request, protocol=tcp, port="80,44
 filter = nginx-http-bad-request
 logpath = $nginx_http_access_log
 backend = pyinotify
-bantime = 365d
+bantime = 1h
 findtime = 10m
-maxretry = 3
+maxretry = 5
 
 [nginx-cc]
 enabled = true
@@ -566,10 +633,8 @@ findtime = 10m
 maxretry = 1000
 EOF
 
-  # 先禁用-----------------------------
-  # 写入累犯封禁配置 (01-recidive.local)
-  # 这是一个全局通用的监狱，独立于特定服务。它监控 fail2ban.log。
-  # 只要任何 Jail (sshd, nginx等) 封禁了某个 IP，它就会记录并累计。
+  # recidive 累犯封禁配置目前刻意禁用：以下内容只输出到 /dev/null，不会写入配置或生效。
+  # 若要启用，应将其写入独立 jail 文件，并先验证 action 与协议设置。
   cat <<EOF >/dev/null
 [recidive]
 enabled = true
@@ -585,8 +650,8 @@ bantime  = 365d
 findtime  = 7d
 maxretry = 2
 EOF
-  # 先禁用-----------------------------
 
+  # 仅在 Fail2ban 配置文件发生变化时重启服务，避免无意义的中断。
   if [ "$FAIL2BAN_CHANGED" -eq 1 ]; then
       systemctl restart fail2ban >/dev/null 2>&1
       echo_ok "Fail2ban 配置已变化并完成重载"
@@ -594,7 +659,7 @@ EOF
       echo_ok "Fail2ban 配置未变化，无需重启"
   fi
 
-  # 展示最终报告
+  # 展示最终 UFW 状态，便于核对脚本同步后的规则。
   echo -e "\n\033[1m--- 当前 UFW 生效规则清单 ---\033[0m"
   ufw status | sed 's/^/  /'
   echo -e "\033[1m-----------------------------\033[0m\n"
