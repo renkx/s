@@ -67,24 +67,21 @@ apt_run() {
   "$@"
 }
 
-# 依据上个命令是否成功，判断是否继续执行
-judge() {
-  if [[ 0 -eq $? ]]; then
-    echo_ok "$1 完成"
+# 执行命令并显式处理其退出状态，避免 set -e 跳过错误提示
+run_and_judge() {
+  local description=$1
+  shift
+
+  if "$@"; then
+    echo_ok "$description 完成"
     sleep 1
   else
-    echo_error "$1 失败"
-    exit 1
+    local status=$?
+    echo_error "$description 失败 (退出码: $status)"
+    return "$status"
   fi
-}
 
-# 检测执行结果，并输出相应的提示信息
-check_result() {
-  if [[ 0 -eq $? ]]; then
-    echo_ok "$1 [成功]"
-  else
-    echo_error "$1 [失败]"
-  fi
+  return 0
 }
 
 #获取系统相关参数
@@ -94,34 +91,11 @@ source '/etc/os-release'
 #从VERSION中提取发行版系统的英文名称，为了在debian/ubuntu下添加相对应的Nginx apt源
 VERSION=$(echo "${VERSION}" | awk -F "[()]" '{print $2}')
 
-# 卸载软件
-remove() {
-  if [ $# -eq 0 ]; then
-      echo_error "未提供软件包参数!"
-      return 1
-  fi
-
-  for package in "$@"; do
-      if command -v apt &>/dev/null; then
-          apt_run apt purge -y "$package"
-      elif command -v yum &>/dev/null; then
-          yum remove -y "$package"
-      elif command -v apk &>/dev/null; then
-          apk del "$package"
-      else
-          echo_error "未知的包管理器!"
-          return 1
-      fi
-  done
-
-  return 0
-}
-
 check_system() {
   if [[ "${ID}" == "debian" && ${VERSION_ID} -ge 8 ]]; then
     echo_ok "当前系统为 Debian ${VERSION_ID} ${VERSION}"
     INS="apt"
-    apt_run "$INS" update
+    run_and_judge "更新 apt 缓存" apt_run "$INS" update
   else
     echo_error "当前系统为 ${ID} ${VERSION_ID} ${VERSION} 不在支持的系统列表内，安装中断"
     exit 1
@@ -137,40 +111,46 @@ is_root() {
   fi
 }
 
-# 检测网络
-check_network_env() {
-  [ -n "${IsGlobal:-}" ] && return
+# 根据实际可访问性选择 Docker 软件源；DOCKER_REPO 可显式设为 auto、official 或 ustc
+select_docker_repo() {
+  local official_base="https://download.docker.com/linux/debian"
+  local ustc_base="https://mirrors.ustc.edu.cn/docker-ce/linux/debian"
 
-  echo_info "🔍 正在分析网络路由 ..."
+  case "${DOCKER_REPO:-auto}" in
+    auto)
+      echo_info "正在检查 Docker 软件源连通性..."
+      if curl -fsSL --connect-timeout 3 --max-time 10 "$official_base/gpg" -o /dev/null; then
+        DOCKER_REPO=official
+      elif curl -fsSL --connect-timeout 3 --max-time 10 "$ustc_base/gpg" -o /dev/null; then
+        DOCKER_REPO=ustc
+      else
+        echo_error "Docker 官方源和 USTC 镜像均无法通过 HTTPS 访问"
+        return 1
+      fi
+      ;;
+    official|ustc)
+      ;;
+    *)
+      echo_error "DOCKER_REPO 仅支持 auto、official 或 ustc"
+      return 1
+      ;;
+  esac
 
-  # 1. 核心判断：使用 Google 204 服务进行内容校验
-  # -L: 跟踪重定向 (防止某些机房劫持到自己的登录页)
-  # -w %{http_code}: 只输出 HTTP 状态码
-  # --connect-timeout 2: 尝试建立连接的最长等待时间
-  # -m 4: 整个请求（包括下载数据）的总限时
-  local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
-
-  if [ "$check_code" = "204" ]; then
-    ENV_TIP="🌍 海外 (Global)"
-    IsGlobal=1
+  if [[ "$DOCKER_REPO" == "official" ]]; then
+    DOCKER_REPO_BASE="$official_base"
+    echo_info "使用 Docker 官方软件源"
   else
-    # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
-    # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
-    local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
-
-    if [ "$cn_code" = "200" ]; then
-      ENV_TIP="🇨🇳 国内 (Mainland China)"
-      IsGlobal=0
-    else
-      ENV_TIP="🚫 网络连接异常"
-      IsGlobal=0
-    fi
+    DOCKER_REPO_BASE="$ustc_base"
+    echo_info "使用 USTC Docker 镜像"
   fi
+}
 
-  export IsGlobal
-  echo_info "📍 网络定位: $ENV_TIP"
+write_docker_apt_source() {
+  local architecture
+  architecture=$(dpkg --print-architecture) || return $?
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] %s %s stable\n' \
+    "$architecture" "$DOCKER_REPO_BASE" "$VERSION_CODENAME" |
+    tee /etc/apt/sources.list.d/docker.list > /dev/null
 }
 
 apply_docker_daemon_config() {
@@ -195,8 +175,7 @@ apply_docker_daemon_config() {
       if systemctl is-active --quiet docker; then
           echo_info "Docker daemon.json 内容未变化，Docker 已运行"
       else
-          systemctl enable --now docker
-          judge "启动 Docker"
+          run_and_judge "启动 Docker" systemctl enable --now docker
       fi
   else
       if [ -f "$target" ]; then
@@ -205,88 +184,34 @@ apply_docker_daemon_config() {
       else
           echo_info "新建 Docker daemon.json"
       fi
-      install -m 0644 "$merged_config" "$target"
-      systemctl daemon-reload
+      run_and_judge "写入 Docker daemon.json" install -m 0644 "$merged_config" "$target"
       if systemctl is-active --quiet docker; then
-          systemctl restart docker
+          run_and_judge "重启 Docker" systemctl restart docker
       else
-          systemctl enable --now docker
+          run_and_judge "启动 Docker" systemctl enable --now docker
       fi
-      judge "应用 Docker daemon.json"
   fi
 
   rm -f "$merged_config"
 }
 
 install_docker() {
-  # 检测网络
-  check_network_env
-
   if [[ "${ID}" == "debian" ]]; then
       # 参考：https://docs.docker.com/engine/install/debian/#install-using-the-repository
-    apt_run "$INS" update
-    apt_run "$INS" install -y ca-certificates curl jq
-    install -m 0755 -d /etc/apt/keyrings
-    judge "安装 docker 依赖"
+    run_and_judge "安装 Docker 依赖" apt_run "$INS" install -y ca-certificates curl jq
+    run_and_judge "创建 apt keyring 目录" install -m 0755 -d /etc/apt/keyrings
 
-    # 检测是国外
-    if [[ "$IsGlobal" == "1" ]];then
+    select_docker_repo
 
-      echo_ok "能访问国外，使用官方docker源"
+    run_and_judge "下载 Docker GPG key" curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$DOCKER_REPO_BASE/gpg" -o /etc/apt/keyrings/docker.asc
+    run_and_judge "设置 Docker GPG key 权限" chmod a+r /etc/apt/keyrings/docker.asc
+    run_and_judge "设置 Docker 软件源" write_docker_apt_source
+    run_and_judge "更新 apt 缓存" apt_run "$INS" update
+    run_and_judge "安装 docker" apt_run "$INS" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 
-      # 添加官方GPG key
-      curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
-      chmod a+r /etc/apt/keyrings/docker.asc
-      judge "添加官方GPG key"
-
-      # 设置源
-      echo \
-        "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian \
-        $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
-        tee /etc/apt/sources.list.d/docker.list > /dev/null
-      judge "设置 docker 源"
-      apt_run "$INS" update
-      judge "更新 apt 缓存"
-      apt_run "$INS" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-      judge "安装 docker"
-
-      local desired_config
-      desired_config=$(mktemp)
-      cat > "$desired_config" << EOF
-{
-  "userland-proxy": false,
-  "exec-opts": ["native.cgroupdriver=systemd"],
-  "log-driver": "json-file",
-  "log-opts": {
-    "max-size": "10m",
-    "max-file": "3"
-  }
-}
-EOF
-      apply_docker_daemon_config "$desired_config"
-      rm -f "$desired_config"
-
-    else
-
-      echo_ok "不能访问国外，使用阿里的docker源"
-      # 安装GPG证书
-      curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 https://mirrors.ustc.edu.cn/docker-ce/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
-      chmod a+r /etc/apt/keyrings/docker.asc
-      judge "添加GPG key"
-
-      # 设置源
-      echo \
-        "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://mirrors.ustc.edu.cn/docker-ce/linux/debian \
-        $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
-        tee /etc/apt/sources.list.d/docker.list > /dev/null
-      judge "设置 docker 源"
-      apt_run "$INS" update
-      judge "更新 apt 缓存"
-      apt_run "$INS" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-      judge "安装 docker"
-
-      local desired_config
-      desired_config=$(mktemp)
+    local desired_config
+    desired_config=$(mktemp)
+    if [[ "$DOCKER_REPO" == "ustc" ]]; then
       cat > "$desired_config" << EOF
 {
   "registry-mirrors": [
@@ -303,14 +228,26 @@ EOF
   }
 }
 EOF
-      apply_docker_daemon_config "$desired_config"
-      rm -f "$desired_config"
+    else
+      cat > "$desired_config" << EOF
+{
+  "userland-proxy": false,
+  "exec-opts": ["native.cgroupdriver=systemd"],
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+EOF
     fi
 
-    else
-      echo_error "当前系统为 ${ID} ${VERSION_ID} 不在支持的系统列表内，安装中断"
-      exit 1
-    fi
+    apply_docker_daemon_config "$desired_config"
+    rm -f "$desired_config"
+  else
+    echo_error "当前系统为 ${ID} ${VERSION_ID} 不在支持的系统列表内，安装中断"
+    exit 1
+  fi
 }
 
 is_root

@@ -8,6 +8,9 @@ docker run -d --name speedtest --restart=unless-stopped -p 6688:80 renkx/html5-s
 ##### 安装docker
 ```shell
 yum install -y curl 2> /dev/null || apt install -y curl && bash <(curl -sSL https://raw.githubusercontent.com/renkx/s/main/install_docker.sh)
+# 默认按 HTTPS 连通性自动选择；也可手动指定官方源或 USTC 镜像
+DOCKER_REPO=official bash <(curl -sSL https://raw.githubusercontent.com/renkx/s/main/install_docker.sh)
+DOCKER_REPO=ustc bash <(curl -sSL https://raw.githubusercontent.com/renkx/s/main/install_docker.sh)
 ```
 
 ##### 安装on-my-zsh
