@@ -51,6 +51,21 @@ apt_run() {
   "$@"
 }
 
+sanitize_apt_sources() {
+  local file
+  for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    [[ -f "$file" ]] || continue
+    if grep -qiE 'ftp\.sjtu\.edu\.cn|mirror\.sjtu\.edu\.cn|mirrors\.sjtu\.edu\.cn' "$file"; then
+      echo_info "检测到失效的上海交大 APT 源，正在替换为 USTC 镜像..."
+      sed -i \
+        -e 's#https\?://ftp\.sjtu\.edu\.cn/debian#https://mirrors.ustc.edu.cn/debian#g' \
+        -e 's#https\?://mirror\.sjtu\.edu\.cn/debian#https://mirrors.ustc.edu.cn/debian#g' \
+        -e 's#https\?://mirrors\.sjtu\.edu\.cn/debian#https://mirrors.ustc.edu.cn/debian#g' \
+        "$file"
+    fi
+  done
+}
+
 write_with_diff() {
   local target=$1
   local mode=$2
@@ -132,6 +147,7 @@ optimizing_system() {
   JOURNALD_CHANGED=0
 
   # 更新软件源
+  sanitize_apt_sources
   apt_run apt update
 
   # 安装必要组件

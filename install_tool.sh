@@ -34,8 +34,6 @@ echo_error() {
 # APT 可能正在由 unattended-upgrades 等进程占用。
 # 使用临时包装器拦截 apt/apt-get，使远程关联脚本也会等待锁释放。
 setup_apt_lock_wrapper() {
-  command -v fuser >/dev/null 2>&1 || return 0
-
   local wrapper_dir="${TMPDIR:-/tmp}/renkx-apt-lock-bin"
   mkdir -p "$wrapper_dir"
 
@@ -74,25 +72,7 @@ wait_for_lock() {
 
 wait_for_lock || exit 1
 export DEBIAN_FRONTEND=noninteractive
-for attempt in 1 2 3 4 5 6; do
-  wait_for_lock || exit 1
-  output="$(mktemp)"
-  "$real_apt" "$@" 2>&1 | tee "$output"
-  status="${PIPESTATUS[0]}"
-  if (( status == 0)); then
-    rm -f "$output"
-    exit 0
-  fi
-  if grep -Eqi "Could not get lock|Unable to acquire the dpkg frontend lock|is another process using it" "$output"; then
-    rm -f "$output"
-    echo "[INFO] APT/DPKG 遇到锁，${interval} 秒后重试 ($attempt/6)" >&2
-    sleep "$interval"
-    continue
-  fi
-  rm -f "$output"
-  exit "$status"
-done
-exit 1
+exec "$real_apt" -o "DPkg::Lock::Timeout=$timeout" "$@"
 EOF
 
   sed 's|real_apt="/usr/bin/apt"|real_apt="/usr/bin/apt-get"|;
@@ -140,7 +120,13 @@ ensure_sudo_command() {
       return 1
   fi
 
-  echo_info "检测到 sudo 未安装，正在安装 sudo..."
+  echo_info "检测到 sudo 未安装，正在更新软件包索引..."
+  if ! apt-get update; then
+      echo_error "软件包索引更新失败，无法安装 sudo"
+      return 1
+  fi
+
+  echo_info "正在安装 sudo..."
   if ! apt-get install -y sudo; then
       echo_error "sudo 安装失败"
       return 1
