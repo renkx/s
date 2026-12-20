@@ -1,159 +1,251 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-
 Green="\033[32m"
 Font="\033[0m"
 Red="\033[31m"
 Yellow="\033[33m"
 
+SWAPFILE="/swapfile"
+FSTAB="/etc/fstab"
+ALPINE_SWAP_START="/etc/local.d/swap.start"
+temp_swap=""
+
+cleanup(){
+  if [ -n "$temp_swap" ] && [ -f "$temp_swap" ]; then
+      rm -f "$temp_swap"
+  fi
+}
+trap cleanup EXIT
+
+die(){
+  echo -e "${Red}错误：$*${Font}" >&2
+  exit 1
+}
+
 # root权限
 root_need(){
     if [[ $EUID -ne 0 ]]; then
-        echo -e "${Red}请以 root 权限运行此脚本。${Font}"
-        exit 1
+        die "请以 root 权限运行此脚本"
     fi
 }
 
 # 检测ovz
 ovz_no(){
     if [[ -d "/proc/vz" ]]; then
-        echo -e "${Red}Your VPS is based on OpenVZ，not supported!${Font}"
-        exit 1
+        die "当前 VPS 基于 OpenVZ，不受支持"
     fi
 }
 
 # 显示内存和 swap
 show_mem_swap(){
   echo -e "\n${Green}=== 当前内存和 swap 状态 ===${Font}"
-  mem_info=$(free -b | awk 'NR==2{printf "%.2f/%.2f MB (%.2f%%)", $3/1024/1024, $2/1024/1024, $3*100/$2}')
+  mem_info=$(free -b | awk 'NR==2 && $2>0 {printf "%.2f/%.2f MB (%.2f%%)", $3/1024/1024, $2/1024/1024, $3*100/$2}')
   echo -e "当前物理内存: ${Green}$mem_info${Font}"
 
-  swap_total=$(free -m | awk '/Swap/ {print $2}')
-  swap_used=$(free -m | awk '/Swap/ {print $3}')
+  swap_total=$(LC_ALL=C free -m | awk '/^Swap:/ {print $2+0}')
+  swap_used=$(LC_ALL=C free -m | awk '/^Swap:/ {print $3+0}')
   swap_percentage=$(( swap_total==0 ? 0 : swap_used * 100 / swap_total ))
 
   echo -e "当前 swap 状态:"
   if [ "$swap_total" -eq 0 ]; then
       echo -e "  ${Yellow}无 swap${Font}"
   else
-      awk 'NR>1 {printf "  %-15s %-8d MB  已用 %-8d MB\n", $1, $3/1024, $4/1024}' /proc/swaps
+      LC_ALL=C awk 'NR>1 {printf "  %-15s %-8.0f MB  已用 %-8.0f MB\n", $1, $3/1024, $4/1024}' /proc/swaps
       echo -e "  总计: ${swap_used}/${swap_total} MB (${swap_percentage}%)"
   fi
   echo -e "================================\n"
 }
 
-# 清理所有 swap
+# 是否已启用指定 swap
+is_swap_active(){
+  local target=$1
+  LC_ALL=C awk -v target="$target" 'NR>1 && $1==target {found=1} END{exit(found ? 0 : 1)}' /proc/swaps
+}
+
+# 从 fstab 删除所有 swap 行，并保留注释和其他条目
+remove_all_swap_fstab(){
+  [ -f "$FSTAB" ] || die "找不到 $FSTAB"
+  local tmp
+  tmp=$(mktemp "${FSTAB}.tmp.XXXXXX") || die "无法创建 $FSTAB 临时文件"
+  if ! LC_ALL=C awk '! /^[[:space:]]*(#|$)/ && $3=="swap" {next} {print}' "$FSTAB" > "$tmp"; then
+      rm -f "$tmp"
+      die "读取 $FSTAB 失败"
+  fi
+  chmod --reference="$FSTAB" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+  mv -f "$tmp" "$FSTAB" || die "更新 $FSTAB 失败"
+}
+
+# 只删除 /swapfile 旧条目，再追加唯一条目
+set_swapfile_fstab(){
+  [ -f "$FSTAB" ] || die "找不到 $FSTAB"
+  local tmp
+  tmp=$(mktemp "${FSTAB}.tmp.XXXXXX") || die "无法创建 $FSTAB 临时文件"
+  if ! LC_ALL=C awk '
+      /^[[:space:]]*(#|$)/ {print; next}
+      $1=="/swapfile" && $3=="swap" {next}
+      {print}
+      END {print "/swapfile none swap sw 0 0"}
+  ' "$FSTAB" > "$tmp"; then
+      rm -f "$tmp"
+      die "读取 $FSTAB 失败"
+  fi
+  chmod --reference="$FSTAB" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+  mv -f "$tmp" "$FSTAB" || die "更新 $FSTAB 失败"
+}
+
+ensure_alpine_swap_start(){
+  [ -f /etc/alpine-release ] || return 0
+  [ -d /etc/local.d ] || mkdir -p /etc/local.d
+  touch "$ALPINE_SWAP_START"
+  if ! grep -Fqx 'swapon /swapfile' "$ALPINE_SWAP_START"; then
+      printf '%s\n' 'swapon /swapfile' >> "$ALPINE_SWAP_START"
+  fi
+  chmod 0755 "$ALPINE_SWAP_START"
+  if command -v rc-update >/dev/null 2>&1; then
+      rc-update add local >/dev/null 2>&1 || die "rc-update 添加 local 服务失败"
+  fi
+}
+
+remove_alpine_swap_start(){
+  [ -f "$ALPINE_SWAP_START" ] || return 0
+  local tmp
+  tmp=$(mktemp "${ALPINE_SWAP_START}.tmp.XXXXXX") || die "无法创建 Alpine 启动脚本临时文件"
+  if ! awk '$0!="swapon /swapfile" && $0!="nohup swapon /swapfile" {print}' "$ALPINE_SWAP_START" > "$tmp"; then
+      rm -f "$tmp"
+      die "读取 $ALPINE_SWAP_START 失败"
+  fi
+  chmod 0755 "$tmp"
+  mv -f "$tmp" "$ALPINE_SWAP_START"
+}
+
+# 清理所有当前启用的 swap，并从启动配置中移除
 clear_all_swap(){
   echo -e "${Red}正在关闭并清理所有 swap...${Font}"
-  swapoff -a >/dev/null 2>&1 || true
-
-  # 从 fstab 中彻底删除包含 swap 的行
-  # 我们不只是注释，而是直接清理掉旧的 /swapfile 条目和分区条目，保持文件整洁
-  # 使用临时文件处理，避免 sed 在某些系统上的行为差异
-  sed -i '/[[:space:]]swap[[:space:]]/d' /etc/fstab
-
-  # 清理物理 swap 分区（可选 wipefs，如果你确定要彻底清空）
-  swap_partitions=$(grep -E '^/dev/' /proc/swaps | awk '{print $1}') || swap_partitions=""
-  for partition in $swap_partitions; do
-      mkswap -f "$partition" >/dev/null 2>&1
-      echo -e "已清理 swap 分区: $partition"
+  local active
+  mapfile -t active < <(LC_ALL=C awk 'NR>1 {print $1}' /proc/swaps)
+  local swap
+  for swap in "${active[@]}"; do
+      echo -e "正在关闭 ${swap}"
+      swapoff "$swap" || die "关闭 swap $swap 失败"
   done
 
-  # 删除旧 /swapfile
-  if [ -f /swapfile ]; then
-      rm -f /swapfile
-      echo -e "已删除旧 /swapfile"
+  remove_all_swap_fstab
+  remove_alpine_swap_start
+
+  if [ -L "$SWAPFILE" ]; then
+      rm -f "$SWAPFILE" || die "删除旧的 /swapfile 符号链接失败"
+  elif [ -e "$SWAPFILE" ] && [ ! -f "$SWAPFILE" ]; then
+      die "$SWAPFILE 存在但不是普通文件，已停止以避免误删"
+  elif [ -f "$SWAPFILE" ]; then
+      rm -f "$SWAPFILE" || die "删除旧的 /swapfile 失败"
   fi
-  echo -e "${Green}所有 swap 已清理完毕。${Font}"
+
+  echo -e "${Green}所有 swap 已安全关闭并清理完启动配置。${Font}"
 }
 
-# 创建新的 /swapfile (增加参数支持)
-create_swapfile(){
-  local new_swap=$1
-
-  # 如果没有传入参数，则进入交互模式
-  if [ -z "$new_swap" ]; then
-      read -p "请输入新的虚拟内存大小(MB): " new_swap < /dev/tty
+validate_swap_mb(){
+  local value=$1
+  if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+      die "输入无效，请输入大于 0 的纯数字"
   fi
-
-  if ! [[ "$new_swap" =~ ^[0-9]+$ ]]; then
-      echo -e "${Red}错误：输入无效，请输入纯数字。${Font}"
-      exit 1
+  while [ "${#value}" -gt 1 ] && [ "${value#0}" != "$value" ]; do
+      value=${value#0}
+  done
+  if [ "$value" -le 0 ]; then
+      die "swap 大小必须大于 0 MB"
   fi
-
-  # 检测磁盘可用空间
-  available_space=$(df --output=avail -m / | tail -1)
-  echo -e "当前磁盘可用空间: ${Green}${available_space} ${Font}MB，检测是否可建..."
-  if [ "$new_swap" -ge "$available_space" ]; then
-      echo -e "${Red}错误：可用磁盘空间不足！可用空间 ${available_space} MB，无法创建 ${new_swap} MB 的 swap。${Font}"
-      exit 1
+  if [ "${#value}" -gt 7 ]; then
+      die "单次创建不能超过 1048576 MB（1 TB）"
   fi
-
-  echo -e "正在创建 /swapfile (${Green}$new_swap ${Font}MB)..."
-  # 自动化模式下使用 fallocate 更快，如果不支持则回退到 dd
-  fallocate -l "${new_swap}M" /swapfile || dd if=/dev/zero of=/swapfile bs=1M count="$new_swap" status=progress
-
-  chmod 600 /swapfile
-  mkswap /swapfile > /dev/null 2>&1
-  swapon /swapfile
-
-  # 写入 fstab (确保唯一性)
-  if ! grep -q '^/swapfile[[:space:]]\+none[[:space:]]\+swap[[:space:]]' /etc/fstab; then
-      echo "/swapfile none swap sw 0 0" >> /etc/fstab
+  if [ "$value" -gt 1048576 ]; then
+      die "单次创建不能超过 1048576 MB（1 TB）"
   fi
-
-  # Alpine 额外处理
-  if [ -f /etc/alpine-release ]; then
-      if ! grep -q "swapon /swapfile" /etc/local.d/swap.start 2>/dev/null; then
-          echo "nohup swapon /swapfile" >> /etc/local.d/swap.start
-      fi
-      chmod +x /etc/local.d/swap.start
-      rc-update add local >/dev/null 2>&1
-  fi
-
-  # 确认挂载成功
-  if swapon --show=NAME | grep -q "/swapfile"; then
-      echo -e "${Green}/swapfile 已成功挂载并可在开机自动启用。${Font}"
-  else
-      echo -e "${Red}警告：/swapfile 挂载失败，请检查。${Font}"
-  fi
-
-  echo -e "虚拟内存大小已调整为 ${Green}${new_swap}${Font} MB"
-
-  show_mem_swap
+  REPLY_SWAP_MB=$value
 }
 
-# 安全地确保 /swapfile 达到目标大小；重复执行时不重建相同文件
+# 创建或调整 /swapfile；重复执行相同大小不会重建
 ensure_swapfile(){
   local new_swap=$1
-  local desired_bytes=$((new_swap * 1024 * 1024))
-  local current_bytes=0
+  validate_swap_mb "$new_swap"
+  new_swap=$REPLY_SWAP_MB
 
-  if [ -f /swapfile ]; then
-      current_bytes=$(stat -c '%s' /swapfile)
+  local desired_bytes=$((new_swap * 1024 * 1024))
+  local available_kb
+  available_kb=$(LC_ALL=C df -Pk / | awk 'NR==2 {print $4+0}')
+  [ -n "$available_kb" ] && [ "$available_kb" -gt 0 ] || die "无法检测根目录可用空间"
+
+  local reserve_kb=$((512 * 1024))
+  local desired_kb=$((new_swap * 1024))
+  if [ "$desired_kb" -gt $((available_kb - reserve_kb)) ]; then
+      local max_swap_mb=$(( (available_kb - reserve_kb) / 1024 ))
+      if [ "$max_swap_mb" -lt 0 ]; then
+          max_swap_mb=0
+      fi
+      die "可用磁盘空间不足：为避免磁盘耗尽，至少需保留 512 MB，最大可创建约 ${max_swap_mb} MB"
+  fi
+
+  local current_bytes=0
+  if [ -L "$SWAPFILE" ]; then
+      die "$SWAPFILE 是符号链接，已停止以避免误操作"
+  elif [ -e "$SWAPFILE" ] && [ ! -f "$SWAPFILE" ]; then
+      die "$SWAPFILE 存在但不是普通文件"
+  elif [ -f "$SWAPFILE" ]; then
+      current_bytes=$(LC_ALL=C wc -c < "$SWAPFILE" 2>/dev/null) || die "无法读取 $SWAPFILE 大小"
+      current_bytes=${current_bytes//[[:space:]]/}
   fi
 
   if [ "$current_bytes" -eq "$desired_bytes" ]; then
-      echo -e "${Green}[INFO]${Font} /swapfile 已是 ${new_swap} MB，无需重建"
-      chmod 600 /swapfile
-      if ! grep -q '^/swapfile[[:space:]]\+none[[:space:]]\+swap[[:space:]]' /etc/fstab; then
-          echo "/swapfile none swap sw 0 0" >> /etc/fstab
-      fi
-      if ! swapon --show=NAME | grep -q '/swapfile'; then
-          swapon /swapfile
+      echo -e "${Green}[INFO]${Font} $SWAPFILE 已是 ${new_swap} MB，无需重建"
+      chmod 0600 "$SWAPFILE" || die "设置 $SWAPFILE 权限失败"
+      set_swapfile_fstab
+      ensure_alpine_swap_start
+      if is_swap_active "$SWAPFILE"; then
+          echo -e "${Green}[INFO]${Font} $SWAPFILE 已处于启用状态"
+      else
+          mkswap "$SWAPFILE" >/dev/null || die "初始化 $SWAPFILE 为 swap 失败"
+          swapon "$SWAPFILE" || die "挂载 $SWAPFILE 失败"
       fi
       show_mem_swap
-      return
+      return 0
   fi
 
   if [ "$current_bytes" -gt 0 ]; then
-      echo -e "${Yellow}[INFO]${Font} /swapfile 当前为 $((current_bytes / 1024 / 1024)) MB，目标为 ${new_swap} MB，将安全替换"
-      swapoff /swapfile >/dev/null 2>&1 || true
-      rm -f /swapfile
+      echo -e "${Yellow}[INFO]${Font} $SWAPFILE 当前为 $((current_bytes / 1024 / 1024)) MB，目标为 ${new_swap} MB，将安全替换"
   fi
 
-  create_swapfile "$new_swap"
+  temp_swap="${SWAPFILE}.tmp.$$"
+  rm -f "$temp_swap"
+
+  echo -e "正在创建 $SWAPFILE (${Green}${new_swap}${Font} MB)..."
+  if command -v fallocate >/dev/null 2>&1; then
+      if ! fallocate -l "${new_swap}M" "$temp_swap"; then
+          rm -f "$temp_swap"
+          dd if=/dev/zero of="$temp_swap" bs=1M count="$new_swap" || die "创建 swap 临时文件失败"
+      fi
+  else
+      dd if=/dev/zero of="$temp_swap" bs=1M count="$new_swap" || die "创建 swap 临时文件失败"
+  fi
+
+  chmod 0600 "$temp_swap" || die "设置 swap 临时文件权限失败"
+  mkswap "$temp_swap" >/dev/null || die "初始化 swap 临时文件失败"
+  if is_swap_active "$SWAPFILE"; then
+      swapoff "$SWAPFILE" || die "关闭旧的 $SWAPFILE 失败"
+  fi
+  mv -f "$temp_swap" "$SWAPFILE" || die "替换 $SWAPFILE 失败"
+  temp_swap=""
+
+  set_swapfile_fstab
+  ensure_alpine_swap_start
+  swapon "$SWAPFILE" || die "挂载 $SWAPFILE 失败"
+
+  if ! is_swap_active "$SWAPFILE"; then
+      die "$SWAPFILE 未能成功挂载"
+  fi
+
+  echo -e "${Green}$SWAPFILE 已成功挂载并可在开机自动启用。${Font}"
+  echo -e "虚拟内存大小已调整为 ${Green}${new_swap}${Font} MB"
+  show_mem_swap
 }
 
 # 主菜单
@@ -161,27 +253,39 @@ main(){
     root_need
     ovz_no
 
-    # 逻辑判断：如果有参数 $1，直接静默运行
+    if [ "$#" -gt 1 ]; then
+        die "最多只能传入一个参数：swap 大小（MB）"
+    fi
+
     if [ -n "${1:-}" ]; then
         echo -e "${Green}[INFO]${Font} 检测到自动创建参数: ${Green}$1${Font} MB"
         ensure_swapfile "$1"
-    else
-        # 无参数，进入交互模式
-        show_mem_swap
-        read -p "是否清理所有 swap 并重新定义 /swapfile?(Y/N): " choice < /dev/tty
-        case "$choice" in
-            [Yy])
-                clear_all_swap
-                create_swapfile
-                ;;
-            [Nn])
-                echo "已取消"
-                ;;
-            *)
-                echo -e "无效选择。"
-                ;;
-        esac
+        return
     fi
+
+    show_mem_swap
+    if [ -r /dev/tty ]; then
+        read -r -p "是否清理所有 swap 并重新定义 /swapfile?(Y/N): " choice < /dev/tty
+    else
+        read -r -p "是否清理所有 swap 并重新定义 /swapfile?(Y/N): " choice
+    fi
+    case "$choice" in
+        [Yy])
+            clear_all_swap
+            if [ -r /dev/tty ]; then
+                read -r -p "请输入新的虚拟内存大小(MB): " new_swap < /dev/tty
+            else
+                read -r -p "请输入新的虚拟内存大小(MB): " new_swap
+            fi
+            ensure_swapfile "$new_swap"
+            ;;
+        [Nn])
+            echo "已取消"
+            ;;
+        *)
+            echo "无效选择。"
+            ;;
+    esac
 }
 
 main "$@"
