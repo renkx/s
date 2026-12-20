@@ -111,36 +111,85 @@ is_root() {
   fi
 }
 
-# 根据实际可访问性选择 Docker 软件源；DOCKER_REPO 可显式设为 auto、official 或 ustc
+download_docker_gpg_key() {
+  local url=$1
+  local destination=$2
+  local attempt
+
+  for attempt in 1 2 3; do
+    if curl -fsSL --connect-timeout 10 --max-time 120 "$url" -o "$destination" 2>/dev/null &&
+      [[ -s "$destination" ]]; then
+      return 0
+    fi
+    rm -f "$destination"
+    [[ "$attempt" -eq 3 ]] || sleep 2
+  done
+
+  return 1
+}
+
+# 根据实际 GPG key 下载结果选择软件源；DOCKER_REPO 可显式设为 auto、official 或 ustc
 select_docker_repo() {
   local official_base="https://download.docker.com/linux/debian"
   local ustc_base="https://mirrors.ustc.edu.cn/docker-ce/linux/debian"
+  local requested_repo="${DOCKER_REPO:-auto}"
+  local key_tmp
+  local status
+  key_tmp=$(mktemp) || {
+    echo_error "无法创建 Docker GPG key 临时文件"
+    return 1
+  }
 
-  case "${DOCKER_REPO:-auto}" in
+  case "$requested_repo" in
     auto)
-      echo_info "正在检查 Docker 软件源连通性..."
-      if curl -fsSL --connect-timeout 3 --max-time 10 "$official_base/gpg" -o /dev/null; then
+      echo_info "正在检查并下载 Docker 软件源 GPG key..."
+      if download_docker_gpg_key "$official_base/gpg" "$key_tmp"; then
         DOCKER_REPO=official
-      elif curl -fsSL --connect-timeout 3 --max-time 10 "$ustc_base/gpg" -o /dev/null; then
-        DOCKER_REPO=ustc
+        DOCKER_REPO_BASE=$official_base
       else
-        echo_error "Docker 官方源和 USTC 镜像均无法通过 HTTPS 访问"
-        return 1
+        echo_info "Docker 官方源下载失败，尝试 USTC 镜像..."
+        if download_docker_gpg_key "$ustc_base/gpg" "$key_tmp"; then
+          DOCKER_REPO=ustc
+          DOCKER_REPO_BASE=$ustc_base
+        else
+          rm -f "$key_tmp"
+          echo_error "Docker 官方源和 USTC 镜像均无法下载 GPG key"
+          return 1
+        fi
       fi
       ;;
     official|ustc)
+      DOCKER_REPO=$requested_repo
+      if [[ "$DOCKER_REPO" == "official" ]]; then
+        DOCKER_REPO_BASE=$official_base
+      else
+        DOCKER_REPO_BASE=$ustc_base
+      fi
+      if ! download_docker_gpg_key "$DOCKER_REPO_BASE/gpg" "$key_tmp"; then
+        rm -f "$key_tmp"
+        echo_error "无法从指定的 Docker 软件源下载 GPG key: $DOCKER_REPO"
+        return 1
+      fi
       ;;
     *)
+      rm -f "$key_tmp"
       echo_error "DOCKER_REPO 仅支持 auto、official 或 ustc"
       return 1
       ;;
   esac
 
+  if install -m 0644 "$key_tmp" /etc/apt/keyrings/docker.asc; then
+    rm -f "$key_tmp"
+  else
+    status=$?
+    rm -f "$key_tmp"
+    echo_error "安装 Docker GPG key 失败 (退出码: $status)"
+    return "$status"
+  fi
+
   if [[ "$DOCKER_REPO" == "official" ]]; then
-    DOCKER_REPO_BASE="$official_base"
     echo_info "使用 Docker 官方软件源"
   else
-    DOCKER_REPO_BASE="$ustc_base"
     echo_info "使用 USTC Docker 镜像"
   fi
 }
@@ -203,8 +252,6 @@ install_docker() {
 
     select_docker_repo
 
-    run_and_judge "下载 Docker GPG key" curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$DOCKER_REPO_BASE/gpg" -o /etc/apt/keyrings/docker.asc
-    run_and_judge "设置 Docker GPG key 权限" chmod a+r /etc/apt/keyrings/docker.asc
     run_and_judge "设置 Docker 软件源" write_docker_apt_source
     run_and_judge "更新 apt 缓存" apt_run "$INS" update
     run_and_judge "安装 docker" apt_run "$INS" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
