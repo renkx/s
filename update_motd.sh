@@ -1,7 +1,7 @@
 #!/bin/bash
 set -Eeuo pipefail
 
-PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin
+PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:"${HOME:-/root}/bin"
 export PATH
 
 Green="\033[32m"
@@ -36,6 +36,10 @@ write_with_diff() {
   rm -f "$temp"
 }
 
+ensure_motd_runtime() {
+  install -d -m 0755 /run/update-motd
+}
+
 # 检查当前用户是否为 root 用户
 if [ "$EUID" -ne 0 ]; then
   echo -e "${Error} ${RedBG} 请使用 root 用户身份运行此脚本 ${Font}" >&2
@@ -44,6 +48,7 @@ fi
 
 # 更新motd
 update_motd() {
+  ensure_motd_runtime
   # 只替换本脚本管理的文件，保留 Debian 自带的其他 MOTD 脚本
   mkdir -p /etc/update-motd.d/
   rm -f /run/motd.dynamic
@@ -58,9 +63,14 @@ RESET="\033[0m"
 
 # ---------- 系统信息 ----------
 # 系统发行版描述
-if [ -z "$DISTRIB_DESCRIPTION" ] && [ -x /usr/bin/lsb_release ]; then
-    DISTRIB_DESCRIPTION=$(lsb_release -s -d)
+if [ -z "${DISTRIB_DESCRIPTION:-}" ] && [ -x /usr/bin/lsb_release ]; then
+    DISTRIB_DESCRIPTION=$(/usr/bin/lsb_release -s -d 2>/dev/null || true)
 fi
+if [ -z "${DISTRIB_DESCRIPTION:-}" ] && [ -r /etc/os-release ]; then
+    . /etc/os-release
+    DISTRIB_DESCRIPTION=${PRETTY_NAME:-$(uname -s)}
+fi
+DISTRIB_DESCRIPTION=${DISTRIB_DESCRIPTION:-$(uname -s)}
 
 # 内核版本、系统名、架构
 OS_NAME=$(uname -s)
@@ -90,9 +100,10 @@ RESET="\033[0m"
 
 # ---------- 1. 系统负载 ----------
 core_count=$(nproc 2>/dev/null || echo 1)
-read load1 load5 load15 _ < /proc/loadavg
+core_count=$(awk -v c="$core_count" 'BEGIN { print (c ~ /^[0-9]+$/ && c > 0) ? c : 1 }')
+read load1 load5 load15 _ < /proc/loadavg 2>/dev/null || load1=0 load5=0 load15=0
 # 转换为百分比整数
-load_percent=$(awk "BEGIN{printf int(($load1/$core_count)*100)}")
+load_percent=$(awk -v l="$load1" -v c="$core_count" 'BEGIN { printf "%d", (l/c)*100 }')
 
 if [ "$load_percent" -gt 90 ]; then
     load_color=$RED
@@ -109,18 +120,14 @@ fi
 # 3. 真实在线会话数（用户名 + 终端 + 远程IP，只统计真正终端 pts/tty）
 
 # 筛选真正终端的 who 输出
-who_term_filtered=$(who | awk '{
-    term=$2
-    if($2=="sshd"){ term=$3 }
-    if(term ~ /^pts/ || term ~ /^tty/) print $0
-}')
+who_term_filtered=$(who 2>/dev/null | awk '$2 ~ /^pts/ || $2 ~ /^tty/')
 
 total_login=$(echo "$who_term_filtered" | grep -c '^') || total_login=0
 unique_user=$(echo "$who_term_filtered" | awk '{print $1}' | sort -u | grep -c '^') || unique_user=0
 session_count=$(echo "$who_term_filtered" | awk '{
     ip="本地"
     for(i=1;i<=NF;i++){
-        if($i ~ /^\([0-9.:]+\)$/){ ip=$i; break }
+        if($i ~ /^\(.+\)$/){ ip=$i; break }
     }
     print $1,$2,ip
 }' | sort -u | grep -c '^') || session_count=0
@@ -150,7 +157,10 @@ print_mem_usage() {
         label="Swap占用"
     fi
 
+    total_kb=${total_kb:-0}
+    avail_kb=${avail_kb:-0}
     if [ "$total_kb" -gt 0 ]; then
+        [ "$avail_kb" -gt "$total_kb" ] && avail_kb=$total_kb
         used_kb=$((total_kb - avail_kb))
         total_mb=$((total_kb / 1024))
         used_mb=$((used_kb / 1024))
@@ -204,20 +214,23 @@ ip_list=$(hostname -I 2>/dev/null | awk '{
 echo -e " > 内网 IP: ${CYAN}${ip_list:-未获取到}${RESET}"
 
 # ---------- 5. 公网 IP (带缓存逻辑) ----------
-PUBIP_FILE="/tmp/.motd_pubip"
-PUBIP_TIME_FILE="/tmp/.motd_pubip_time"
-PUBIP_TIMESTAMP_FILE="/tmp/.motd_pubip_ts"
+PUBIP_DIR="/run/update-motd"
+PUBIP_FILE="$PUBIP_DIR/pubip"
+PUBIP_TIME_FILE="$PUBIP_DIR/pubip_time"
+PUBIP_TIMESTAMP_FILE="$PUBIP_DIR/pubip_timestamp"
+PUBIP_LOCK="$PUBIP_DIR/pubip.lock"
+install -d -m 0755 "$PUBIP_DIR" 2>/dev/null || true
 
 get_pubip_from_net() {
     local ipv4 ipv6 pubip
-    ipv4=$(curl -s -4 --connect-timeout 2 --max-time 3 http://ipv4.icanhazip.com 2>/dev/null) || ipv4=""
+    ipv4=$(curl -4fsS --connect-timeout 2 --max-time 3 https://icanhazip.com 2>/dev/null | tr -d '[:space:]') || ipv4=""
     if [ -z "$ipv4" ]; then
-        ipv4=$(curl -s -4 --connect-timeout 2 --max-time 3 ip.sb 2>/dev/null) || ipv4=""
+        ipv4=$(curl -4fsS --connect-timeout 2 --max-time 3 https://api.ipify.org 2>/dev/null | tr -d '[:space:]') || ipv4=""
     fi
 
-    ipv6=$(curl -s -6 --connect-timeout 2 --max-time 3 http://ipv6.icanhazip.com 2>/dev/null) || ipv6=""
+    ipv6=$(curl -6fsS --connect-timeout 2 --max-time 3 https://icanhazip.com 2>/dev/null | tr -d '[:space:]') || ipv6=""
     if [ -z "$ipv6" ]; then
-        ipv6=$(curl -s -6 --connect-timeout 2 --max-time 3 ip.sb 2>/dev/null) || ipv6=""
+        ipv6=$(curl -6fsS --connect-timeout 2 --max-time 3 https://api64.ipify.org 2>/dev/null | tr -d '[:space:]') || ipv6=""
     fi
 
     pubip=""
@@ -228,25 +241,42 @@ get_pubip_from_net() {
 }
 
 fetch_pubip() {
-    get_pubip_from_net > "$PUBIP_FILE"
-    date '+%Y-%m-%d %H:%M:%S' > "$PUBIP_TIME_FILE"
-    date +%s > "$PUBIP_TIMESTAMP_FILE"
+    if ! mkdir "$PUBIP_LOCK" 2>/dev/null; then
+        return 0
+    fi
+    trap 'rmdir "$PUBIP_LOCK" 2>/dev/null || true' EXIT
+
+    local pubip temp
+    pubip=$(get_pubip_from_net)
+    temp=$(mktemp "$PUBIP_DIR/.pubip.XXXXXX") || return 0
+    printf '%s\n' "$pubip" > "$temp"
+    chmod 0644 "$temp"
+    mv -f "$temp" "$PUBIP_FILE"
+
+    temp=$(mktemp "$PUBIP_DIR/.pubip_time.XXXXXX") || return 0
+    date '+%Y-%m-%d %H:%M:%S' > "$temp"
+    chmod 0644 "$temp"
+    mv -f "$temp" "$PUBIP_TIME_FILE"
+
+    temp=$(mktemp "$PUBIP_DIR/.pubip_timestamp.XXXXXX") || return 0
+    date +%s > "$temp"
+    chmod 0644 "$temp"
+    mv -f "$temp" "$PUBIP_TIMESTAMP_FILE"
 }
 
 get_cached_pubip() { cat "$PUBIP_FILE" 2>/dev/null || echo "获取中..."; }
 get_cached_pubip_time() { cat "$PUBIP_TIME_FILE" 2>/dev/null || echo "未知时间"; }
 
 if [ ! -f "$PUBIP_FILE" ]; then
-    fetch_pubip
+    fetch_pubip &
 else
     (
         now=$(date +%s)
         last_ts=$(cat "$PUBIP_TIMESTAMP_FILE" 2>/dev/null || echo 0)
+        case "$last_ts" in (*[!0-9]*|"") last_ts=0 ;; esac
         delta=$((now - last_ts))
         if [ "$delta" -ge 300 ]; then
-            new_ip=$(get_pubip_from_net)
-            current=$(get_cached_pubip)
-            [ "$current" != "$new_ip" ] && fetch_pubip
+            fetch_pubip
         fi
     ) &
 fi
