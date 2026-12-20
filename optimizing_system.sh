@@ -103,9 +103,9 @@ MEM_MB=$(free -m | awk '/^Mem:/{print $2}')
 
 if [ "$MEM_MB" -le 600 ]; then
     # 针对 512MB 左右的小内存大带宽 VPS 优化
-    echo_info "检测到内存为 ${MEM_MB}MB，采用 [小内存-高带宽] 激进策略..."
-    CONNTRACK_MAX="524288"
-    TARGET_HASHSIZE="65536"
+    echo_info "检测到内存为 ${MEM_MB}MB，采用 [小内存-高带宽] 保守策略..."
+    CONNTRACK_MAX="262144"
+    TARGET_HASHSIZE="32768"
     VM_SWAPPINESS="20"        # 稍微积极一点使用 swap，保护物理内存不崩
     VM_DIRTY_RATIO="10"       # 减少脏数据堆积，防止小内存写磁盘时卡死
     #TCP_BUFFER_MAX="33554432" # 32MB 因为有 notsent_lowat 保底，降低发送延迟（但多连接跑满会爆内存，这是1个连接最大占用）
@@ -115,8 +115,8 @@ elif [ "$MEM_MB" -le 2048 ]; then
     # 标准级 VPS (512MB - 2GB) - 通用模式
     # 策略：性能与稳定平衡，使用 16MB 黄金通用值
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [标准性能型] 策略..."
-    CONNTRACK_MAX="1048576"
-    TARGET_HASHSIZE="131072"
+    CONNTRACK_MAX="524288"
+    TARGET_HASHSIZE="65536"
     VM_SWAPPINESS="15"
     VM_DIRTY_RATIO="15"
     #TCP_BUFFER_MAX="67108864" # 64MB 因为有 notsent_lowat 保底，降低发送延迟（但多连接跑满会爆内存，这是1个连接最大占用）
@@ -126,8 +126,8 @@ else
     # 高性能服务器 (> 2GB) - 极速模式
     # 策略：释放性能，尽量多用物理内存
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [极致性能型] 策略..."
-    CONNTRACK_MAX="2621440"
-    TARGET_HASHSIZE="327680"
+    CONNTRACK_MAX="1048576"
+    TARGET_HASHSIZE="131072"
     VM_SWAPPINESS="10"        # 尽量不用 swap
     VM_DIRTY_RATIO="20"       # 允许更多内存作为磁盘缓存
     #TCP_BUFFER_MAX="134217728" # 128M 因为有 notsent_lowat 保底，降低发送延迟
@@ -157,17 +157,29 @@ optimizing_system() {
 
   # BBR 与 Conntrack 可能是模块，也可能编译进内核；modprobe 在两种情况下都可安全调用
   echo_info "加载 TCP BBR 与 nf_conntrack 内核模块..."
-  modprobe tcp_bbr
-  modprobe nf_conntrack
-
-  echo_info "正在配置 haveged 增强系统随机数性能..."
-  apt_run apt install haveged -y
-  systemctl disable --now haveged
-  systemctl enable --now haveged
-  echo_ok "haveged 配置完成"
+  BBR_AVAILABLE=0
+  if modprobe tcp_bbr 2>/dev/null &&
+     sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null |
+     tr ' ' '\n' | grep -qx bbr; then
+      BBR_AVAILABLE=1
+      echo_ok "BBR 已加载并可用"
+  else
+      echo_err "BBR 不可用，将保留内核默认拥塞控制"
+  fi
+  modprobe nf_conntrack 2>/dev/null || true
 
   # 创建 sysctl 配置目录
   mkdir -p /etc/sysctl.d
+
+  BBR_CONFIG=""
+  if [ "$BBR_AVAILABLE" -eq 1 ]; then
+      BBR_CONFIG=$(cat <<'BBR_EOF'
+# 选用 BBR，配合 fq 提升多连接公平性和发送节奏
+net.ipv4.tcp_congestion_control=bbr
+net.core.default_qdisc=fq
+BBR_EOF
+)
+  fi
 
   echo_info "正在写入 TCP/IP 核心优化参数到 $SYSCTL_CONF..."
 
@@ -178,10 +190,7 @@ optimizing_system() {
 # =========================
 # 禁止保存 TCP RTT/带宽指标，让 BBR 每次重新探测，适合网络环境变化大的情况
 net.ipv4.tcp_no_metrics_save=1
-# 禁用 ECN。虽然 ECN 是好技术，但在跨境链路上经常被运营商干扰，禁用可增加稳定性
-net.ipv4.tcp_ecn=0
-# 禁用 F-RTO，在 BBR 算法下通常不需要，减少干扰
-net.ipv4.tcp_frto=0
+# 保持内核默认 ECN 和 F-RTO 策略，跨境链路不强制禁用这些机制
 # 开启 MTU 探测，这是 VPN/隧道 必须开启的，防止因 MTU 不匹配导致的“卡死”
 net.ipv4.tcp_mtu_probing=1
 # 防止 TIME_WAIT 状态下的连接被恶意重用
@@ -201,14 +210,8 @@ net.ipv4.tcp_min_tso_segs=1
 # 在翻墙这种丢包、乱序严重的链路下，RACK 能让重传极其精准，不误降速
 net.ipv4.tcp_recovery=1
 # 乱序容忍度 (Reordering Threshold)
-# 跨境链路设为 6-10 比较适合，减少误重传
-net.ipv4.tcp_reordering=8
-# 禁用 Autocorking，VPN 场景下希望包越快发出去越好，降低延迟
-# 在高速传输时，内核会尝试合并小包。VPN 场景下，我们希望包越快发出去越好，禁用它可以降低延迟。
-net.ipv4.tcp_autocorking=0
-# 增加网卡处理数据包的预算。在高 PPS 流量下降低 CPU 占用
-net.core.netdev_budget=600
-net.core.netdev_budget_usecs=20000
+# 适度容忍跨境链路乱序，避免对正常乱序误判重传
+net.ipv4.tcp_reordering=3
 # 开启 RPS 相关的流控制，有助于在多核 CPU 上均匀分发网络压力
 net.core.rps_sock_flow_entries=65536
 # 缩短重试次数，让死连接更快被释放
@@ -217,15 +220,7 @@ net.ipv4.tcp_orphan_retries=1
 # =========================
 # Google BBR 专属优化 (关键)
 # =========================
-# 选用 BBR 拥塞控制
-net.ipv4.tcp_congestion_control=bbr
-# 配合 BBR 必须使用 fq 调度算法
-net.core.default_qdisc=fq
-# BBR 慢启动阶段的起步倍数 (默认288/200)，330% 适合跨境激进抢占带宽
-# 注：部分内核可能不直接支持通过 sysctl 修改此参数，若报错可忽略
-net.ipv4.tcp_pacing_ss_ratio=330
-# BBR 拥塞避免阶段的增益倍数 (默认125/112)，136% 适合对抗网络波动
-net.ipv4.tcp_pacing_ca_ratio=136
+$BBR_CONFIG
 
 # =========================
 # TCP 缓冲区与内存管理
@@ -286,8 +281,8 @@ net.ipv4.tcp_abort_on_overflow=0
 net.ipv4.ip_forward=1
 net.ipv4.conf.all.forwarding=1
 net.ipv4.conf.default.forwarding=1
-# 允许本地路由环回 (部分透明代理需要)
-net.ipv4.conf.all.route_localnet=1
+net.ipv6.conf.all.forwarding=1
+net.ipv6.conf.default.forwarding=1
 
 # =========================
 # UDP & Core 队列 (针对 QUIC/Hysteria)
@@ -299,6 +294,11 @@ net.core.somaxconn=65535
 # UDP 缓冲区下限优化，提升极速传输稳定性
 net.ipv4.udp_rmem_min=16384
 net.ipv4.udp_wmem_min=16384
+# UDP socket 上限保留足够余量，代理进程可按需设置 SO_RCVBUF/SO_SNDBUF
+net.core.rmem_max=$TCP_BUFFER_MAX
+net.core.wmem_max=$TCP_BUFFER_MAX
+net.core.rmem_default=262144
+net.core.wmem_default=262144
 
 # =========================
 # 连接跟踪 (Conntrack) 调优
@@ -314,11 +314,7 @@ net.netfilter.nf_conntrack_tcp_timeout_time_wait=120
 
 # 虚拟内存优化
 vm.swappiness=$VM_SWAPPINESS
-vm.dirty_ratio=$VM_DIRTY_RATIO
-vm.dirty_background_ratio=5
 vm.min_free_kbytes=$VM_MIN_FREE
-vm.vfs_cache_pressure=50
-vm.overcommit_memory=1
 
 # =========================
 # 文件句柄限制
@@ -379,43 +375,55 @@ for ((i = 0; i < full_nibbles; i++)); do
 done
 
 configured_interfaces=0
-for iface_path in /sys/class/net/*; do
-    iface=$(basename "$iface_path")
-    [ "$iface" = "lo" ] && continue
-    [ -d "/sys/class/net/$iface/device" ] || continue
+iface=$(ip route show default 2>/dev/null | awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
 
-    if command -v ethtool >/dev/null 2>&1; then
-        ethtool -L "$iface" combined "$cpu_count" >/dev/null 2>&1 ||
-            ethtool -L "$iface" rx "$cpu_count" tx "$cpu_count" >/dev/null 2>&1 || true
-    fi
-
-    if tc qdisc replace dev "$iface" root fq; then
-        echo "[OK] $iface 已应用 fq qdisc"
-    else
-        echo "[ERROR] $iface 应用 fq qdisc 失败" >&2
-        continue
-    fi
-
-    for queue_dir in "/sys/class/net/$iface"/queues/rx-*; do
-        [ -d "$queue_dir" ] || continue
-        queue=$(basename "$queue_dir")
-        echo "$cpu_mask" > "/sys/class/net/$iface/queues/$queue/rps_cpus"
-        echo 2048 > "/sys/class/net/$iface/queues/$queue/rps_flow_cnt"
-    done
-    configured_interfaces=$((configured_interfaces + 1))
-done
-
-if [ "$configured_interfaces" -eq 0 ]; then
-    echo "[ERROR] 未发现可配置的物理网卡" >&2
+if [ -z "$iface" ]; then
+    echo "[ERROR] 未找到 IPv4 默认出口网卡" >&2
     exit 1
 fi
+if [ "$iface" = "lo" ] || [ ! -d "/sys/class/net/$iface/device" ]; then
+    echo "[ERROR] 默认出口 $iface 不是可配置的物理网卡" >&2
+    exit 1
+fi
+
+if tc qdisc replace dev "$iface" root fq; then
+    echo "[OK] $iface 已应用 fq qdisc"
+else
+    echo "[ERROR] $iface 应用 fq qdisc 失败" >&2
+    exit 1
+fi
+
+for queue_dir in "/sys/class/net/$iface"/queues/rx-*; do
+    [ -d "$queue_dir" ] || continue
+    queue=$(basename "$queue_dir")
+    echo "$cpu_mask" > "/sys/class/net/$iface/queues/$queue/rps_cpus"
+    echo 2048 > "/sys/class/net/$iface/queues/$queue/rps_flow_cnt"
+done
+for queue_dir in "/sys/class/net/$iface"/queues/tx-*; do
+    [ -d "$queue_dir" ] || continue
+    queue=$(basename "$queue_dir")
+    echo "$cpu_mask" > "/sys/class/net/$iface/queues/$queue/xps_cpus"
+done
+
+iface6=$(ip -6 route show default 2>/dev/null | awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+if [ -n "$iface6" ] && [ "$iface6" != "lo" ] && [ -d "/sys/class/net/$iface6/device" ]; then
+    if [ "$iface6" != "$iface" ]; then
+        if tc qdisc replace dev "$iface6" root fq; then
+            echo "[OK] $iface6 已应用 fq qdisc"
+        else
+            echo "[WARN] $iface6 应用 fq qdisc 失败" >&2
+        fi
+    fi
+fi
+configured_interfaces=1
 
 echo "[OK] 已为 $configured_interfaces 张物理网卡配置 RPS"
 EOF
   write_with_diff '/etc/systemd/system/vpn-network-tuning.service' 0644 NETWORK_SERVICE_CHANGED <<EOF
 [Unit]
 Description=VPN server network tuning
-After=network.target
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=oneshot
@@ -445,10 +453,10 @@ EOF
 #DefaultTimeoutStartSec=90s
 DefaultTimeoutStopSec=30s
 #DefaultRestartSec=100ms
-DefaultLimitCORE=infinity
-DefaultLimitNOFILE=infinity
-DefaultLimitNPROC=infinity
-DefaultTasksMax=infinity
+DefaultLimitCORE=0
+DefaultLimitNOFILE=1048576
+DefaultLimitNPROC=1048576
+DefaultTasksMax=1048576
 EOF
 
   echo_info "配置用户级 limits.conf..."
@@ -456,20 +464,20 @@ EOF
   write_with_diff '/etc/security/limits.d/99-vpn.conf' 0644 LIMITS_CHANGED <<EOF
 root     soft   nofile    1000000
 root     hard   nofile    1000000
-root     soft   nproc     unlimited
-root     hard   nproc     unlimited
-root     soft   core      unlimited
-root     hard   core      unlimited
-root     hard   memlock   unlimited
-root     soft   memlock   unlimited
+root     soft   nproc     1048576
+root     hard   nproc     1048576
+root     soft   core      0
+root     hard   core      0
+root     hard   memlock   65536
+root     soft   memlock   65536
 * soft   nofile    1000000
 * hard   nofile    1000000
-* soft   nproc     unlimited
-* hard   nproc     unlimited
-* soft   core      unlimited
-* hard   core      unlimited
-* hard   memlock   unlimited
-* soft   memlock   unlimited
+* soft   nproc     1048576
+* hard   nproc     1048576
+* soft   core      0
+* hard   core      0
+* hard   memlock   65536
+* soft   memlock   65536
 EOF
 
   echo_info "优化系统日志 Journald..."

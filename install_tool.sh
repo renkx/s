@@ -492,10 +492,39 @@ check_status() {
   if command -v sysctl >/dev/null 2>&1; then
       net_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
       net_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
+      available_congestion_control=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo "")
   else
       net_congestion_control="unknown"
       net_qdisc="unknown"
+      available_congestion_control=""
   fi
+
+  interface_qdiscs=""
+  if command -v ip >/dev/null 2>&1 && command -v tc >/dev/null 2>&1; then
+      local iface qdisc
+      while IFS= read -r iface; do
+          iface=${iface%%@*}
+          [[ -n "$iface" && "$iface" != "lo" ]] || continue
+          qdisc=$(tc qdisc show dev "$iface" 2>/dev/null | awk 'NR == 1 { print $2 }')
+          qdisc=${qdisc:-unknown}
+          if [[ -n "$interface_qdiscs" ]]; then
+              interface_qdiscs="${interface_qdiscs}, "
+          fi
+          interface_qdiscs="${interface_qdiscs}${iface}:${qdisc}"
+      done < <(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | awk '{print $1}')
+  fi
+  interface_qdiscs=${interface_qdiscs:-unknown}
+
+  active_tcp_congestion=""
+  if command -v ss >/dev/null 2>&1; then
+      active_tcp_congestion=$(ss -tinH 2>/dev/null |
+          grep -Eio '(^|[[:space:]])(bbr[[:alnum:]_]*|bbr2|cubic|reno|vegas|htcp|cdg|dctcp|bic|westwood|veno|illinois|lp|yeah)([[:space:]]|$)' |
+          tr '[:upper:]' '[:lower:]' |
+          sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' |
+          sort -u |
+          paste -sd, -)
+  fi
+  active_tcp_congestion=${active_tcp_congestion:-无活跃连接}
 
   # 1. 内核类型判定
   if [[ "$kern" == *bbrplus* ]]; then
@@ -512,7 +541,8 @@ check_status() {
   case "$kernel_status" in
       "BBR"|"BBRplus")
           # 检查当前算法是否匹配内核类型，或者是否为常见的 bbr 变体
-          if [[ "$net_congestion_control" =~ (bbr|bbrplus|bbr2|tsunami|nanqinlang) ]]; then
+          if [[ "$net_congestion_control" =~ (bbr|bbrplus|bbr2|tsunami|nanqinlang) ]] &&
+             [[ " $available_congestion_control " =~ " $net_congestion_control " ]]; then
               run_status="${net_congestion_control} 启动成功"
           else
               run_status="插件未启动"
@@ -669,7 +699,9 @@ menu() {
         echo -e " 当前状态: ${Green}已安装${Font} ${Red}${kernel_status}${Font} 加速内核 , ${Green}${run_status}${Font}"
     fi
 
-    echo -e " 当前拥塞控制算法为: ${Green}${net_congestion_control}${Font} 当前队列算法为: ${Green}${net_qdisc}${Font} "
+    echo -e " 默认拥塞控制算法: ${Green}${net_congestion_control}${Font} | 默认队列算法: ${Green}${net_qdisc}${Font}"
+    echo -e " 网卡实际队列算法: ${Green}${interface_qdiscs}${Font}"
+    echo -e " 活跃 TCP 算法: ${Green}${active_tcp_congestion}${Font}"
 
     while true; do
         read -e -rp " 请输入数字：" menu_num < /dev/tty || return 1
