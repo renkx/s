@@ -490,7 +490,7 @@ reinstall_git_repo() {
 }
 
 set_default_shell() {
-  local zsh_path target_user current_shell
+  local zsh_path target_user current_shell changed_shell
   zsh_path=$(command -v zsh)
 
   if (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" ]]; then
@@ -508,15 +508,25 @@ set_default_shell() {
     return 1
   fi
 
-  current_shell=""
-  while IFS=: read -r passwd_name _ _ _ _ _ passwd_shell; do
-    if [[ "$passwd_name" == "$target_user" ]]; then
-      current_shell=$passwd_shell
-      break
+  get_login_shell() {
+    local user=$1 line
+    if [[ "$OS_TYPE" == "Darwin" ]] && command_exists dscl; then
+      line=$(dscl . -read "/Users/$user" UserShell 2>/dev/null) || return 1
+      line=${line#UserShell:}
+      printf '%s\n' "${line#"${line%%[![:space:]]*}"}"
+      return 0
     fi
-  done </etc/passwd
 
-  if [[ -z "$current_shell" ]]; then
+    while IFS=: read -r passwd_name _ _ _ _ _ passwd_shell; do
+      if [[ "$passwd_name" == "$user" ]]; then
+        printf '%s\n' "$passwd_shell"
+        return 0
+      fi
+    done </etc/passwd
+    return 1
+  }
+
+  if ! current_shell=$(get_login_shell "$target_user"); then
     echo_error "无法读取用户 $target_user 的当前登录 shell"
     return 1
   fi
@@ -526,31 +536,43 @@ set_default_shell() {
     return 0
   fi
 
-  if ! command_exists chsh; then
-    echo_error "未检测到 chsh，无法更改默认 shell"
-    return 1
-  fi
-  if [[ ! -r /etc/shells ]]; then
-    echo_error "无法读取 /etc/shells，无法验证默认 shell 路径"
-    return 1
-  fi
-  if ! grep -Fxq "$zsh_path" /etc/shells; then
-    if ! command_exists tee; then
-      echo_error "未检测到 tee，无法更新 /etc/shells"
-      return 1
+  if command_exists chsh; then
+    if [[ -r /etc/shells ]] && ! grep -Fxq "$zsh_path" /etc/shells; then
+      if command_exists tee; then
+        echo_info "将 $zsh_path 添加到 /etc/shells"
+        printf '%s\n' "$zsh_path" | run_privileged tee -a /etc/shells >/dev/null || true
+      fi
     fi
-    echo_info "将 $zsh_path 添加到 /etc/shells"
-    if ! printf '%s\n' "$zsh_path" | run_privileged tee -a /etc/shells >/dev/null; then
-      echo_error "添加 zsh 到 /etc/shells 失败"
-      return 1
+
+    if run_privileged chsh -s "$zsh_path" "$target_user"; then
+      if changed_shell=$(get_login_shell "$target_user") &&
+         [[ "$changed_shell" == "$zsh_path" ]]; then
+        echo_ok "用户 $target_user 的默认 shell 已更改为 zsh"
+        return 0
+      fi
     fi
   fi
 
-  if ! run_privileged chsh -s "$zsh_path" "$target_user"; then
-    echo_error "更改用户 $target_user 的默认 shell 失败；请检查系统策略或手动执行 chsh -s \"$zsh_path\" \"$target_user\""
-    return 1
+  if [[ "$OS_TYPE" == "Linux" ]] && command_exists usermod &&
+     run_privileged usermod -s "$zsh_path" "$target_user"; then
+    if changed_shell=$(get_login_shell "$target_user") &&
+       [[ "$changed_shell" == "$zsh_path" ]]; then
+      echo_ok "用户 $target_user 的默认 shell 已更改为 zsh"
+      return 0
+    fi
   fi
-  echo_ok "用户 $target_user 的默认 shell 已更改为 zsh"
+
+  if [[ "$OS_TYPE" == "Darwin" ]] && command_exists dscl &&
+     run_privileged dscl . -create "/Users/$target_user" UserShell "$zsh_path"; then
+    if changed_shell=$(get_login_shell "$target_user") &&
+       [[ "$changed_shell" == "$zsh_path" ]]; then
+      echo_ok "用户 $target_user 的默认 shell 已更改为 zsh"
+      return 0
+    fi
+  fi
+
+  echo_error "更改用户 $target_user 的默认 shell 失败；请检查系统策略或手动执行 chsh -s \"$zsh_path\" \"$target_user\""
+  return 1
 }
 
 if ! command_exists git; then
