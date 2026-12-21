@@ -490,7 +490,7 @@ reinstall_git_repo() {
 }
 
 set_default_shell() {
-  local zsh_path answer target_user current_shell
+  local zsh_path target_user current_shell
   zsh_path=$(command -v zsh)
 
   if (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" ]]; then
@@ -524,19 +524,6 @@ set_default_shell() {
   if [[ "$current_shell" == "$zsh_path" ]]; then
     echo_info "用户 $target_user 的默认 shell 已是 zsh"
     return 0
-  fi
-
-  if [[ "${CHANGE_DEFAULT_SHELL:-}" != "1" ]]; then
-    if [[ -t 0 ]]; then
-      read -r -p "是否将用户 $target_user 的默认 shell 从 $current_shell 更改为 $zsh_path？[y/N] " answer
-      case "$answer" in
-        y|Y|yes|YES) ;;
-        *) echo_info "跳过默认 shell 修改"; return 0 ;;
-      esac
-    else
-      echo_info "非交互模式跳过默认 shell 修改；设置 CHANGE_DEFAULT_SHELL=1 可启用"
-      return 0
-    fi
   fi
 
   if ! command_exists chsh; then
