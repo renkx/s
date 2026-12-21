@@ -490,17 +490,45 @@ reinstall_git_repo() {
 }
 
 set_default_shell() {
-  local zsh_path answer
+  local zsh_path answer target_user current_shell
   zsh_path=$(command -v zsh)
 
-  if [[ "${SHELL:-}" == "$zsh_path" ]]; then
-    echo_info "默认 shell 已是 zsh"
+  if (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" ]]; then
+    target_user=$SUDO_USER
+  elif (( EUID == 0 )) && [[ -z "${SUDO_USER:-}" ]]; then
+    target_user=root
+  elif command_exists id; then
+    target_user=$(id -un)
+  else
+    target_user=${USER:-}
+  fi
+
+  if [[ -z "$target_user" ]]; then
+    echo_error "无法确定要修改 shell 的目标用户"
+    return 1
+  fi
+
+  current_shell=""
+  while IFS=: read -r passwd_name _ _ _ _ _ passwd_shell; do
+    if [[ "$passwd_name" == "$target_user" ]]; then
+      current_shell=$passwd_shell
+      break
+    fi
+  done </etc/passwd
+
+  if [[ -z "$current_shell" ]]; then
+    echo_error "无法读取用户 $target_user 的当前登录 shell"
+    return 1
+  fi
+
+  if [[ "$current_shell" == "$zsh_path" ]]; then
+    echo_info "用户 $target_user 的默认 shell 已是 zsh"
     return 0
   fi
 
   if [[ "${CHANGE_DEFAULT_SHELL:-}" != "1" ]]; then
     if [[ -t 0 ]]; then
-      read -r -p "是否将默认 shell 更改为 $zsh_path？[y/N] " answer
+      read -r -p "是否将用户 $target_user 的默认 shell 从 $current_shell 更改为 $zsh_path？[y/N] " answer
       case "$answer" in
         y|Y|yes|YES) ;;
         *) echo_info "跳过默认 shell 修改"; return 0 ;;
@@ -531,11 +559,11 @@ set_default_shell() {
     fi
   fi
 
-  if ! chsh -s "$zsh_path"; then
-    echo_error "更改默认 shell 失败；请检查系统策略或手动执行 chsh -s \"$zsh_path\""
+  if ! run_privileged chsh -s "$zsh_path" "$target_user"; then
+    echo_error "更改用户 $target_user 的默认 shell 失败；请检查系统策略或手动执行 chsh -s \"$zsh_path\" \"$target_user\""
     return 1
   fi
-  echo_ok "默认 shell 已更改为 zsh"
+  echo_ok "用户 $target_user 的默认 shell 已更改为 zsh"
 }
 
 if ! command_exists git; then
