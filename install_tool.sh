@@ -253,17 +253,17 @@ remote_execute() {
     # 检查网络
     check_network_env
 
-    local base_url="https://raw.githubusercontent.com/renkx/s/main"
-    [[ "$IsGlobal" != "1" ]] && base_url="https://gitee.com/renkx/ss/raw/main"
-
-    echo_info "正在获取脚本: ${file_path} ..."
-
     local temp_file
     temp_file=$(mktemp "${TMPDIR:-/tmp}/install_tool.XXXXXX") || {
         echo_error "无法创建临时文件"
         return 1
     }
     TEMP_FILES+=("$temp_file")
+
+    local base_url="https://raw.githubusercontent.com/renkx/s/main"
+    [[ "$IsGlobal" != "1" ]] && base_url="https://gitee.com/renkx/ss/raw/main"
+
+    echo_info "正在获取脚本: ${file_path} ..."
 
     if ! curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
         --connect-timeout 10 --max-time 120 \
