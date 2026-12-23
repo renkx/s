@@ -412,14 +412,14 @@ Type=oneshot
 ExecStart=/usr/local/sbin/ufw-port-sync.sh
 EOF
 
-  # 通过 oneshot 服务定时检查监听端口；5 秒间隔用于较快发现服务启动或停止。
+  # 通过 oneshot 服务定时检查监听端口；30 秒间隔可兼顾端口变更响应与主机负载。
   write_with_diff /etc/systemd/system/ufw-port-sync.timer 0644 PORT_TIMER_CHANGED <<'EOF'
 [Unit]
 Description=Periodically synchronize UFW listening ports
 
 [Timer]
-OnBootSec=5s
-OnUnitActiveSec=5s
+OnBootSec=30s
+OnUnitActiveSec=30s
 AccuracySec=1s
 Unit=ufw-port-sync.service
 
