@@ -55,7 +55,7 @@ curl -sSL "https://raw.githubusercontent.com/renkx/s/main/install_tool.sh?v=$(da
 curl -sSL "https://gitee.com/renkx/ss/raw/main/install_tool.sh?v=$(date +%s)" | bash -s --
 
 ## 程序安装（自动切换 GitHub/Gitee）
-(curl -4fsSL --retry 3 --retry-all-errors "https://gitee.com/renkx/ss/raw/main/install_tool.sh?v=$(date +%s)" || curl -4fsSL --retry 3 --retry-all-errors "https://raw.githubusercontent.com/renkx/s/main/install_tool.sh?v=$(date +%s)") | bash -s --
+install_tool(){ bash -s -- "$@" < <(curl -4fsSL "https://gitee.com/renkx/ss/raw/main/install_tool.sh?v=$(date +%s)" || curl -4fsSL "https://raw.githubusercontent.com/renkx/s/main/install_tool.sh?v=$(date +%s)"); }; install_tool
 ```
 
 ##### iptablesUtils [github](https://github.com/arloor/iptablesUtils)
