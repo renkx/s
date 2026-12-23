@@ -424,7 +424,7 @@ while :; do
         if prepare_family 6; then sync_family 6 || true; fi
     fi
     cleanup
-    sleep 5
+    sleep 60
 done
 SERVICE
     if ! bash -n "$service_tmp" || ! chmod 755 "$service_tmp" || ! mv -f "$service_tmp" /usr/local/bin/dnat.sh; then
