@@ -11,7 +11,7 @@ bash <(curl -sL bash.icu/gb5)
 curl https://raw.githubusercontent.com/oneclickvirt/UnlockTests/main/ut_install.sh -sSf | bash
 # CDN入口
 curl https://cdn.spiritlhl.net/https://raw.githubusercontent.com/oneclickvirt/UnlockTests/main/ut_install.sh -sSf | bash
-# 上面安装完就会有个uf命令，-f 菜单选项直接执行
+# 上面安装完就会有个uf命令，-f 菜单选项直接执行，-m 4 仅ipv4 -m 6 仅ipv6
 ut -f 0 -http-proxy http://127.0.0.1:10801
 # 仅 AI 平台
 ut -f 21 -http-proxy http://127.0.0.1:10801
