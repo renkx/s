@@ -159,6 +159,7 @@ fi
 # --- 核心优化逻辑 ---
 optimizing_system() {
   echo_info "正在开始系统环境检查与组件安装..."
+  UDEV_CHANGED=0
   NETWORK_SCRIPT_CHANGED=0
   NETWORK_SERVICE_CHANGED=0
   DOCKER_DROPIN_CHANGED=0
@@ -386,13 +387,6 @@ options nf_conntrack hashsize=$TARGET_HASHSIZE
 EOF
   echo_ok "已确认 hashsize 持久化配置"
 
-  # nf_conntrack 可能在脚本执行前后加载，或在 Docker 启动时加载。
-  # udev 负责模块加载后的兜底应用；Docker 和网络服务启动后继续按相同值应用一次。
-  write_with_diff '/etc/udev/rules.d/50-nf_conntrack.rules' 0644 UDEV_CHANGED <<EOF
-ACTION=="add", SUBSYSTEM=="module", KERNEL=="nf_conntrack", RUN+="/usr/local/sbin/vpn-reapply-netfilter.sh"
-EOF
-  echo_ok "udev 规则配置完成"
-
   write_with_diff '/usr/local/sbin/vpn-reapply-netfilter.sh' 0755 NETFILTER_SCRIPT_CHANGED <<EOF
 #!/usr/bin/env bash
 set -u
@@ -412,6 +406,30 @@ if [ -f /sys/module/nf_conntrack/parameters/hashsize ]; then
     echo "\$TARGET_HASHSIZE" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
 fi
 EOF
+
+  if [ -d /proc/sys/net/netfilter ] || [ -f /sys/module/nf_conntrack/parameters/hashsize ]; then
+      /usr/local/sbin/vpn-reapply-netfilter.sh
+      echo_ok "已立即重应用当前 nf_conntrack 配置"
+  fi
+
+  # nf_conntrack 可能在脚本执行前后加载，或在 Docker 启动时加载。
+  # udev 负责模块加载后的兜底应用；Docker 和网络服务启动后继续按相同值应用一次。
+  write_with_diff '/etc/udev/rules.d/50-nf_conntrack.rules' 0644 UDEV_CHANGED <<EOF
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="nf_conntrack", RUN+="/usr/local/sbin/vpn-reapply-netfilter.sh"
+EOF
+
+  if [ "$UDEV_CHANGED" -eq 1 ] && command -v udevadm >/dev/null 2>&1; then
+      udevadm control --reload-rules
+      echo_ok "udev 规则已重载"
+      if [ -d /sys/module/nf_conntrack ]; then
+          udevadm trigger --action=add --subsystem-match=module /sys/module/nf_conntrack
+          echo_ok "已触发 nf_conntrack 模块规则重新应用"
+      fi
+  elif [ "$UDEV_CHANGED" -eq 1 ]; then
+      echo_err "未找到 udevadm，udev 规则将在下次重启后生效"
+  else
+      echo_ok "udev 规则未变化，无需重载"
+  fi
 
   if systemctl cat docker.service >/dev/null 2>&1; then
       mkdir -p /etc/systemd/system/docker.service.d
