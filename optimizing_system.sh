@@ -127,20 +127,18 @@ if [ "$MEM_MB" -le 600 ]; then
     VM_SWAPPINESS="10"        # 统一策略：优先保留物理内存，仅在必要时使用 swap
     VM_DIRTY_RATIO="10"       # 减少脏数据堆积，防止小内存写磁盘时卡死
     VM_DIRTY_BACKGROUND_RATIO="5"
-    #TCP_BUFFER_MAX="33554432" # 32MB 因为有 notsent_lowat 保底，降低发送延迟（但多连接跑满会爆内存，这是1个连接最大占用）
-    TCP_BUFFER_MAX="16777216" # 16MB 保守
+    TCP_BUFFER_MAX="33554432" # 32MB：兼顾高 RTT 和小内存，实际占用由内核自动调节
     VM_MIN_FREE="16384"       # 预留 16MB 紧急内存
 elif [ "$MEM_MB" -le 2048 ]; then
     # 标准级 VPS (512MB - 2GB) - 通用模式
-    # 策略：性能与稳定平衡，使用 16MB 黄金通用值
+    # 策略：性能与稳定平衡，使用 64MB 缓冲上限
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [标准性能型] 策略..."
     CONNTRACK_MAX="524288"
     TARGET_HASHSIZE="65536"
     VM_SWAPPINESS="10"
     VM_DIRTY_RATIO="15"
     VM_DIRTY_BACKGROUND_RATIO="10"
-    #TCP_BUFFER_MAX="67108864" # 64MB 因为有 notsent_lowat 保底，降低发送延迟（但多连接跑满会爆内存，这是1个连接最大占用）
-    TCP_BUFFER_MAX="16777216" # 16MB 保守
+    TCP_BUFFER_MAX="67108864" # 64MB：适合中等内存和跨洲高 RTT 链路
     VM_MIN_FREE="32768"       # 预留 32MB
 else
     # 高性能服务器 (> 2GB) - 极速模式
@@ -151,8 +149,7 @@ else
     VM_SWAPPINESS="10"        # 所有内存档位统一策略：尽量不用 swap
     VM_DIRTY_RATIO="20"       # 允许更多内存作为磁盘缓存
     VM_DIRTY_BACKGROUND_RATIO="10"
-    #TCP_BUFFER_MAX="134217728" # 128M 因为有 notsent_lowat 保底，降低发送延迟
-    TCP_BUFFER_MAX="16777216" # 16MB 保守
+    TCP_BUFFER_MAX="134217728" # 128MB：适合高带宽、长 RTT VPS，不预分配给每条连接
     VM_MIN_FREE="65536"       # 预留 64MB
 fi
 
@@ -249,8 +246,8 @@ net.ipv4.tcp_recovery=1
 net.ipv4.tcp_reordering=3
 # 开启 RPS 相关的流控制，有助于在多核 CPU 上均匀分发网络压力
 net.core.rps_sock_flow_entries=65536
-# 缩短重试次数，让死连接更快被释放
-net.ipv4.tcp_orphan_retries=1
+# 缩短孤儿连接重试次数，但保留少量重试，避免代理上游短暂抖动时过早断开
+net.ipv4.tcp_orphan_retries=3
 
 # =========================
 # Google BBR 专属优化 (关键)
@@ -284,7 +281,7 @@ net.ipv4.tcp_fin_timeout=15
 net.ipv4.tcp_keepalive_time=300
 net.ipv4.tcp_keepalive_intvl=15
 net.ipv4.tcp_keepalive_probes=5
-# 优化重传次数：跨境链路丢包率高，8次(约25-30秒)既能容忍抖动，又不会死等太久
+# 优化重传次数：值 8 对应 RFC 1122 的至少 100 秒下限，兼顾波动和死连接回收
 net.ipv4.tcp_retries2=8
 # 空闲后不进入慢启动，保持高速状态 (VPN 保持吞吐的关键)
 net.ipv4.tcp_slow_start_after_idle=0
@@ -298,8 +295,9 @@ net.ipv4.tcp_timestamps=1
 # =========================
 # 开启 SYN Cookies，轻量级防御 SYN Flood
 net.ipv4.tcp_syncookies=1
-net.ipv4.tcp_syn_retries=3
-net.ipv4.tcp_synack_retries=3
+# 保守重试：翻墙出口丢包时过低可能误判上游或客户端不可达
+net.ipv4.tcp_syn_retries=5
+net.ipv4.tcp_synack_retries=5
 # 加大 SYN 队列，防止握手阶段丢包
 net.ipv4.tcp_max_syn_backlog=65535
 # 增加最大孤儿连接数，防止大量连接断开时报错
@@ -323,7 +321,6 @@ net.core.netdev_max_backlog=65535
 net.core.somaxconn=65535
 # UDP 缓冲区下限优化，提升极速传输稳定性
 net.ipv4.udp_rmem_min=16384
-net.ipv4.udp_wmem_min=16384
 # UDP socket 上限保留足够余量，代理进程可按需设置 SO_RCVBUF/SO_SNDBUF
 net.core.rmem_max=$TCP_BUFFER_MAX
 net.core.wmem_max=$TCP_BUFFER_MAX
