@@ -7,7 +7,7 @@ wget -qO- bench.sh | bash
 bash <(wget -qO- https://down.vpsaff.net/linux/speedtest/superbench.sh)
 # 服务器的GB5测试
 bash <(curl -sL bash.icu/gb5)
-## 检测解锁状态
+## 检测解锁状态 https://github.com/oneclickvirt/UnlockTests
 curl https://raw.githubusercontent.com/oneclickvirt/UnlockTests/main/ut_install.sh -sSf | bash
 # CDN入口
 curl https://cdn.spiritlhl.net/https://raw.githubusercontent.com/oneclickvirt/UnlockTests/main/ut_install.sh -sSf | bash
