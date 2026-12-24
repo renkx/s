@@ -15,7 +15,6 @@ set -euo pipefail
 # --- 颜色定义 ---
 GREEN='\033[0;32m'
 RED='\033[0;31m'
-YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
@@ -98,6 +97,25 @@ if [[ $(id -u) -ne 0 ]]; then
     exit 1
 fi
 
+# Debian 13 (trixie) 是本脚本的验证目标；Debian 12 等旧发行版可能缺少若干参数。
+if [ -r /etc/os-release ]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    if [ "${ID:-}" != "debian" ] || [ "${VERSION_CODENAME:-}" != "trixie" ]; then
+        echo_err "当前系统不是 Debian 13 (trixie)。脚本已保留未知参数兼容，但不保证行为。"
+        if [ "${OPTIMIZE_FORCE:-0}" != "1" ]; then
+            echo_err "仅在明确目标机器上设置 OPTIMIZE_FORCE=1 后继续。"
+            exit 1
+        fi
+    fi
+fi
+
+IP_FORWARD_ENABLED="${IP_FORWARD_ENABLED:-1}"
+if [ "$IP_FORWARD_ENABLED" != "0" ] && [ "$IP_FORWARD_ENABLED" != "1" ]; then
+    echo_err "IP_FORWARD_ENABLED 只能设置为 0 或 1"
+    exit 1
+fi
+
 # 获取总物理内存 (MB)，精确匹配 Mem 行，不包含 Swap
 MEM_MB=$(free -m | awk '/^Mem:/{print $2}')
 
@@ -108,6 +126,7 @@ if [ "$MEM_MB" -le 600 ]; then
     TARGET_HASHSIZE="32768"
     VM_SWAPPINESS="10"        # 统一策略：优先保留物理内存，仅在必要时使用 swap
     VM_DIRTY_RATIO="10"       # 减少脏数据堆积，防止小内存写磁盘时卡死
+    VM_DIRTY_BACKGROUND_RATIO="5"
     #TCP_BUFFER_MAX="33554432" # 32MB 因为有 notsent_lowat 保底，降低发送延迟（但多连接跑满会爆内存，这是1个连接最大占用）
     TCP_BUFFER_MAX="16777216" # 16MB 保守
     VM_MIN_FREE="16384"       # 预留 16MB 紧急内存
@@ -119,6 +138,7 @@ elif [ "$MEM_MB" -le 2048 ]; then
     TARGET_HASHSIZE="65536"
     VM_SWAPPINESS="10"
     VM_DIRTY_RATIO="15"
+    VM_DIRTY_BACKGROUND_RATIO="10"
     #TCP_BUFFER_MAX="67108864" # 64MB 因为有 notsent_lowat 保底，降低发送延迟（但多连接跑满会爆内存，这是1个连接最大占用）
     TCP_BUFFER_MAX="16777216" # 16MB 保守
     VM_MIN_FREE="32768"       # 预留 32MB
@@ -130,6 +150,7 @@ else
     TARGET_HASHSIZE="131072"
     VM_SWAPPINESS="10"        # 所有内存档位统一策略：尽量不用 swap
     VM_DIRTY_RATIO="20"       # 允许更多内存作为磁盘缓存
+    VM_DIRTY_BACKGROUND_RATIO="10"
     #TCP_BUFFER_MAX="134217728" # 128M 因为有 notsent_lowat 保底，降低发送延迟
     TCP_BUFFER_MAX="16777216" # 16MB 保守
     VM_MIN_FREE="65536"       # 预留 64MB
@@ -138,13 +159,9 @@ fi
 # --- 核心优化逻辑 ---
 optimizing_system() {
   echo_info "正在开始系统环境检查与组件安装..."
-  SYSCTL_CHANGED=0
-  UDEV_CHANGED=0
   NETWORK_SCRIPT_CHANGED=0
   NETWORK_SERVICE_CHANGED=0
   DOCKER_DROPIN_CHANGED=0
-  SYSTEMD_CONF_CHANGED=0
-  LIMITS_CHANGED=0
   JOURNALD_CHANGED=0
 
   # 更新软件源
@@ -159,9 +176,12 @@ optimizing_system() {
   # BBR 与 Conntrack 可能是模块，也可能编译进内核；modprobe 在两种情况下都可安全调用
   echo_info "加载 TCP BBR 与 nf_conntrack 内核模块..."
   BBR_AVAILABLE=0
-  if modprobe tcp_bbr 2>/dev/null &&
-     sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null |
-     tr ' ' '\n' | grep -qx bbr; then
+  if modprobe tcp_bbr 2>/dev/null; then
+      AVAILABLE_CC=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+  else
+      AVAILABLE_CC=""
+  fi
+  if grep -qw bbr <<< "$AVAILABLE_CC"; then
       BBR_AVAILABLE=1
       echo_ok "BBR 已加载并可用"
   else
@@ -182,6 +202,19 @@ BBR_EOF
 )
   fi
 
+  IP_FORWARD_CONFIG=""
+  if [ "$IP_FORWARD_ENABLED" -eq 1 ]; then
+      IP_FORWARD_CONFIG=$(cat <<'FORWARD_EOF'
+# 开启 IP 转发 (仅 VPN/网关场景需要)
+net.ipv4.ip_forward=1
+net.ipv4.conf.all.forwarding=1
+net.ipv4.conf.default.forwarding=1
+net.ipv6.conf.all.forwarding=1
+net.ipv6.conf.default.forwarding=1
+FORWARD_EOF
+)
+  fi
+
   echo_info "正在写入 TCP/IP 核心优化参数到 $SYSCTL_CONF..."
 
   # 覆盖写入 sysctl 配置，保留所有原始注释
@@ -192,7 +225,7 @@ BBR_EOF
 # 禁止保存 TCP RTT/带宽指标，让 BBR 每次重新探测，适合网络环境变化大的情况
 net.ipv4.tcp_no_metrics_save=1
 # 保持内核默认 ECN 和 F-RTO 策略，跨境链路不强制禁用这些机制
-# 开启 MTU 探测，这是 VPN/隧道 必须开启的，防止因 MTU 不匹配导致的“卡死”
+# 开启 MTU 探测，适用于 VPN 和隧道，防止 MTU 不匹配导致连接异常
 net.ipv4.tcp_mtu_probing=1
 # 防止 TIME_WAIT 状态下的连接被恶意重用
 net.ipv4.tcp_rfc1337=1
@@ -278,12 +311,7 @@ net.ipv4.tcp_abort_on_overflow=0
 # =========================
 # 路由与转发
 # =========================
-# 开启 IP 转发 (VPN/网关必备)
-net.ipv4.ip_forward=1
-net.ipv4.conf.all.forwarding=1
-net.ipv4.conf.default.forwarding=1
-net.ipv6.conf.all.forwarding=1
-net.ipv6.conf.default.forwarding=1
+$IP_FORWARD_CONFIG
 
 # =========================
 # UDP & Core 队列 (针对 QUIC/Hysteria)
@@ -317,13 +345,18 @@ net.netfilter.nf_conntrack_tcp_timeout_time_wait=120
 vm.swappiness=$VM_SWAPPINESS
 vm.vfs_cache_pressure=100
 vm.min_free_kbytes=$VM_MIN_FREE
+vm.dirty_ratio=$VM_DIRTY_RATIO
+vm.dirty_background_ratio=$VM_DIRTY_BACKGROUND_RATIO
 
 # =========================
 # 文件句柄限制
 # =========================
 fs.file-max=10485760
 fs.nr_open=1048576
+fs.inotify.max_user_watches=524288
 fs.inotify.max_user_instances=8192
+fs.inotify.max_queued_events=32768
+kernel.pid_max=4194304
 # 扩大本地端口范围
 net.ipv4.ip_local_port_range=10000 65535
 EOF
@@ -339,19 +372,24 @@ EOF
 
   # 尝试立即修改当前环境
   if [ -f "/sys/module/nf_conntrack/parameters/hashsize" ]; then
-      echo "$TARGET_HASHSIZE" > /sys/module/nf_conntrack/parameters/hashsize
-      echo_ok "当前 hashsize 已提升至 $TARGET_HASHSIZE"
+      if echo "$TARGET_HASHSIZE" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null; then
+          echo_ok "当前 hashsize 已提升至 $TARGET_HASHSIZE"
+      else
+          echo_err "当前 hashsize 不可写入，已保留并在重启或模块重新加载时应用"
+      fi
   fi
 
   # 永久写入模块配置
   mkdir -p /etc/modprobe.d
-  echo "options nf_conntrack hashsize=$TARGET_HASHSIZE" > /etc/modprobe.d/nf_conntrack.conf
-  echo_ok "已将 hashsize 写入 modprobe 配置"
+  write_with_diff '/etc/modprobe.d/nf_conntrack.conf' 0644 MODPROBE_CHANGED <<EOF
+options nf_conntrack hashsize=$TARGET_HASHSIZE
+EOF
+  echo_ok "已确认 hashsize 持久化配置"
 
   # nf_conntrack 可能在脚本执行前后加载，或在 Docker 启动时加载。
   # udev 负责模块加载后的兜底应用；Docker 和网络服务启动后继续按相同值应用一次。
   write_with_diff '/etc/udev/rules.d/50-nf_conntrack.rules' 0644 UDEV_CHANGED <<EOF
-ACTION=="add", SUBSYSTEM=="module", KERNEL=="nf_conntrack", RUN+="/usr/lib/systemd/systemd-sysctl --prefix=/net/netfilter"
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="nf_conntrack", RUN+="/usr/local/sbin/vpn-reapply-netfilter.sh"
 EOF
   echo_ok "udev 规则配置完成"
 
@@ -419,6 +457,7 @@ else
     echo "[ERROR] $iface 应用 fq qdisc 失败" >&2
     exit 1
 fi
+configured_interfaces=1
 
 for queue_dir in "/sys/class/net/$iface"/queues/rx-*; do
     [ -d "$queue_dir" ] || continue
@@ -443,12 +482,29 @@ if [ -n "$iface6" ] && [ "$iface6" != "lo" ] && [ -d "/sys/class/net/$iface6/dev
     if [ "$iface6" != "$iface" ]; then
         if tc qdisc replace dev "$iface6" root fq; then
             echo "[OK] $iface6 已应用 fq qdisc"
+            configured_interfaces=$((configured_interfaces + 1))
         else
             echo "[WARN] $iface6 应用 fq qdisc 失败" >&2
         fi
+        for queue_dir in "/sys/class/net/$iface6"/queues/rx-*; do
+            [ -d "$queue_dir" ] || continue
+            queue=$(basename "$queue_dir")
+            if ! echo "$cpu_mask" > "/sys/class/net/$iface6/queues/$queue/rps_cpus" 2>/dev/null; then
+                echo "[WARN] $iface6/$queue RPS CPU 配置不可写，已跳过" >&2
+            fi
+            if ! echo 2048 > "/sys/class/net/$iface6/queues/$queue/rps_flow_cnt" 2>/dev/null; then
+                echo "[WARN] $iface6/$queue RPS flow count 配置不可写，已跳过" >&2
+            fi
+        done
+        for queue_dir in "/sys/class/net/$iface6"/queues/tx-*; do
+            [ -d "$queue_dir" ] || continue
+            queue=$(basename "$queue_dir")
+            if ! echo "$cpu_mask" > "/sys/class/net/$iface6/queues/$queue/xps_cpus" 2>/dev/null; then
+                echo "[WARN] $iface6/$queue XPS CPU 配置不可写，已跳过" >&2
+            fi
+        done
     fi
 fi
-configured_interfaces=1
 
 echo "[OK] 已为 $configured_interfaces 张物理网卡配置 RPS"
 EOF
