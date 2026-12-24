@@ -566,6 +566,27 @@ check_status() {
   fi
   interface_qdiscs=${interface_qdiscs:-unknown}
 
+  ipv4_egress="未配置"
+  ipv6_egress="未配置"
+  if command -v ip >/dev/null 2>&1 && command -v tc >/dev/null 2>&1; then
+      local iface4 iface6 qdisc4 qdisc6
+      iface4=$(ip -4 route show default 2>/dev/null |
+          awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+      iface6=$(ip -6 route show default 2>/dev/null |
+          awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+
+      if [[ -n "$iface4" ]]; then
+          qdisc4=$(tc qdisc show dev "$iface4" root 2>/dev/null | awk 'NR == 1 { print $2 }')
+          qdisc4=${qdisc4:-unknown}
+          ipv4_egress="${iface4}:${qdisc4}"
+      fi
+      if [[ -n "$iface6" ]]; then
+          qdisc6=$(tc qdisc show dev "$iface6" root 2>/dev/null | awk 'NR == 1 { print $2 }')
+          qdisc6=${qdisc6:-unknown}
+          ipv6_egress="${iface6}:${qdisc6}"
+      fi
+  fi
+
   active_tcp_congestion=""
   if command -v ss >/dev/null 2>&1; then
       active_tcp_congestion=$(ss -tinH 2>/dev/null |
@@ -792,6 +813,7 @@ menu() {
 
     echo -e " 默认拥塞控制算法: ${Green}${net_congestion_control}${Font} | 默认队列算法: ${Green}${net_qdisc}${Font}"
     echo -e " 网卡实际队列算法: ${Green}${interface_qdiscs}${Font}"
+    echo -e " IPv4 默认出口: ${Green}${ipv4_egress}${Font} | IPv6 默认出口: ${Green}${ipv6_egress}${Font}"
     echo -e " 活跃 TCP 算法: ${Green}${active_tcp_congestion}${Font}"
 
     while true; do

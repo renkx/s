@@ -186,6 +186,36 @@ if [ -n "$kernel_pattern" ]; then
     fi
 fi
 
+# ---------- 1c. 默认出口网卡与 Qdisc ----------
+print_egress_status() {
+    local family=$1
+    local label=$2
+    local iface qdisc_type
+
+    iface=$(ip "-$family" route show default 2>/dev/null |
+        awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+
+    if [ -z "$iface" ]; then
+        echo -e " > ${label}出口: ${YELLOW}未配置默认路由${RESET}"
+        return
+    fi
+
+    qdisc_type=$(tc qdisc show dev "$iface" root 2>/dev/null |
+        awk 'NR == 1 { print $2 }')
+    qdisc_type=${qdisc_type:-未知}
+
+    if [ "$iface" = "lo" ] || [ ! -d "/sys/class/net/$iface/device" ]; then
+        echo -e " > ${label}出口: ${CYAN}${iface}${RESET} (虚拟/隧道接口, Qdisc: ${CYAN}${qdisc_type}${RESET})"
+    elif [ "$qdisc_type" = "fq" ]; then
+        echo -e " > ${label}出口: ${CYAN}${iface}${RESET} (物理网卡, Qdisc: ${GREEN}${qdisc_type}${RESET})"
+    else
+        echo -e " > ${label}出口: ${CYAN}${iface}${RESET} (物理网卡, Qdisc: ${YELLOW}${qdisc_type}${RESET})"
+    fi
+}
+
+print_egress_status 4 "IPv4 "
+print_egress_status 6 "IPv6 "
+
 # ---------- 2. 内存使用 (含 Swap) ----------
 print_mem_usage() {
     local type=$1
