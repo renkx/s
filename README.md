@@ -8,18 +8,18 @@ bash <(wget -qO- https://down.vpsaff.net/linux/speedtest/superbench.sh)
 # 服务器的GB5测试
 bash <(curl -sL bash.icu/gb5)
 ## 检测解锁状态
-bash <(curl -L -s https://raw.githubusercontent.com/lmc999/RegionRestrictionCheck/main/check.sh)
-bash <(curl -L -s check.unlock.media)
-bash <(curl -L -s check.unlock.media) -P http://127.0.0.1:10801
-bash <(curl -L -s media.ispvps.com)
-bash <(curl -L -s media.ispvps.com) -P http://127.0.0.1:10801
-bash <(curl -L -s https://github.com/1-stream/RegionRestrictionCheck/raw/main/check.sh)
+curl https://raw.githubusercontent.com/oneclickvirt/UnlockTests/main/ut_install.sh -sSf | bash
+# CDN入口
+curl https://cdn.spiritlhl.net/https://raw.githubusercontent.com/oneclickvirt/UnlockTests/main/ut_install.sh -sSf | bash
+# 上面安装完就会有个uf命令，-f 菜单选项直接执行
+ut -f 0 -http-proxy http://127.0.0.1:10801
+# 仅 AI 平台
+ut -f 21 -http-proxy http://127.0.0.1:10801
+
 ## XY质量体检脚本 https://github.com/xykt
 bash <(curl -sL https://Check.Place)
 ## VPS融合怪服务器测评脚本
 bash <(wget -qO- bash.spiritlhl.net/ecs)
-## 检测ChatGPT是否可用
-bash <(curl -sSL https://raw.githubusercontent.com/Netflixxp/chatGPT/main/chat.sh)
 ## 循环消耗入站流量
 screen -dmS run bash -c "while true; do yt-dlp -o '~/test.mp4' -f 247 https://www.youtube.com/watch?v=fItf_CEb3jw && rm ~/test.mp4; done;"
 
