@@ -106,7 +106,7 @@ if [ "$MEM_MB" -le 600 ]; then
     echo_info "检测到内存为 ${MEM_MB}MB，采用 [小内存-高带宽] 保守策略..."
     CONNTRACK_MAX="262144"
     TARGET_HASHSIZE="32768"
-    VM_SWAPPINESS="20"        # 稍微积极一点使用 swap，保护物理内存不崩
+    VM_SWAPPINESS="10"        # 统一策略：优先保留物理内存，仅在必要时使用 swap
     VM_DIRTY_RATIO="10"       # 减少脏数据堆积，防止小内存写磁盘时卡死
     #TCP_BUFFER_MAX="33554432" # 32MB 因为有 notsent_lowat 保底，降低发送延迟（但多连接跑满会爆内存，这是1个连接最大占用）
     TCP_BUFFER_MAX="16777216" # 16MB 保守
@@ -117,7 +117,7 @@ elif [ "$MEM_MB" -le 2048 ]; then
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [标准性能型] 策略..."
     CONNTRACK_MAX="524288"
     TARGET_HASHSIZE="65536"
-    VM_SWAPPINESS="15"
+    VM_SWAPPINESS="10"
     VM_DIRTY_RATIO="15"
     #TCP_BUFFER_MAX="67108864" # 64MB 因为有 notsent_lowat 保底，降低发送延迟（但多连接跑满会爆内存，这是1个连接最大占用）
     TCP_BUFFER_MAX="16777216" # 16MB 保守
@@ -128,7 +128,7 @@ else
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [极致性能型] 策略..."
     CONNTRACK_MAX="1048576"
     TARGET_HASHSIZE="131072"
-    VM_SWAPPINESS="10"        # 尽量不用 swap
+    VM_SWAPPINESS="10"        # 所有内存档位统一策略：尽量不用 swap
     VM_DIRTY_RATIO="20"       # 允许更多内存作为磁盘缓存
     #TCP_BUFFER_MAX="134217728" # 128M 因为有 notsent_lowat 保底，降低发送延迟
     TCP_BUFFER_MAX="16777216" # 16MB 保守
@@ -315,6 +315,7 @@ net.netfilter.nf_conntrack_tcp_timeout_time_wait=120
 
 # 虚拟内存优化
 vm.swappiness=$VM_SWAPPINESS
+vm.vfs_cache_pressure=100
 vm.min_free_kbytes=$VM_MIN_FREE
 
 # =========================
