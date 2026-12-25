@@ -76,7 +76,7 @@ if command -v ipset >/dev/null 2>&1; then
     for set_name in dnatcfg4 dnatcfg4_stg dnatcfg6 dnatcfg6_stg dnat_whitelist dnat_whitelist_v6; do
         if grep -Fxq "$set_name" <<< "$sets"; then
             ipset destroy "$set_name" || {
-                echo "无法删除 $set_name；它可能仍被其他规则引用。" >&2
+                echo "无法删除 ${set_name}；它可能仍被其他规则引用。" >&2
                 exit 1
             }
         fi

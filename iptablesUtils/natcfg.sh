@@ -72,7 +72,7 @@ setupService() {
 
 base=/etc/dnat
 HEADER
-    declare -f valid_ipv4 valid_host load_config_path >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
+    declare -f valid_ipv4 valid_host load_config_path port_listened ssh_ports >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
     cat >> "$service_tmp" <<'SERVICE' || { rm -f "$service_tmp"; return 1; }
 exec 9>"$base/service.lock" || exit 1
 flock -n 9 || { echo "[ERROR] 另一个 dnat 服务正在运行" >&2; exit 1; }
@@ -85,9 +85,9 @@ valid_port() {
 
 # 输出通过校验的端口、目标和端口；格式错误时保留现有规则。
 read_config() {
-    local line lport target host rport seen=" "
+    local line lport target host rport rc seen=" "
     if [[ ! -f $conf || ! -r $conf ]]; then
-        log "[ERROR] 配置文件不存在或不可读取: $conf；保留现有规则"
+        log "[ERROR] 配置文件不存在或不可读取: ${conf}；保留现有规则"
         return 1
     fi
     : > "$work/config"
@@ -112,6 +112,20 @@ read_config() {
         if ! valid_host "$host" || [[ $seen == *" $lport "* ]]; then
             log "[ERROR] 目标无效或本地端口重复: $line"
             return 1
+        fi
+        if printf '%s\n' "$(ssh_ports)" | grep -qx "$lport"; then
+            log "[WARN] 本地端口 ${lport} 是 SSH 端口，已跳过转发: ${line}"
+            continue
+        fi
+        rc=0
+        port_listened "$lport" || rc=$?
+        if ((rc == 2)); then
+            log "[ERROR] 无法读取本机端口占用情况；保留现有规则"
+            return 1
+        fi
+        if ((rc == 0)); then
+            log "[WARN] 本地端口 ${lport} 正在对外监听，已跳过转发: ${line}"
+            continue
         fi
         seen+="$lport "
         printf '%s %s %s\n' "$lport" "$host" "$rport" >> "$work/config"
@@ -492,8 +506,22 @@ valid_input_host() {
     valid_host "$host"
 }
 
+# 返回 0 表示有对外监听，1 表示没有，2 表示 ss 读取失败；回环地址不会被 DNAT 截走，忽略。
+port_listened() {
+    local out
+    out=$(ss -lntu) || return 2
+    awk -v p=":$1" '$5 ~ p"$" && $5 !~ /^(127\.|\[::1\])/ {found=1} END {exit !found}' <<< "$out"
+}
+
+# 从 sshd 的实际配置读取端口，读取失败时回退到 22。
+ssh_ports() {
+    local ports
+    ports=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}') || true
+    printf '%s\n' "${ports:-22}"
+}
+
 addDnat() {
-    local lport rport rhost confirm
+    local lport rport rhost confirm ssh_port rc
     load_config_path || return 1
     read -r -p "本地端口号: " lport
     read -r -p "远程端口号: " rport
@@ -507,12 +535,20 @@ addDnat() {
     lport=$((10#$lport))
     rport=$((10#$rport))
     # 转发在 PREROUTING 生效，本机同端口的服务会被截走，因此需要检查。
-    if [[ $lport == 22 ]]; then
-        echo "不能转发 SSH 端口 22，否则会导致本机无法远程登录" >&2
+    while read -r ssh_port; do
+        if [[ $lport == "$ssh_port" ]]; then
+            echo "不能转发 SSH 端口 ${ssh_port}，否则会导致本机无法远程登录" >&2
+            return 1
+        fi
+    done < <(ssh_ports)
+    rc=0
+    port_listened "$lport" || rc=$?
+    if ((rc == 2)); then
+        echo "无法读取本机端口占用情况（ss 失败）" >&2
         return 1
     fi
-    if ss -lntu 2>/dev/null | awk -v p=":$lport" '$5 ~ p"$" {found=1} END {exit !found}'; then
-        read -r -p "本机已有端口 $lport 在监听，转发会影响它，确认继续？[y/N]: " confirm
+    if ((rc == 0)); then
+        read -r -p "本机已有端口 $lport 在对外监听，转发会影响它，确认继续？[y/N]: " confirm
         [[ $confirm == [yY] ]] || { echo "已取消"; return 1; }
     fi
     write_config "$lport" "$lport>$rhost:$rport" || {
