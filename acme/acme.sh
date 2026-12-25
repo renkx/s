@@ -23,8 +23,16 @@ if ! flock -n 200; then
     echo "❌ 脚本已经在运行中，退出"
     exit 1
 fi
-# 退出时先关闭 fd 200（这会自动释放锁），再删掉临时锁文件
-trap 'exec 200>&-; rm -f "$LOCK_FILE"' EXIT
+# 退出时关闭 fd 200 释放锁。不删除锁文件：删除后其他进程可能在新 inode 上同时拿到锁
+INSTALL_TMP=""
+GIT_TMP=""
+cleanup() {
+  exec 200>&-
+  if [ -n "$INSTALL_TMP" ]; then rm -f "$INSTALL_TMP"; fi
+  if [ -n "$GIT_TMP" ]; then rm -rf -- "$GIT_TMP"; fi
+  return 0
+}
+trap cleanup EXIT
 
 # 参数校验
 if [ -z "$CONF_FILE" ] || [ ! -f "$CONF_FILE" ]; then
@@ -41,14 +49,15 @@ RUNNER="$HOME_DIR/acme.sh"
 
 # 变量存在性校验
 : "${CERT_ITEMS:?CERT_ITEMS 未定义}"
+# 可选：申请证书所用邮箱，可在配置文件中覆盖
+ACME_EMAIL="${ACME_EMAIL:-m@renkx.com}"
 
 ACME_INS="$HOME_DIR/.acme.sh/acme.sh"
 LOG="/var/log/acme_install_cert.log"
 LOGROTATE_CONF="/etc/logrotate.d/acme_install_cert"
 
-# ===== 自动创建 logrotate 配置 =====
-if [ ! -f "$LOGROTATE_CONF" ]; then
-  cat > "$LOGROTATE_CONF" <<EOF
+# ===== 写入 logrotate 配置（每次运行覆盖，保证与脚本一致）=====
+cat > "$LOGROTATE_CONF" <<EOF
 $LOG {
     # 超过 10MB 才轮转
     size 10M
@@ -66,7 +75,6 @@ $LOG {
     copytruncate
 }
 EOF
-fi
 
 # 终端可见 + 写日志 + 重定向 stdout
 log() {
@@ -78,8 +86,6 @@ log() {
 
 # 检测网络
 check_network_env() {
-  [ -n "${IsGlobal:-}" ] && return
-
   log "🔍 正在分析网络路由 ..."
 
   # 1. 核心判断：使用 Google 204 服务进行内容校验
@@ -88,7 +94,7 @@ check_network_env() {
   # --connect-timeout 2: 尝试建立连接的最长等待时间
   # -m 4: 整个请求（包括下载数据）的总限时
   local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
+  check_code=$(curl -sL --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
 
   if [ "$check_code" = "204" ]; then
     ENV_TIP="🌍 海外 (Global)"
@@ -97,7 +103,7 @@ check_network_env() {
     # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
     # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
     local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
+    cn_code=$(curl -sL --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
 
     if [ "$cn_code" = "200" ]; then
       ENV_TIP="🇨🇳 国内 (Mainland China)"
@@ -127,7 +133,7 @@ disable_acme_builtin_cron() {
 # 检测证书过期时间
 check_cert_expiry() {
   local cert_path="$1"
-  # 默认已过 25 天就更新
+  # 剩余有效天数小于等于该阈值时返回 0（需要更新）
   local renew_limit="${2:-25}"
 
   # 1. 检查文件是否存在
@@ -143,20 +149,10 @@ check_cert_expiry() {
   # 3. 转换为 Unix 时间戳 (处理生效日期)
   local start_timestamp
   start_timestamp=$(TZ=UTC date -d "$raw_start_date" +%s 2>/dev/null)
-  # 如果常规 date 解析失败，尝试针对旧版或不同格式进行手动处理
-  if [ -z "$start_timestamp" ]; then
-    # 移除 GMT 字样再试一次
-    local clean_start="${raw_start_date/ GMT/}"
-    start_timestamp=$(TZ=UTC date -d "$clean_start" +%s 2>/dev/null)
-  fi
 
   # 4. 转换为 Unix 时间戳 (处理到期日期)
   local expire_timestamp
   expire_timestamp=$(TZ=UTC date -d "$raw_end_date" +%s 2>/dev/null)
-  if [ -z "$expire_timestamp" ]; then
-    local clean_end="${raw_end_date/ GMT/}"
-    expire_timestamp=$(TZ=UTC date -d "$clean_end" +%s 2>/dev/null)
-  fi
 
   # 5. 如果任意一个解析失败，安全起见返回 0 (申请新证书)
   if [ -z "$start_timestamp" ] || [ -z "$expire_timestamp" ]; then
@@ -170,7 +166,7 @@ check_cert_expiry() {
   local passed_days=$(( (now_timestamp - start_timestamp) / 86400 ))
   local remaining_days=$(( (expire_timestamp - now_timestamp) / 86400 ))
 
-  # 7. 判断逻辑：证书剩余有效天数达到阈值时更新
+  # 7. 判断逻辑：剩余有效天数小于等于阈值时更新
   if [ "$remaining_days" -le "$renew_limit" ]; then
     log "📅 证书剩余 $remaining_days 天，准备更新 (阈值: 剩余 $renew_limit 天)"
     return 0 # 需要更新
@@ -190,9 +186,16 @@ gen_install_cert() {
   for item in "${CERT_ITEMS[@]}"; do
     IFS='|' read -r domain provider key_file fullchain_file VALUE1 VALUE2 VALUE3 <<< "$item"
 
+    if [ -z "$domain" ] || [ -z "$provider" ] || [ -z "$key_file" ] || [ -z "$fullchain_file" ]; then
+      log "❌ CERT_ITEMS 格式错误（需要 域名|provider|key文件|fullchain文件）: $item"
+      any_failure=1
+      continue
+    fi
+
     log "👉 处理域名: $domain (dns=$provider)"
 
     local need_issue=0
+    local dns_type=""
 
     # 如果不是强制模式，且证书还在有效期内，则跳过
     if [ "$FORCE_RENEW" -eq 1 ]; then
@@ -209,8 +212,10 @@ gen_install_cert() {
     if [ "$need_issue" -eq 1 ]; then
         # --- 自动创建证书存放目录 ---
         # 使用 dirname 获取文件所在的父目录
-        local key_dir=$(dirname "$key_file")
-        local cert_dir=$(dirname "$fullchain_file")
+        local key_dir
+        local cert_dir
+        key_dir=$(dirname "$key_file")
+        cert_dir=$(dirname "$fullchain_file")
 
         if [ ! -d "$key_dir" ]; then
             log "📁 创建 Key 存放目录: $key_dir"
@@ -229,7 +234,7 @@ gen_install_cert() {
             local ZONE_ID="${VALUE3:-$CF_Zone_ID}"
 
             if [ -z "$TOKEN" ] || [ -z "$ACCOUNT_ID" ] || [ -z "$ZONE_ID" ]; then
-              log "⚠️ 跳过 $domain：CF 参数不完整"
+              log "⚠️ 跳过 ${domain}：CF 参数不完整"
               any_failure=1
               continue
             fi
@@ -241,7 +246,7 @@ gen_install_cert() {
             local SECRET="${VALUE2:-$Ali_Secret}"
 
             if [ -z "$KEY" ] || [ -z "$SECRET" ]; then
-              log "⚠️ 跳过 $domain：Aliyun 参数不完整"
+              log "⚠️ 跳过 ${domain}：Aliyun 参数不完整"
               any_failure=1
               continue
             fi
@@ -260,6 +265,8 @@ gen_install_cert() {
             log "✅ 证书申请成功: $domain"
             if "$ACME_INS" --install-cert --ecc -d "$domain" --key-file "$key_file" --fullchain-file "$fullchain_file"; then
                 log "✅ 证书安装成功: $domain"
+                # 私钥仅 root 可读
+                chmod 600 "$key_file" || log "⚠️ 无法设置私钥权限: $key_file"
                 any_success=1  # 只有这里真正成功了，才会把状态置为 1
             else
                 log "❌ 证书安装失败: $domain"
@@ -272,8 +279,8 @@ gen_install_cert() {
     fi
   done
 
-  # 后置命令执行逻辑
-  if [ "$any_success" -eq 1 ] && [ "$any_failure" -eq 0 ] && [ "${#POST_HOOK_COMMANDS[@]}" -gt 0 ]; then
+  # 只要本轮有证书安装成功就执行后置命令，否则已续期的证书不会被服务加载
+  if [ "$any_success" -eq 1 ] && [ "${#POST_HOOK_COMMANDS[@]}" -gt 0 ]; then
     log "👉 执行证书后置命令"
     for cmd in "${POST_HOOK_COMMANDS[@]}"; do
       log "➡️ $cmd"
@@ -281,8 +288,9 @@ gen_install_cert() {
         log "⚠️ 后置命令执行失败: $cmd"
       fi
     done
-  elif [ "$any_failure" -eq 1 ]; then
-    log "⚠️ 本轮有证书更新失败，跳过所有后置命令"
+  fi
+  if [ "$any_failure" -eq 1 ]; then
+    log "⚠️ 本轮有证书更新失败（已成功的证书仍会执行后置命令）"
   fi
 }
 
@@ -295,7 +303,8 @@ set_cronjob() {
 
   # 结合主机名和路径生成固定随机时间 (0-59 min, 0-5 hour)
   # 这样：不同机器会错开，同机器不同配置也会错开
-  local seed=$(echo "$(hostname)$CONF_FILE" | cksum | cut -d' ' -f1)
+  local seed
+  seed=$(echo "$(hostname)$CONF_FILE" | cksum | cut -d' ' -f1)
   local rand_min=$(( seed % 60 ))
   # 比如限制在凌晨 0-5 点之间随机
   local rand_hour=$(( seed % 6 ))
@@ -312,7 +321,7 @@ set_cronjob() {
   local new_cron
   local found=0
 
-  if printf '%s\n' "$current_cron" | grep -qF -e "$cmd_part" -e "$legacy_cmd_part"; then
+  if grep -qF -e "$cmd_part" -e "$legacy_cmd_part" <<< "$current_cron"; then
     found=1
   fi
 
@@ -339,6 +348,11 @@ set_cronjob() {
       '
   )
 
+  if [ "$new_cron" = "$current_cron" ]; then
+    log "✅ 任务 [$CONF_FILE] 已存在，crontab 无需修改"
+    return 0
+  fi
+
   if [ "$found" -eq 1 ]; then
     log "🔄 任务 [$CONF_FILE] 已清理重复项并保留唯一一条"
   else
@@ -354,7 +368,9 @@ generate_acme() {
   local runner_tmp
   runner_tmp=$(mktemp)
 
-  cat > "$runner_tmp" <<'EOF'
+  # 网络探测函数直接复用主脚本中的 check_network_env，保证两处逻辑一致
+  {
+    cat <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
@@ -369,39 +385,17 @@ if [ -z "$CONF_FILE" ] || [ ! -f "$CONF_FILE" ]; then
     exit 1
 fi
 
-# 检测网络
-IsGlobal=0
-check_network_env() {
-  echo "🔍 正在分析网络路由 ..."
+# 读取可选的 UPDATE_SHA256（远程脚本校验值）
+# shellcheck source=/dev/null
+source "$CONF_FILE"
 
-  # 1. 核心判断：使用 Google 204 服务进行内容校验
-  # -L: 跟踪重定向 (防止某些机房劫持到自己的登录页)
-  # -w %{http_code}: 只输出 HTTP 状态码
-  # --connect-timeout 2: 尝试建立连接的最长等待时间
-  # -m 4: 整个请求（包括下载数据）的总限时
-  local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null) || check_code=""
-
-  if [ "$check_code" = "204" ]; then
-    ENV_TIP="🌍 海外 (Global)"
-    IsGlobal=1
-  else
-    # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
-    # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
-    local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null) || cn_code=""
-
-    if [ "$cn_code" = "200" ]; then
-      ENV_TIP="🇨🇳 国内 (Mainland China)"
-      IsGlobal=0
-    else
-      ENV_TIP="🚫 网络连接异常"
-      IsGlobal=0
-    fi
-  fi
-
-  echo "📍 网络定位: $ENV_TIP"
+log() {
+  echo "$1"
 }
+
+EOF
+    declare -f check_network_env
+    cat <<'EOF'
 
 check_network_env
 
@@ -445,6 +439,25 @@ else
   fi
 fi
 
+# 校验下载内容：非空且首行是 bash 脚本，防止空文件或错误页面被执行
+DOWNLOAD_FIRST_LINE=$(head -n 1 "$DOWNLOAD_TMP")
+case "$DOWNLOAD_FIRST_LINE" in
+  '#!'*bash*) ;;
+  *)
+    echo "❌ 下载内容不是有效的 bash 脚本，已中止"
+    exit 1
+    ;;
+esac
+
+# 配置了 UPDATE_SHA256 时校验远程脚本哈希
+if [ -n "${UPDATE_SHA256:-}" ]; then
+  DOWNLOAD_SHA256=$(sha256sum "$DOWNLOAD_TMP" | cut -d' ' -f1)
+  if [ "$DOWNLOAD_SHA256" != "$UPDATE_SHA256" ]; then
+    echo "❌ 远程脚本 SHA256 校验失败（期望 ${UPDATE_SHA256}，实际 ${DOWNLOAD_SHA256}），已中止"
+    exit 1
+  fi
+fi
+
 # 直接执行下载好的临时脚本
 if ! bash "$DOWNLOAD_TMP" "$@"; then
   echo "❌ 更新脚本执行失败"
@@ -452,9 +465,10 @@ if ! bash "$DOWNLOAD_TMP" "$@"; then
 fi
 
 EOF
+  } > "$runner_tmp"
 
   install -m 0755 "$runner_tmp" "$RUNNER"
-  rm -f "$runner_tmp"
+
   log "✅ 已生成 cron 脚本: $RUNNER"
 }
 
@@ -466,14 +480,13 @@ if [ ! -f "$ACME_INS" ]; then
   CURL_INSTALL_OPTS=(--fail --silent --show-error --location --connect-timeout 6 --max-time 30 --retry 2)
   INSTALL_TMP=$(mktemp)
   GIT_TMP=$(mktemp -d)
-  trap 'rm -f "$INSTALL_TMP"; rm -rf -- "$GIT_TMP"; exec 200>&-; rm -f "$LOCK_FILE"' EXIT
 
   install_ok=0
 
   if [[ "$IsGlobal" == "1" ]]; then
       log "✅ 尝试从 GitHub 下载官方安装脚本..."
       if curl "${CURL_INSTALL_OPTS[@]}" "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh" > "$INSTALL_TMP"; then
-          if sh "$INSTALL_TMP" --install-online -m m@renkx.com; then
+          if sh "$INSTALL_TMP" --install-online -m "$ACME_EMAIL"; then
               install_ok=1
           fi
       fi
@@ -482,7 +495,7 @@ if [ ! -f "$ACME_INS" ]; then
   if [ "$install_ok" -eq 0 ] && command -v git >/dev/null 2>&1; then
       log "⚠️ 尝试官方推荐国内 Git 方案..."
       if git clone --depth 1 https://gitee.com/neilpang/acme.sh.git "$GIT_TMP/acme.sh"; then
-          if (cd "$GIT_TMP/acme.sh" && ./acme.sh --install -m m@renkx.com); then
+          if (cd "$GIT_TMP/acme.sh" && ./acme.sh --install -m "$ACME_EMAIL"); then
               install_ok=1
           fi
       fi
@@ -491,16 +504,15 @@ if [ ! -f "$ACME_INS" ]; then
   if [ "$install_ok" -eq 0 ]; then
       log "⚠️ 尝试 Gitee Curl 落地文件方案..."
       if curl "${CURL_INSTALL_OPTS[@]}" "https://gitee.com/neilpang/acme.sh/raw/master/acme.sh" > "$INSTALL_TMP"; then
-          if sh "$INSTALL_TMP" --install-online -m m@renkx.com; then
+          if sh "$INSTALL_TMP" --install-online -m "$ACME_EMAIL"; then
               install_ok=1
           fi
       fi
   fi
 
-  # 最终校验
+  # 最终校验（默认 CA 在下方统一设置）
   if [ -f "$ACME_INS" ]; then
       log "✅ acme.sh 安装成功"
-      "$ACME_INS" --set-default-ca --server letsencrypt
   else
       log "❌ acme.sh 安装失败，请检查网络环境"
       exit 1
