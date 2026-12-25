@@ -14,23 +14,6 @@ fi
 
 COMPOSE_DIRS=("$@")
 
-# 有效compose目录
-VALID_COMPOSE_DIRS=()
-# 校验compose目录
-for dir in ${COMPOSE_DIRS[@]+"${COMPOSE_DIRS[@]}"}; do
-  if [ ! -d "$dir" ]; then
-    echo "❌ directory not found: $dir"
-    continue
-  fi
-
-  if [ ! -f "$dir/docker-compose.yml" ] && [ ! -f "$dir/compose.yml" ]; then
-    echo "❌ no compose file in $dir"
-    continue
-  fi
-
-  VALID_COMPOSE_DIRS+=("$dir")
-done
-
 # 获取跟路径
 HOME_DIR="${HOME:-/root}"
 # 最后生成的本地脚本文件
@@ -39,27 +22,51 @@ RUNNER="$HOME_DIR/docker_auto_update.sh"
 LOG="/var/log/docker_auto_update.log"
 LOGROTATE_CONF="/etc/logrotate.d/docker_auto_update"
 
+# 终端可见 + 写日志
+log() {
+  local msg
+  msg="$(date '+%F %T') $1"
+  echo "$msg" | tee -a "$LOG"
+}
+
+# 有效compose目录
+VALID_COMPOSE_DIRS=()
+# 校验compose目录
+for dir in ${COMPOSE_DIRS[@]+"${COMPOSE_DIRS[@]}"}; do
+  if [ ! -d "$dir" ]; then
+    log "❌ directory not found: $dir"
+    continue
+  fi
+
+  if [ ! -f "$dir/docker-compose.yml" ] && [ ! -f "$dir/compose.yml" ]; then
+    log "❌ no compose file in $dir"
+    continue
+  fi
+
+  VALID_COMPOSE_DIRS+=("$dir")
+done
+
 # ===== 前置校验：日志/runner 必须可写，否则 log() 里的 tee 会静默失败、cron 又丢弃 stderr，整轮空跑且毫无提示 =====
 preflight() {
   local dir
   # 日志文件所在目录是否可写（文件不存在时以目录可写为准）
   dir="$(dirname "$LOG")"
   if [ ! -w "$dir" ]; then
-    echo "❌ 日志目录不可写: $dir（通常需要 root 或 docker 组权限）"
+    log "❌ 日志目录不可写: $dir（通常需要 root 或 docker 组权限）"
     exit 1
   fi
   if [ -e "$LOG" ] && [ ! -w "$LOG" ]; then
-    echo "❌ 日志文件不可写: $LOG"
+    log "❌ 日志文件不可写: $LOG"
     exit 1
   fi
   # runner 所在目录是否可写
   if [ ! -w "$(dirname "$RUNNER")" ]; then
-    echo "❌ runner 目录不可写: $(dirname "$RUNNER")"
+    log "❌ runner 目录不可写: $(dirname "$RUNNER")"
     exit 1
   fi
   # docker 是否可用
   if ! docker info >/dev/null 2>&1; then
-    echo "❌ 无法访问 Docker daemon（未运行或当前用户无权限）"
+    log "❌ 无法访问 Docker daemon（未运行或当前用户无权限）"
     exit 1
   fi
 }
@@ -87,13 +94,6 @@ $LOG {
 EOF
 fi
 
-# 终端可见 + 写日志 + 重定向 stdout
-log() {
-  local msg
-  msg="$(date '+%F %T') $1"
-  echo "$msg" | tee -a "$LOG"
-}
-
 # 设置 crontab 任务
 set_cronjob() {
   [ -f "$RUNNER" ] || {
@@ -103,39 +103,44 @@ set_cronjob() {
 
   # 1. 生成随机分钟 (0-59)，基于主机名保证每台机器固定但各不相同
   local seed
-  seed="$(echo "$(hostname)" | cksum | cut -d' ' -f1)"
+  seed="$(hostname | cksum | cut -d' ' -f1)"
   local rand_min=$(( seed % 60 ))
 
   # 2. 构造命令部分和完整行
+  # 路径用 %q 转义以适配 sh（含空格、引号等），cron 中 % 需转义为 \%
   # 唯一特征标识：bash $RUNNER
-  local cmd_part="bash $RUNNER"
+  local runner_q cmd_part
+  runner_q="$(printf '%q' "$RUNNER")"
+  cmd_part="bash $runner_q"
 
-  # 如果有参数，拼接到命令中（每个参数单独加引号，防止目录名含空格被 crontab 拆开）
+  # 如果有参数，拼接到命令中（每个参数单独转义，防止目录名含空格或引号时被 crontab 拆开）
   local full_cmd_with_args="$cmd_part"
   if [ "${#COMPOSE_DIRS[@]}" -gt 0 ]; then
     local d
     for d in "${COMPOSE_DIRS[@]}"; do
-      full_cmd_with_args="$full_cmd_with_args '$d'"
+      full_cmd_with_args="$full_cmd_with_args $(printf '%q' "$d")"
     done
   fi
+  cmd_part="${cmd_part//%/\\%}"
+  full_cmd_with_args="${full_cmd_with_args//%/\\%}"
 
-  # 最终的 cron 行：随机分钟 每小时 执行
+  # 最终的 cron 行：随机分钟 每小时 执行；stderr 写入日志，方便排查启动失败
   local cron_time="$rand_min * * * *"
-  local full_entry="$cron_time $full_cmd_with_args > /dev/null 2>&1"
+  local full_entry="$cron_time $full_cmd_with_args > /dev/null 2>>\"$LOG\""
 
   # 3. 获取当前 crontab
   local current_cron
   current_cron="$(crontab -l 2>/dev/null || true)"
 
   # 4. 幂等检查：如果完全一致，直接返回
-  if echo "$current_cron" | grep -qF "$full_entry"; then
+  if grep -qF "$full_entry" <<<"$current_cron"; then
     log "ℹ️ 任务已存在且配置一致 (时间: $cron_time)，跳过"
     return 0
   fi
 
   # 5. 原位替换或追加
   local new_cron
-  if echo "$current_cron" | grep -qF "$cmd_part"; then
+  if grep -qF "$cmd_part" <<<"$current_cron"; then
     # 发现包含 "bash $RUNNER" 的行，进行原位替换
     # 使用 ENVIRON 方式传递变量给 awk，绝对安全
     new_cron=$(export SEARCH="$cmd_part" REPLACE="$full_entry"; \
@@ -153,7 +158,8 @@ set_cronjob() {
 
 # 生成本地可执行脚本
 generate_update() {
-  cat > "$RUNNER" <<'EOF'
+  local tmp_runner="$RUNNER.new"
+  cat > "$tmp_runner" <<'EOF'
 #!/usr/bin/env bash
 set -u
 set -o pipefail
@@ -189,7 +195,7 @@ check_network_env() {
   # --connect-timeout 2: 尝试建立连接的最长等待时间
   # -m 4: 整个请求（包括下载数据）的总限时
   local check_code
-  check_code=$(curl -sL -k --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null)
+  check_code=$(curl -sL --connect-timeout 2 -m 4 -w "%{http_code}" "https://www.google.com/generate_204" -o /dev/null 2>/dev/null)
 
   if [ "$check_code" = "204" ]; then
     ENV_TIP="🌍 海外 (Global)"
@@ -198,7 +204,7 @@ check_network_env() {
     # 2. 如果 Google 不通，尝试国内高可靠地址确认是否断网
     # 阿里或百度的 HTTPS 服务在国内是绝对稳定的
     local cn_code
-    cn_code=$(curl -sL -k --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null)
+    cn_code=$(curl -sL --connect-timeout 2 -m 3 -w "%{http_code}" "https://www.baidu.com" -o /dev/null 2>/dev/null)
 
     if [ "$cn_code" = "200" ]; then
       ENV_TIP="🇨🇳 国内 (Mainland China)"
@@ -249,6 +255,10 @@ TMP_ERR="$TMP_DIR/curl.err"
 cleanup_tmp() { rm -rf "$TMP_DIR"; }
 trap cleanup_tmp EXIT INT TERM
 
+# 可选的 SHA256 固定校验：存在该文件时，下载的脚本必须与其中记录的哈希一致才会执行
+# 生成方式：sha256sum docker_auto_update.sh | awk '{print $1}' > ~/docker_auto_update.sha256
+PIN_FILE="${HOME:-/root}/docker_auto_update.sha256"
+
 # 下载并校验：必须拿到真正的脚本（首行是 shebang），而不是 404/错误页/HTML
 download_from() {
   local url="$1"
@@ -258,6 +268,15 @@ download_from() {
   if ! head -n 1 "$TMP_SCRIPT" | grep -q '^#!'; then
     echo "⚠️ 下载内容不像脚本（可能是错误页），拒绝执行"
     return 1
+  fi
+  if [ -f "$PIN_FILE" ]; then
+    local expected actual
+    expected="$(awk 'NR==1{print $1}' "$PIN_FILE")"
+    actual="$(sha256sum "$TMP_SCRIPT" | awk '{print $1}')"
+    if [ "$expected" != "$actual" ]; then
+      echo "⚠️ 脚本 SHA256 与 $PIN_FILE 不一致，拒绝执行" >&2
+      return 1
+    fi
   fi
   return 0
 }
@@ -296,26 +315,28 @@ else
 fi
 
 if [ "$OK_DL" -ne 1 ]; then
-  echo "❌ 所有更新源均不可用，执行失败"
+  echo "❌ 所有更新源均不可用，执行失败" >&2
   exit 1
 fi
 
 # 直接执行下载好的临时脚本（退出时由 trap 统一清理临时目录）
 if [ "${#VALID_COMPOSE_DIRS[@]}" -gt 0 ]; then
   if ! bash "$TMP_SCRIPT" "${VALID_COMPOSE_DIRS[@]}"; then
-    echo "❌ 更新脚本执行失败"
+    echo "❌ 更新脚本执行失败" >&2
     exit 1
   fi
 else
   if ! bash "$TMP_SCRIPT"; then
-    echo "❌ 更新脚本执行失败"
+    echo "❌ 更新脚本执行失败" >&2
     exit 1
   fi
 fi
 
 EOF
 
-  chmod +x "$RUNNER"
+  chmod +x "$tmp_runner"
+  # 原子替换：旧 runner 若正在执行，保留的是旧 inode，不会被半写入的内容影响
+  mv -f "$tmp_runner" "$RUNNER"
   log "✅ 已生成 cron: $RUNNER"
 }
 
@@ -393,16 +414,16 @@ docker_compose_update() {
       pull_failed=$((pull_failed + 1))
     fi
   done
+  [ "$pull_failed" -gt 0 ] && log "⚠️ 本项目共 $pull_failed 个 service 拉取失败"
 
-  # 只重建待更新的 service（检查退出码；用输出里是否出现 Recreated/Created 判断是否真动了容器）
+  # 只重建待更新的 service（检查退出码；输出里出现 Created/Recreated 说明有容器被新建或重建）
   log "重建 services"
   local up_out up_rc
   up_out=$("${COMPOSE_CMD[@]}" up -d "${RUNNING_SERVICES[@]}" 2>&1); up_rc=$?
   printf '%s\n' "$up_out" >> "$LOG"
   if [ "$up_rc" -ne 0 ]; then
     log "❌ up -d 失败: $dir（详见日志）"
-  elif [[ "$up_out" == *"Created"* ]]; then
-    # 含 Recreated / Created，说明有容器被重建；仅 "Running" 表示什么都没变
+  elif [[ "$up_out" == *Created* || "$up_out" == *Recreated* ]]; then
     CHANGED=1
   fi
 
@@ -415,7 +436,7 @@ update_docker_run_containers() {
 
   # 先获取符合条件的容器 ID（用 while read 兼容 bash 3.2，避免 mapfile 缺失导致崩溃）
   local -a CONTAINERS=()
-  local _line
+  local _line cid
   while IFS= read -r _line; do
     [ -n "$_line" ] && CONTAINERS+=("$_line")
   done < <(
@@ -433,16 +454,38 @@ update_docker_run_containers() {
   log "发现 ${#CONTAINERS[@]} 个可自动更新的 docker run 容器"
 
   for cid in "${CONTAINERS[@]}"; do
+    local name image run_cmd argv_b64 compose_project old_id new_id backup_name
     name=$(docker inspect -f '{{.Name}}' "$cid" | sed 's#^/##')
     image=$(docker inspect -f '{{ index .Config.Labels "auto.update.image" }}' "$cid")
+    argv_b64=$(docker inspect -f '{{ index .Config.Labels "auto.update.argv" }}' "$cid")
     run_cmd=$(docker inspect -f '{{ index .Config.Labels "auto.update.run" }}' "$cid")
 
-    if [ -z "$image" ] || [ -z "$run_cmd" ]; then
+    if [ -z "$image" ] || { [ -z "$argv_b64" ] && [ -z "$run_cmd" ]; }; then
       log "⚠️ 跳过 $name（缺少 image 或 run 命令）"
       continue
     fi
 
-    if ! [[ "$run_cmd" =~ ^docker[[:space:]]+run[[:space:]] ]]; then
+    # 参数优先从 base64 编码的 label 还原（NUL 分隔，不经过 shell 解析）；
+    # 旧版 label 是 shell 转义格式，只能 eval，先拒绝含命令替换、管道、分号等的内容
+    local -a argv=()
+    if [ -n "$argv_b64" ]; then
+      local tok
+      while IFS= read -r -d '' tok; do
+        argv+=("$tok")
+      done < <(printf '%s' "$argv_b64" | base64 -d 2>/dev/null)
+    else
+      # 旧版 label 含 shell 元字符时拒绝（SC2016：这里的 '$(' 是字面模式，不是展开）
+      # shellcheck disable=SC2016
+      case "$run_cmd" in
+        *'$('*|*'`'*|*';'*|*'|'*|*'&'*|*'>'*|*'<'*)
+          log "❌ 旧版 run 命令含不允许的字符，拒绝执行: $name"
+          continue
+          ;;
+      esac
+      eval "argv=($run_cmd)"
+    fi
+
+    if [ "${#argv[@]}" -lt 2 ] || [ "${argv[0]}" != "docker" ] || [ "${argv[1]}" != "run" ]; then
       log "❌ 非法 run 命令，拒绝执行: $name"
       continue
     fi
@@ -468,15 +511,9 @@ update_docker_run_containers() {
       continue
     fi
 
-    # ===== 用「按 token 解析」重建命令，替代原来会跨引号错配的 sed =====
-    # run_cmd 来自我们自己打的 label，内容可信；用 eval 分词后逐项处理，
-    # 既能精确剔除旧的 auto.update 系列 label，也不会破坏带空格/引号的参数
-    argv=()
-    # shellcheck disable=SC2086
-    eval "argv=($run_cmd)"
-
-    filtered=()
-    idx=0
+    # ===== 过滤旧的 auto.update 系列 label，并补齐 --name / -d（缺失时分别会导致每次都回滚、以及 cron 前台阻塞）=====
+    local -a filtered=() body=() new_argv=()
+    local idx=0 tok has_name=0 has_detach=0
     while [ "$idx" -lt ${#argv[@]} ]; do
       tok="${argv[$idx]}"
       # --label / -l 后面紧跟 auto.update* 时，整对一起丢掉
@@ -493,33 +530,45 @@ update_docker_run_containers() {
       idx=$((idx + 1))
     done
 
-    # 规范化后的 run 命令（不含 auto.update label），作为下一次更新的 label 存回去，
-    # 用 %q 转义，保证下次 eval 能原样还原，避免越更新越长的自我嵌套问题
-    base_run_cmd="$(printf '%q ' "${filtered[@]}")"
-
-    # 重新注入最新的 auto.update label，插在 `run` 之后、镜像名之前
-    new_argv=()
-    injected=0
     for tok in "${filtered[@]}"; do
-      new_argv+=("$tok")
+      case "$tok" in
+        --name|--name=*) has_name=1 ;;
+        --detach|-d) has_detach=1 ;;
+        -[a-zA-Z]*d[a-zA-Z]*) has_detach=1 ;;
+      esac
+    done
+
+    local injected=0
+    for tok in "${filtered[@]}"; do
+      body+=("$tok")
       if [ "$injected" -eq 0 ] && [ "$tok" = "run" ]; then
-        new_argv+=(
-          --label "auto.update=true"
-          --label "auto.update.image=$image"
-          --label "auto.update.run=$base_run_cmd"
-        )
+        [ "$has_name" -eq 0 ] && body+=(--name "$name")
+        [ "$has_detach" -eq 0 ] && body+=(-d)
         injected=1
       fi
     done
 
-    if [ "$injected" -eq 0 ]; then
-      log "❌ 未能在命令中定位 run 关键字，放弃重建: $name"
-      continue
-    fi
+    # 规范化后的参数（不含 auto.update label）用 base64 存回 label，下次原样还原，避免越更新越长
+    local argv_b64_new
+    argv_b64_new="$(printf '%s\0' "${body[@]}" | base64 | tr -d '\n')"
+
+    # 重新注入最新的 auto.update label，插在 `run` 之后、镜像名之前
+    local labeled=0
+    for tok in "${body[@]}"; do
+      new_argv+=("$tok")
+      if [ "$labeled" -eq 0 ] && [ "$tok" = "run" ]; then
+        new_argv+=(
+          --label "auto.update=true"
+          --label "auto.update.image=$image"
+          --label "auto.update.argv=$argv_b64_new"
+        )
+        labeled=1
+      fi
+    done
 
     log "🔁 重建命令: ${new_argv[*]}"
 
-    # ===== 先停旧容器并改名保留，等新容器确认起来后再删，失败则回滚，避免停机 =====
+    # ===== 先停旧容器并改名保留，新容器确认运行后再删，失败则回滚（stop 到新容器启动之间仍有短暂停机）=====
     backup_name="${name}.old-$(date +%s)"
     if ! docker stop "$name" >> "$LOG" 2>&1; then
       log "❌ 停止旧容器失败，跳过: $name"
