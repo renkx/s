@@ -25,23 +25,34 @@ OK="${Green}[OK]${Font}"
 Error="${Red}[错误]${Font}"
 
 echo_info() {
-  # shellcheck disable=SC2145
-  echo -e "${Info} ${GreenBG} $@ ${Font}"
+  echo -e "${Info} ${GreenBG} $* ${Font}"
 }
 
 echo_ok() {
-  # shellcheck disable=SC2145
-  echo -e "${OK} ${GreenBG} $@ ${Font}"
+  echo -e "${OK} ${GreenBG} $* ${Font}"
 }
 
 echo_error() {
-  # shellcheck disable=SC2145
-  echo -e "${Error} ${RedBG} $@ ${Font}" >&2
+  echo -e "${Error} ${RedBG} $* ${Font}" >&2
 }
 
+on_error() {
+  echo_error "执行失败 (退出码: $1, 行: $2): $3"
+  echo_error "Docker 安装失败，统一退出码: 1"
+  exit 1
+}
+trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
+
 wait_for_apt_lock() {
-  command -v fuser >/dev/null 2>&1 || return 0
   local timeout="${APT_LOCK_WAIT_TIMEOUT:-600}"
+  if ! command -v fuser >/dev/null 2>&1; then
+    echo_info "安装 psmisc（提供 fuser，用于检测 APT 锁）"
+    if ! (apt-get -o "DPkg::Lock::Timeout=$timeout" update >/dev/null &&
+      DEBIAN_FRONTEND=noninteractive apt-get -o "DPkg::Lock::Timeout=$timeout" install -y psmisc >/dev/null); then
+      echo_error "安装 psmisc 失败"
+      return 1
+    fi
+  fi
   local interval=5
   local elapsed=0
   local lock busy
@@ -88,16 +99,13 @@ run_and_judge() {
 # source 只有在bash下才可用
 source '/etc/os-release'
 
-#从VERSION中提取发行版系统的英文名称，为了在debian/ubuntu下添加相对应的Nginx apt源
-VERSION=$(echo "${VERSION}" | awk -F "[()]" '{print $2}')
-
 check_system() {
-  if [[ "${ID}" == "debian" && ${VERSION_ID} -ge 8 ]]; then
-    echo_ok "当前系统为 Debian ${VERSION_ID} ${VERSION}"
+  if [[ "${ID}" == "debian" ]]; then
+    echo_ok "当前系统为 Debian ${VERSION_ID} (${VERSION_CODENAME})"
     INS="apt"
     run_and_judge "更新 apt 缓存" apt_run "$INS" update
   else
-    echo_error "当前系统为 ${ID} ${VERSION_ID} ${VERSION} 不在支持的系统列表内，安装中断"
+    echo_error "当前系统为 ${ID} ${VERSION_ID} 不在支持的系统列表内，安装中断"
     exit 1
   fi
 }
@@ -244,30 +252,33 @@ apply_docker_daemon_config() {
   rm -f "$merged_config"
 }
 
+verify_docker() {
+  systemctl is-active --quiet docker && docker info >/dev/null 2>&1
+}
+
 install_docker() {
-  if [[ "${ID}" == "debian" ]]; then
-      # 参考：https://docs.docker.com/engine/install/debian/#install-using-the-repository
-    run_and_judge "安装 Docker 依赖" apt_run "$INS" install -y ca-certificates curl jq
-    run_and_judge "创建 apt keyring 目录" install -m 0755 -d /etc/apt/keyrings
+  # 参考：https://docs.docker.com/engine/install/debian/#install-using-the-repository
+  run_and_judge "安装 Docker 依赖" apt_run "$INS" install -y ca-certificates curl jq
+  run_and_judge "创建 apt keyring 目录" install -m 0755 -d /etc/apt/keyrings
 
-    select_docker_repo
+  run_and_judge "选择 Docker 软件源" select_docker_repo
 
-    run_and_judge "设置 Docker 软件源" write_docker_apt_source
-    run_and_judge "更新 apt 缓存" apt_run "$INS" update
-    run_and_judge "安装 docker" apt_run "$INS" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  run_and_judge "设置 Docker 软件源" write_docker_apt_source
+  run_and_judge "更新 apt 缓存" apt_run "$INS" update
+  run_and_judge "安装 docker" apt_run "$INS" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 
-    local desired_config
-    desired_config=$(mktemp)
-    if [[ "$DOCKER_REPO" == "ustc" ]]; then
-      cat > "$desired_config" << EOF
+  local desired_config
+  desired_config=$(mktemp)
+  if [[ "$DOCKER_REPO" == "ustc" ]]; then
+    cat > "$desired_config" << EOF
 {
   "registry-mirrors": [
     "https://m9wl9ue4.mirror.aliyuncs.com",
     "https://docker.xuanyuan.me",
     "https://docker.m.daocloud.io"
   ],
+  "live-restore": true,
   "userland-proxy": false,
-  "exec-opts": ["native.cgroupdriver=systemd"],
   "log-driver": "json-file",
   "log-opts": {
     "max-size": "10m",
@@ -275,26 +286,23 @@ install_docker() {
   }
 }
 EOF
-    else
-      cat > "$desired_config" << EOF
-{
-  "userland-proxy": false,
-  "exec-opts": ["native.cgroupdriver=systemd"],
-  "log-driver": "json-file",
-  "log-opts": {
-    "max-size": "10m",
-    "max-file": "3"
-  }
-}
-EOF
-    fi
-
-    apply_docker_daemon_config "$desired_config"
-    rm -f "$desired_config"
   else
-    echo_error "当前系统为 ${ID} ${VERSION_ID} 不在支持的系统列表内，安装中断"
-    exit 1
+    cat > "$desired_config" << EOF
+{
+  "live-restore": true,
+  "userland-proxy": false,
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+EOF
   fi
+
+  apply_docker_daemon_config "$desired_config"
+  rm -f "$desired_config"
+  run_and_judge "验证 Docker 运行状态" verify_docker
 }
 
 is_root
