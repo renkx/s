@@ -11,7 +11,8 @@ set -Eeuo pipefail
 GITHUB_URL="https://raw.githubusercontent.com/renkx/s/main/system/supervisor_auto.sh"
 GITEE_URL="https://gitee.com/renkx/ss/raw/main/system/supervisor_auto.sh"
 
-SOURCE_CONF="$HOME/ag/conf/default/supervisor.conf"
+# 服务以 root 运行，配置路径固定，不依赖 $HOME
+SOURCE_CONF="/root/ag/conf/default/supervisor.conf"
 TARGET_LINK="/etc/supervisor/conf.d/supervisor.conf"
 SERVICE_NAME="supervisor-auto"
 MONITOR_INTERVAL="${MONITOR_INTERVAL:-10}"
@@ -91,6 +92,101 @@ check_network_env() {
   echo "📍 网络定位: $ENV_TIP"
 }
 
+LAST_HASH=""
+LAST_REMOTE_CHECK=0
+REMOTE_CHECK_INTERVAL="${REMOTE_CHECK_INTERVAL:-3600}"
+APT_BACKOFF=""
+
+# 返回 0: 无更新；返回 2: 远程脚本已变化；其他: 检查失败，忽略
+check_remote_update() {
+  local url tmp cur_sha new_sha
+  url="${REMOTE_URL:-$GITHUB_URL}"
+  tmp=$(mktemp)
+  if ! curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 -m 60 "$url" -o "$tmp" 2>/dev/null; then
+    echo "⚠️ 远程脚本检查失败，稍后重试" >&2
+    rm -f -- "$tmp"
+    return 1
+  fi
+  if ! bash -n "$tmp" 2>/dev/null; then
+    echo "⚠️ 远程脚本语法检查失败，忽略本次更新" >&2
+    rm -f -- "$tmp"
+    return 1
+  fi
+  cur_sha=$(sha256sum "$0" | awk '{print $1}')
+  new_sha=$(sha256sum "$tmp" | awk '{print $1}')
+  rm -f -- "$tmp"
+  [ "$cur_sha" = "$new_sha" ] && return 0
+  return 2
+}
+
+check_remote_update_due() {
+  local now rc=0
+  now=$(date +%s)
+  [ $((now - LAST_REMOTE_CHECK)) -lt "$REMOTE_CHECK_INTERVAL" ] && return 0
+  LAST_REMOTE_CHECK=$now
+  check_remote_update || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    echo "⬆️ 检测到远程脚本更新，退出后由 systemd 重新拉取运行"
+    exit 0
+  fi
+}
+
+ensure_supervisor_installed() {
+  command -v supervisorctl >/dev/null 2>&1 && return 0
+  echo "📦 正在安装 Supervisor..."
+  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq supervisor
+}
+
+ensure_link() {
+  local target_resolved source_resolved
+  target_resolved=$(readlink -f -- "$TARGET_LINK" 2>/dev/null || true)
+  source_resolved=$(readlink -f -- "$SOURCE_CONF" 2>/dev/null || true)
+  [ "$target_resolved" = "$source_resolved" ] && return 0
+
+  echo "🔗 建立/修正软链接: $TARGET_LINK -> $SOURCE_CONF"
+  if [ -e "$TARGET_LINK" ] && [ ! -L "$TARGET_LINK" ]; then
+    echo "⚠️ $TARGET_LINK 原为普通文件，将被软链接替换" >&2
+  fi
+  mkdir -p "$(dirname "$TARGET_LINK")" || return 1
+  ln -sfn -- "$SOURCE_CONF" "$TARGET_LINK" || return 1
+  systemctl restart supervisor || echo "⚠️ 重启 supervisor 失败" >&2
+}
+
+ensure_service_running() {
+  systemctl is-enabled --quiet supervisor || systemctl enable supervisor || echo "⚠️ 启用 supervisor 失败" >&2
+  if ! systemctl is-active --quiet supervisor; then
+    echo "▶️ 启动 Supervisor 服务..."
+    systemctl start supervisor || echo "⚠️ 启动 supervisor 失败" >&2
+  fi
+}
+
+sync_config() {
+  local current_hash
+  current_hash=$(sha256sum "$SOURCE_CONF" | awk '{print $1}') || return 1
+  [ "$current_hash" = "$LAST_HASH" ] && return 0
+  if [ -z "$LAST_HASH" ]; then
+    LAST_HASH=$current_hash
+    return 0
+  fi
+  echo "⚡ 检测到配置变更，执行 supervisorctl update..."
+  if supervisorctl reread && supervisorctl update; then
+    LAST_HASH=$current_hash
+  else
+    echo "⚠️ Supervisor 配置更新失败，将在下次轮询重试" >&2
+  fi
+}
+
+stop_idle_supervisor() {
+  if systemctl is-active --quiet supervisor; then
+    echo "💤 未发现配置，停止 Supervisor..."
+    systemctl stop supervisor || echo "⚠️ 停止 supervisor 失败" >&2
+  fi
+  # 关闭开机自启，避免开机后空跑；配置出现时由监控循环重新启用
+  if systemctl is-enabled --quiet supervisor; then
+    systemctl disable supervisor || echo "⚠️ 禁用 supervisor 开机自启失败" >&2
+  fi
+}
+
 # --- 模式 1: 部署模式 (用户手动执行) ---
 if [[ "${1:-}" == "deploy" ]]; then
     require_root
@@ -127,6 +223,8 @@ if curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 2 -m 4 "https://www.g
 else
   REMOTE_URL="\$GITEE_URL"
 fi
+# 运行模式需要知道当前源，用于定期检查远程脚本更新
+export REMOTE_URL
 
 download_script() {
   local url=\$1
@@ -157,6 +255,8 @@ EOF
 Description=Supervisor Remote Auto-Monitor
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -165,8 +265,6 @@ User=root
 Restart=always
 RestartSec=15
 TimeoutStopSec=10
-StartLimitIntervalSec=300
-StartLimitBurst=10
 # 确保无人值守安装
 Environment=DEBIAN_FRONTEND=noninteractive
 
@@ -206,69 +304,38 @@ if [[ "${1:-}" == "run" ]]; then
 
     trap 'echo "🛑 收到停止信号，退出监控"; exit 0' TERM INT
 
-    LAST_HASH=""
+    # sleep 放到后台并用 wait 等待，才能让 TERM/INT 立即生效，而不是等本轮 sleep 结束
     echo "👀 远程监控逻辑已激活 (PID: $$)..."
+    APT_BACKOFF=$MONITOR_INTERVAL
 
     while true; do
-        # 1. 检查源文件是否存在
+        check_remote_update_due
+
+        sleep_for=$MONITOR_INTERVAL
         if [ -f "$SOURCE_CONF" ]; then
-
-            # A. 确保安装 Supervisor
-            if ! command -v supervisorctl &> /dev/null; then
-                echo "📦 正在安装 Supervisor..."
-                if ! apt-get update -qq || ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq supervisor; then
-                    echo "⚠️ Supervisor 安装失败，稍后重试..."
-                    sleep "$MONITOR_INTERVAL"
-                    continue
-                fi
-            fi
-
-            # B. 检查并修正软链接
-            TARGET_RESOLVED=$(readlink -f -- "$TARGET_LINK" 2>/dev/null || true)
-            SOURCE_RESOLVED=$(readlink -f -- "$SOURCE_CONF" 2>/dev/null || true)
-            if [ "$TARGET_RESOLVED" != "$SOURCE_RESOLVED" ]; then
-                echo "🔗 建立/修正软链接: $TARGET_LINK -> $SOURCE_CONF"
-                mkdir -p "$(dirname "$TARGET_LINK")"
-                if ln -sfn -- "$SOURCE_CONF" "$TARGET_LINK"; then
-                    systemctl restart supervisor
+            if ensure_supervisor_installed; then
+                APT_BACKOFF=$MONITOR_INTERVAL
+                ensure_link || echo "⚠️ 无法修正 Supervisor 配置软链接，将在下次轮询重试" >&2
+                ensure_service_running
+                sync_config || echo "⚠️ 无法读取配置文件哈希，将在下次轮询重试" >&2
+            else
+                # apt 失败时按指数退避重试，上限 300 秒，避免频繁占用 apt 锁
+                echo "⚠️ Supervisor 安装失败，${APT_BACKOFF} 秒后重试..." >&2
+                sleep_for=$APT_BACKOFF
+                if [ $((APT_BACKOFF * 2)) -gt 300 ]; then
+                    APT_BACKOFF=300
                 else
-                    echo "⚠️ 无法修正 Supervisor 配置软链接"
-                    sleep "$MONITOR_INTERVAL"
-                    continue
+                    APT_BACKOFF=$((APT_BACKOFF * 2))
                 fi
             fi
-
-            # C. 确保服务在线
-            if ! systemctl is-active --quiet supervisor; then
-                echo "▶️ 启动 Supervisor 服务..."
-                systemctl start supervisor
-            fi
-
-            # D. 配置变动检测 (SHA-256 校验)
-            CURRENT_HASH=$(sha256sum "$SOURCE_CONF" | awk '{print $1}')
-            if [ "$CURRENT_HASH" != "$LAST_HASH" ]; then
-                if [ -n "$LAST_HASH" ]; then
-                    echo "⚡ 检测到配置变更，执行 supervisorctl update..."
-                    if supervisorctl reread && supervisorctl update; then
-                        LAST_HASH="$CURRENT_HASH"
-                    else
-                        echo "⚠️ Supervisor 配置更新失败，将在下次轮询重试"
-                    fi
-                else
-                    LAST_HASH="$CURRENT_HASH"
-                fi
-            fi
-
         else
-            # 2. 如果源文件不存在，停止进程节省资源
-            if systemctl is-active --quiet supervisor; then
-                echo "💤 未发现配置，停止 Supervisor..."
-                systemctl stop supervisor
-            fi
+            # 源文件不存在时停止并关闭自启，节省资源
+            stop_idle_supervisor
             LAST_HASH=""
         fi
 
-        sleep "$MONITOR_INTERVAL"
+        sleep "$sleep_for" &
+        wait $! || true
     done
 fi
 
