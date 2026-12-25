@@ -84,6 +84,11 @@ cleanup_temp_files() {
   fi
   return 0
 }
+on_error() {
+  echo_error "执行失败 (退出码: $1, 行: $2): $3"
+  exit 1
+}
+trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
 trap cleanup_temp_files EXIT
 
 configure_repo_urls() {
@@ -239,58 +244,60 @@ edit_zshrc() {
 
   TEMP_ZSHRC=$(mktemp)
   cat >"$TEMP_ZSHRC" <<'EOF'
-  # 允许未匹配的通配符原样保留，避免 zsh 因找不到匹配项而报错
+# 允许未匹配的通配符原样保留，避免 zsh 因找不到匹配项而报错
 setopt no_nomatch
 
-  # 指定 Oh My Zsh 的安装目录
+# 指定 Oh My Zsh 的安装目录
 export ZSH="$HOME/.oh-my-zsh"
 
-  # 设置默认主题
+# 设置默认主题
 ZSH_THEME="ys"
 
-  # 禁用 Oh My Zsh 自动更新提示
+# 禁用 Oh My Zsh 自动更新提示
 zstyle ':omz:update' mode disabled
 
-  # 启用 Git、命令建议、历史搜索和语法高亮插件
+# 启用 Git、命令建议、历史搜索和语法高亮插件
 plugins=(git zsh-autosuggestions zsh-history-substring-search zsh-syntax-highlighting)
 
-  # 加载 Oh My Zsh 及上述插件
+# 加载 Oh My Zsh 及上述插件
 source "$ZSH/oh-my-zsh.sh"
 
-  # 粘贴文本时临时调整输入处理，完成后恢复原有行为
+# 粘贴文本时临时调整输入处理，完成后恢复原有行为
 autoload -Uz url-quote-magic
 pasteinit() {
-	OLD_SELF_INSERT=${${(s.:.)widgets[self-insert]}[2,3]}
-	zle -N self-insert url-quote-magic
+OLD_SELF_INSERT=${${(s.:.)widgets[self-insert]}[2,3]}
+zle -N self-insert url-quote-magic
 }
 pastefinish() {
-	zle -N self-insert $OLD_SELF_INSERT
+zle -N self-insert $OLD_SELF_INSERT
 }
 zstyle :bracketed-paste-magic paste-init pasteinit
 zstyle :bracketed-paste-magic paste-finish pastefinish
 
 # 兼容 Docker Compose v2；若不可用则回退到独立的 docker-compose 命令
 docker-compose() {
-	if command docker compose version >/dev/null 2>&1; then
-		command docker compose "$@"
-	elif (( $+commands[docker-compose] )); then
-		command docker-compose "$@"
-	else
-		print -u2 "docker-compose 或 docker compose 不可用"
-		return 127
-	fi
+if command docker compose version >/dev/null 2>&1; then
+command docker compose "$@"
+elif (( $+commands[docker-compose] )); then
+command docker-compose "$@"
+else
+print -u2 "docker-compose 或 docker compose 不可用"
+return 127
+fi
 }
 
-# 开启本机代理；如代理地址或端口不同，请按实际情况修改
+# 开启本机代理；端口可通过环境变量 MYZSH_HTTP_PROXY_PORT / MYZSH_SOCKS_PROXY_PORT 覆盖
 proxy_on() {
-	export http_proxy=http://127.0.0.1:10801
-	export https_proxy=http://127.0.0.1:10801
-	export all_proxy=socks5://127.0.0.1:10800
+local http_port=${MYZSH_HTTP_PROXY_PORT:-10801}
+local socks_port=${MYZSH_SOCKS_PROXY_PORT:-10800}
+export http_proxy=http://127.0.0.1:$http_port
+export https_proxy=http://127.0.0.1:$http_port
+export all_proxy=socks5://127.0.0.1:$socks_port
 }
 
 # 关闭本脚本设置的代理环境变量
 proxy_off() {
-	unset http_proxy https_proxy all_proxy
+unset http_proxy https_proxy all_proxy
 }
 EOF
 
@@ -329,8 +336,6 @@ EOF
     elif [[ "$start_count" != "0" || "$end_count" != "0" ]]; then
       echo_error ".zshrc 中的 myzsh 标记缺失或重复，拒绝修改"
       return 1
-    elif [[ "$OS_TYPE" == "Linux" ]]; then
-      write_zshrc_block >"$TEMP_ZSHRC_RESULT"
     else
       source_count=$(grep -Ec '^[[:space:]]*(source|\.)[[:space:]]+.*oh-my-zsh\.sh' "$zshrc_file" || true)
       if (( source_count > 1 )); then
@@ -373,7 +378,13 @@ EOF
       fi
       echo_info "已备份旧的 .zshrc"
     fi
-    if ! install -m 0600 "$TEMP_ZSHRC_RESULT" "$zshrc_file"; then
+    # 已有文件原地覆盖以保留原权限；新文件使用 0600，因为其中可能包含代理等配置
+    if [[ -f "$zshrc_file" ]]; then
+      if ! cat "$TEMP_ZSHRC_RESULT" >"$zshrc_file"; then
+        echo_error "写入 .zshrc 失败"
+        return 1
+      fi
+    elif ! install -m 0600 "$TEMP_ZSHRC_RESULT" "$zshrc_file"; then
       echo_error "写入 .zshrc 失败"
       return 1
     fi
@@ -419,7 +430,11 @@ install_zsh() {
         return 1
       fi
       echo_info "使用 apt-get 安装 zsh"
-      if ! run_privileged apt-get -y install zsh; then
+      if ! run_privileged apt-get update; then
+        echo_error "apt-get update 失败"
+        return 1
+      fi
+      if ! run_privileged env DEBIAN_FRONTEND=noninteractive apt-get -y install zsh; then
         echo_error "安装 zsh 失败"
         return 1
       fi
@@ -458,7 +473,8 @@ reinstall_git_repo() {
   local repo=$1
   local url=$2
   local depth=$3
-  local parent
+  local keep_custom=${4:-0}
+  local parent old_dir=""
 
   parent=$(dirname "$repo")
   if ! mkdir -p "$parent"; then
@@ -475,7 +491,13 @@ reinstall_git_repo() {
 
   if [[ -e "$repo" || -L "$repo" ]]; then
     echo_info "检测到旧目录，将替换: $repo"
-    if ! rm -rf "$repo"; then
+    if [[ "$keep_custom" == "1" ]]; then
+      old_dir=$(mktemp -u "$parent/.myzsh-old.XXXXXX")
+      if ! mv "$repo" "$old_dir"; then
+        echo_error "无法移开旧目录: $repo"
+        return 1
+      fi
+    elif ! rm -rf "$repo"; then
       echo_error "无法删除旧目录: $repo"
       return 1
     fi
@@ -483,9 +505,26 @@ reinstall_git_repo() {
 
   if ! mv "$TEMP_CLONE_DIR" "$repo"; then
     echo_error "无法将克隆结果移动到目标目录: $repo"
+    if [[ -n "$old_dir" ]]; then
+      mv "$old_dir" "$repo" || echo_error "无法恢复旧目录，请手动检查: $old_dir"
+    fi
     return 1
   fi
   TEMP_CLONE_DIR=""
+
+  if [[ -n "$old_dir" ]]; then
+    if [[ -d "$old_dir/custom" ]]; then
+      if ! { mkdir -p "$repo/custom" && cp -Rp "$old_dir/custom/." "$repo/custom/"; }; then
+        echo_error "迁移自定义内容失败，旧目录保留在: $old_dir"
+        return 1
+      fi
+    fi
+    if ! rm -rf "$old_dir"; then
+      echo_error "无法删除迁移后的旧目录: $old_dir"
+      return 1
+    fi
+    echo_info "已保留原有的自定义内容 (custom/)"
+  fi
   echo_ok "$repo 已重新安装"
 }
 
@@ -514,6 +553,13 @@ set_default_shell() {
       line=$(dscl . -read "/Users/$user" UserShell 2>/dev/null) || return 1
       line=${line#UserShell:}
       printf '%s\n' "${line#"${line%%[![:space:]]*}"}"
+      return 0
+    fi
+
+    if command_exists getent; then
+      local passwd_entry
+      passwd_entry=$(getent passwd "$user") || return 1
+      printf '%s\n' "${passwd_entry##*:}"
       return 0
     fi
 
@@ -588,10 +634,10 @@ echo_info "系统: $OS_TYPE${OS_ID:+ ($OS_ID)}"
 echo_info "配置目录: $ZSH"
 check_network_env
 
-reinstall_git_repo "$ZSH" "$OHMYZSH_REPO" 1
+reinstall_git_repo "$ZSH" "$OHMYZSH_REPO" 1 1
 reinstall_git_repo "$ZSH/custom/plugins/zsh-autosuggestions" "$PLUGIN_REPO_PREFIX/zsh-autosuggestions.git" 1
 reinstall_git_repo "$ZSH/custom/plugins/zsh-syntax-highlighting" "$PLUGIN_REPO_PREFIX/zsh-syntax-highlighting.git" 1
-reinstall_git_repo "$ZSH/custom/plugins/zsh-history-substring-search" "$PLUGIN_REPO_PREFIX/zsh-history-substring-search" 1
+reinstall_git_repo "$ZSH/custom/plugins/zsh-history-substring-search" "$PLUGIN_REPO_PREFIX/zsh-history-substring-search.git" 1
 
 edit_zshrc
 set_default_shell
