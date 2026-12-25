@@ -76,7 +76,7 @@ fi
 
 for dependency in curl; do
     if ! command -v "$dependency" >/dev/null 2>&1; then
-        echo "错误: 缺少依赖 $dependency，请先安装。" >&2
+        echo "错误: 缺少依赖 ${dependency}，请先安装。" >&2
         exit 1
     fi
 done
@@ -106,7 +106,7 @@ $LOG {
 }
 EOF
             then
-                echo "警告: 无法创建 Logrotate 配置 $LOGROTATE_CONF。" >&2
+                echo "警告: 无法创建 Logrotate 配置 ${LOGROTATE_CONF}。" >&2
             fi
         fi
     fi
@@ -118,9 +118,9 @@ log() {
     local msg="[$(date '+%Y-%m-%d %H:%M:%S')] - $1" # msg：带时间戳的日志内容。
     echo "$msg"
     if [ -w "$(dirname "$LOG")" ] 2>/dev/null || [ "$(id -u)" = "0" ]; then
-        echo "$msg" >> "$LOG" 2>/dev/null || echo "警告: 无法写入日志 $LOG。" >&2
+        echo "$msg" >> "$LOG" 2>/dev/null || echo "警告: 无法写入日志 ${LOG}。" >&2
     else
-        echo "警告: 无法写入日志 $LOG，当前仅输出到终端。" >&2
+        echo "警告: 无法写入日志 ${LOG}，当前仅输出到终端。" >&2
     fi
 }
 
@@ -140,7 +140,7 @@ notify() {
 # 优先使用 flock；flock 不可用时回退到 shlock，并清理正常退出时的锁文件。
 if command -v flock >/dev/null 2>&1; then
     if ! (umask 077; : >> "$lock_file") || ! exec 9>>"$lock_file"; then
-        echo "错误: 无法打开锁文件 $lock_file。" >&2
+        echo "错误: 无法打开锁文件 ${lock_file}。" >&2
         exit 1
     fi
     if ! flock -n 9; then
@@ -253,7 +253,7 @@ fi
 
 if [ -z "$ip4" ] && [ -z "$ip6" ]; then
     log "错误: 未能获取到任何有效的 IPv4 或 IPv6 地址，退出执行。"
-    notify "Cloudflare DDNS 获取 IP 失败" "域名: $record_name；未能获取有效的 IPv4 或 IPv6 地址"
+    notify "Cloudflare DDNS 获取 IP 失败" "域名: ${record_name}；未能获取有效的 IPv4 或 IPv6 地址"
     return 1
 fi
 
@@ -298,7 +298,7 @@ fi
 
 zone_url="https://api.cloudflare.com/client/v4/zones"
 if ! api_get "$zone_url?name=$(url_encode "$zone_name")"; then
-    log "错误: Cloudflare Zone 查询失败，HTTP $http_status，响应: $response"
+    log "错误: Cloudflare Zone 查询失败，HTTP ${http_status}，响应: $response"
     zone_identifier=""
 else
     if [ "$json_parser" = jq ]; then
@@ -343,12 +343,12 @@ fi
 if [ -z "$zone_identifier" ]; then
     rm -f "$id_file"
     log "错误: 无法取得唯一匹配的 Zone ID，请检查 API Token 和一级域名。"
-    notify "Cloudflare DDNS 获取 Zone 失败" "域名: $zone_name；无法取得唯一匹配的 Zone ID"
+    notify "Cloudflare DDNS 获取 Zone 失败" "域名: ${zone_name}；无法取得唯一匹配的 Zone ID"
     return 1
 fi
 
 if [ ! -f "$id_file" ] || [ "$(head -n 1 "$id_file" 2>/dev/null)" != "$zone_identifier" ]; then
-    (umask 077; printf '%s\n' "$zone_identifier" > "$id_file") || log "警告: 无法写入 Zone ID 缓存 $id_file。"
+    (umask 077; printf '%s\n' "$zone_identifier" > "$id_file") || log "警告: 无法写入 Zone ID 缓存 ${id_file}。"
 fi
 chmod 600 "$id_file" 2>/dev/null || log "警告: 无法将 Zone ID 缓存权限设为 600。"
 
@@ -362,7 +362,7 @@ update_record() {
 
     record_url="https://api.cloudflare.com/client/v4/zones/$zone_identifier/dns_records"
     if ! api_get "${record_url}?name=$(url_encode "$record_name")&type=$(url_encode "$record_type")"; then
-        log "[$record_type] 错误: 查询记录失败，HTTP $http_status，响应: $response"
+        log "[$record_type] 错误: 查询记录失败，HTTP ${http_status}，响应: $response"
         return 1
     fi
 
@@ -417,7 +417,7 @@ except Exception:
         "$record_type" "$record_name" "$current_ip" "$ttl" "$proxied_status")
 
     if ! api_put "$record_url/$record_identifier" "$update_data"; then
-        log "[$record_type] 错误: 更新失败，HTTP $http_status，响应: $response"
+        log "[$record_type] 错误: 更新失败，HTTP ${http_status}，响应: $response"
         return 1
     fi
 
@@ -451,7 +451,7 @@ exit_status=0 # exit_status：最终退出状态；任意记录更新失败则�
 update_record "A" "$ip4" || exit_status=1
 update_record "AAAA" "$ip6" || exit_status=1
 if [ "$exit_status" -ne 0 ]; then
-    notify "Cloudflare DDNS 更新失败" "记录: $record_name；A 或 AAAA 更新存在失败，请查看日志"
+    notify "Cloudflare DDNS 更新失败" "记录: ${record_name}；A 或 AAAA 更新存在失败，请查看日志"
 fi
 return "$exit_status"
 }

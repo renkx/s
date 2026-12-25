@@ -75,7 +75,7 @@ fi
 # --- 依赖检查与 JSON 解析器 ---
 for dependency in curl openssl uuidgen base64; do
     if ! command -v "$dependency" >/dev/null 2>&1; then
-        echo "错误: 缺少依赖 $dependency，请先安装。" >&2
+        echo "错误: 缺少依赖 ${dependency}，请先安装。" >&2
         exit 1
     fi
 done
@@ -96,7 +96,7 @@ log() {
     local msg="[$(date '+%Y-%m-%d %H:%M:%S')] - $1"
     echo "$msg"
     if [ -w "$(dirname "$log_file")" ] 2>/dev/null || [ "$(id -u)" = "0" ]; then
-        echo "$msg" >> "$log_file" 2>/dev/null || echo "警告: 无法写入日志 $log_file。" >&2
+        echo "$msg" >> "$log_file" 2>/dev/null || echo "警告: 无法写入日志 ${log_file}。" >&2
     fi
 }
 
@@ -112,7 +112,7 @@ notify() {
 
 if command -v flock >/dev/null 2>&1; then
     if ! (umask 077; : >> "$lock_file") || ! exec 9>>"$lock_file"; then
-        echo "错误: 无法打开锁文件 $lock_file。" >&2
+        echo "错误: 无法打开锁文件 ${lock_file}。" >&2
         exit 1
     fi
     if ! flock -n 9; then
@@ -137,7 +137,7 @@ if [ -f "$log_file" ]; then
         if mv "$log_file" "${log_file}.old"; then
             log "日志文件超过 5 MiB，已轮转。" || true
         else
-            log "警告: 无法轮转日志文件 $log_file。" || true
+            log "警告: 无法轮转日志文件 ${log_file}。" || true
         fi
     fi
 fi
@@ -242,7 +242,7 @@ send_request() {
     http_status=${output##*$'\n'}
     response=${output%$'\n'*}
     [[ "$http_status" =~ ^2[0-9][0-9]$ ]] || {
-        log "错误: 阿里云 API 返回 HTTP $http_status，响应: $response"
+        log "错误: 阿里云 API 返回 HTTP ${http_status}，响应: $response"
         return 1
     }
 }
@@ -323,12 +323,12 @@ run_once() {
         ip=$manual_ip
         if ! valid_ipv4 "$ip"; then
             log "错误: 指定的 IPv4 地址无效。"
-            notify "阿里云 DDNS 获取 IP 失败" "域名: $var_second_level_domain.$var_first_level_domain；指定 IPv4 无效"
+            notify "阿里云 DDNS 获取 IP 失败" "域名: $var_second_level_domain.${var_first_level_domain}；指定 IPv4 无效"
             return 1
         fi
     elif ! ip=$(get_ipv4); then
         log "错误: 所有 IP 来源均不可用或返回了无效 IPv4。"
-        notify "阿里云 DDNS 获取 IP 失败" "域名: $var_second_level_domain.$var_first_level_domain；无法获取有效 IPv4"
+        notify "阿里云 DDNS 获取 IP 失败" "域名: $var_second_level_domain.${var_first_level_domain}；无法获取有效 IPv4"
         return 1
     fi
 
@@ -361,7 +361,7 @@ run_once() {
         RR "$var_second_level_domain" RecordId "$var_domain_record_id" SignatureMethod HMAC-SHA1 \
         SignatureNonce "" SignatureVersion 1.0 TTL "$var_domain_ttl" Timestamp "" \
         Type "$var_domain_record_type" Value "$ip" Version 2015-01-09; then
-        notify "阿里云 DDNS 更新失败" "记录: $subdomain；更新 API 调用失败"
+        notify "阿里云 DDNS 更新失败" "记录: ${subdomain}；更新 API 调用失败"
         return 1
     fi
     if printf '%s' "$response" | update_succeeded "$var_domain_record_id"; then
@@ -370,7 +370,7 @@ run_once() {
     fi
 
     log "错误: 更新失败或响应无效: $response"
-    notify "阿里云 DDNS 更新失败" "记录: $subdomain；云端响应校验失败"
+    notify "阿里云 DDNS 更新失败" "记录: ${subdomain}；云端响应校验失败"
     return 1
 }
 

@@ -52,7 +52,7 @@ preflight() {
   # 日志文件所在目录是否可写（文件不存在时以目录可写为准）
   dir="$(dirname "$LOG")"
   if [ ! -w "$dir" ]; then
-    log "❌ 日志目录不可写: $dir（通常需要 root 或 docker 组权限）"
+    log "❌ 日志目录不可写: ${dir}（通常需要 root 或 docker 组权限）"
     exit 1
   fi
   if [ -e "$LOG" ] && [ ! -w "$LOG" ]; then
@@ -410,7 +410,7 @@ docker_compose_update() {
   for svc in "${RUNNING_SERVICES[@]}"; do
     log "拉取镜像: $svc"
     if ! "${COMPOSE_CMD[@]}" pull "$svc" >> "$LOG" 2>&1; then
-      log "⚠️ 拉取失败: $svc（继续，重建时可能沿用旧镜像）"
+      log "⚠️ 拉取失败: ${svc}（继续，重建时可能沿用旧镜像）"
       pull_failed=$((pull_failed + 1))
     fi
   done
@@ -422,7 +422,7 @@ docker_compose_update() {
   up_out=$("${COMPOSE_CMD[@]}" up -d "${RUNNING_SERVICES[@]}" 2>&1); up_rc=$?
   printf '%s\n' "$up_out" >> "$LOG"
   if [ "$up_rc" -ne 0 ]; then
-    log "❌ up -d 失败: $dir（详见日志）"
+    log "❌ up -d 失败: ${dir}（详见日志）"
   elif [[ "$up_out" == *Created* || "$up_out" == *Recreated* ]]; then
     CHANGED=1
   fi
@@ -461,7 +461,7 @@ update_docker_run_containers() {
     run_cmd=$(docker inspect -f '{{ index .Config.Labels "auto.update.run" }}' "$cid")
 
     if [ -z "$image" ] || { [ -z "$argv_b64" ] && [ -z "$run_cmd" ]; }; then
-      log "⚠️ 跳过 $name（缺少 image 或 run 命令）"
+      log "⚠️ 跳过 ${name}（缺少 image 或 run 命令）"
       continue
     fi
 
@@ -586,12 +586,12 @@ update_docker_run_containers() {
       CHANGED=1
       log "✅ $name 更新完成"
     else
-      log "❌ 重建失败: $name，正在回滚到旧容器"
+      log "❌ 重建失败: ${name}，正在回滚到旧容器"
       docker rm -f "$name" >> "$LOG" 2>&1 || true
       if docker rename "$backup_name" "$name" >> "$LOG" 2>&1 && docker start "$name" >> "$LOG" 2>&1; then
         log "↩️ $name 已回滚并恢复运行（镜像未更新）"
       else
-        log "🚨 回滚失败！旧容器保留为 $backup_name，请手动检查"
+        log "🚨 回滚失败！旧容器保留为 ${backup_name}，请手动检查"
       fi
     fi
   done

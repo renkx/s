@@ -304,7 +304,7 @@ EOF
             is_sync=$(echo "$offset" | awk '{ abs = ($1 < 0 ? -$1 : $1); if (abs < 1.0) print "yes"; else print "no" }')
 
             if [[ "$is_sync" == "yes" ]]; then
-                echo_ok "时间同步完成，当前服务器: $ref_id，偏差: ${offset} 秒"
+                echo_ok "时间同步完成，当前服务器: ${ref_id}，偏差: ${offset} 秒"
                 break
             fi
         fi
@@ -314,7 +314,7 @@ EOF
     elapsed=$((elapsed + interval))
     if [[ $elapsed -ge $max_wait ]]; then
         if [[ -n "$ref_id" && "$ref_id" != "0.0.0.0" ]]; then
-            echo_error "达到等待上限，已连接源 $ref_id，但偏差仍为 ${offset:-未知} 秒，请稍后执行 chronyc tracking 复查"
+            echo_error "达到等待上限，已连接源 ${ref_id}，但偏差仍为 ${offset:-未知} 秒，请稍后执行 chronyc tracking 复查"
             break
         fi
         echo_error "时间同步握手超时。建议检查机器 UDP 123 端口出站权限。"

@@ -358,8 +358,10 @@ remove_cloud_pkg() {
   # 清理云厂商组件 (qemu-guest-agent 等)
   local CLOUD_PACKS="qemu-guest-agent cloud-init"
   for pkg in $CLOUD_PACKS; do
-      if dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null | grep -q '^ii'; then
-          echo_info "检测到残留组件: $pkg，正在彻底卸载..."
+      local pkg_status
+      pkg_status=$(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null || true)
+      if [[ "$pkg_status" == ii* ]]; then
+          echo_info "检测到残留组件: ${pkg}，正在彻底卸载..."
           if ! apt-get purge -y "$pkg"; then
               echo_error "卸载组件失败: $pkg"
               return 1
