@@ -15,11 +15,20 @@ Font="\033[0m"
 OK="${Green}[OK]${Font}"
 Error="${Red}[错误]${Font}"
 
+WRITE_TMP=""
+cleanup_write_tmp() {
+  if [ -n "$WRITE_TMP" ]; then
+    rm -f "$WRITE_TMP"
+  fi
+}
+trap cleanup_write_tmp EXIT
+
 write_with_diff() {
   local target=$1
   local mode=$2
   local temp
   temp=$(mktemp)
+  WRITE_TMP=$temp
   cat > "$temp"
 
   if [ -f "$target" ] && cmp -s "$target" "$temp"; then
@@ -34,6 +43,7 @@ write_with_diff() {
       install -m "$mode" "$temp" "$target"
   fi
   rm -f "$temp"
+  WRITE_TMP=""
 }
 
 ensure_motd_runtime() {
@@ -67,8 +77,8 @@ if [ -z "${DISTRIB_DESCRIPTION:-}" ] && [ -x /usr/bin/lsb_release ]; then
     DISTRIB_DESCRIPTION=$(/usr/bin/lsb_release -s -d 2>/dev/null || true)
 fi
 if [ -z "${DISTRIB_DESCRIPTION:-}" ] && [ -r /etc/os-release ]; then
-    . /etc/os-release
-    DISTRIB_DESCRIPTION=${PRETTY_NAME:-$(uname -s)}
+    # 在子 shell 中读取，避免 os-release 中的变量泄漏到本脚本
+    DISTRIB_DESCRIPTION=$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-}")
 fi
 DISTRIB_DESCRIPTION=${DISTRIB_DESCRIPTION:-$(uname -s)}
 
@@ -122,15 +132,15 @@ fi
 # 筛选真正终端的 who 输出
 who_term_filtered=$(who 2>/dev/null | awk '$2 ~ /^pts/ || $2 ~ /^tty/')
 
-total_login=$(echo "$who_term_filtered" | grep -c '^') || total_login=0
-unique_user=$(echo "$who_term_filtered" | awk '{print $1}' | sort -u | grep -c '^') || unique_user=0
-session_count=$(echo "$who_term_filtered" | awk '{
+total_login=$(printf '%s\n' "$who_term_filtered" | awk 'NF { n++ } END { print n + 0 }')
+unique_user=$(printf '%s\n' "$who_term_filtered" | awk 'NF { print $1 }' | sort -u | awk 'NF { n++ } END { print n + 0 }')
+session_count=$(printf '%s\n' "$who_term_filtered" | awk 'NF {
     ip="本地"
     for(i=1;i<=NF;i++){
         if($i ~ /^\(.+\)$/){ ip=$i; break }
     }
     print $1,$2,ip
-}' | sort -u | grep -c '^') || session_count=0
+}' | sort -u | awk 'NF { n++ } END { print n + 0 }')
 
 echo -e "==============================================================="
 echo -e "                   系统状态概览"
@@ -148,12 +158,13 @@ kernel_pattern=""
 if [[ "$running_kernel" == *-cloud-amd64 ]]; then
     kernel_flavor="Debian cloud"
     kernel_pattern='linux-image-*-cloud-amd64'
-elif [ "$dpkg_arch" = "amd64" ]; then
-    kernel_flavor="Debian"
-    kernel_pattern='linux-image-*-amd64'
-elif [ "$dpkg_arch" = "arm64" ]; then
-    kernel_flavor="Debian"
-    kernel_pattern='linux-image-*-arm64'
+else
+    case "$dpkg_arch" in
+        amd64|arm64)
+            kernel_flavor="Debian"
+            kernel_pattern="linux-image-*-$dpkg_arch"
+            ;;
+    esac
 fi
 
 if [ -n "$kernel_pattern" ]; then
@@ -219,7 +230,7 @@ print_egress_status 6 "IPv6 "
 # ---------- 2. 内存使用 (含 Swap) ----------
 print_mem_usage() {
     local type=$1
-    local total_kb avail_kb used_kb total_mb used_mb avail_mb percent color
+    local total_kb avail_kb used_kb total_mb used_mb avail_mb percent_float percent_int label color
 
     if [ "$type" = "RAM" ]; then
         total_kb=$(grep MemTotal /proc/meminfo | awk '{print $2}') || total_kb=""
@@ -264,30 +275,28 @@ print_mem_usage "SWAP"
 
 # ---------- 3. 磁盘使用 (排除虚拟/容器磁盘) ----------
 echo -e " > 磁盘使用情况:"
-df -h -x tmpfs -x devtmpfs -x overlay -x squashfs -x loop 2>/dev/null | tail -n +2 | while read line; do
-    # 自动解析最后一列为挂载点，倒数第二列为百分比
-    mount=$(echo "$line" | awk '{print $NF}')
-    pcent=$(echo "$line" | awk '{print $(NF-1)}')
-    size=$(echo "$line" | awk '{print $2}')
-    used=$(echo "$line" | awk '{print $3}')
-    avail=$(echo "$line" | awk '{print $4}')
-
+df -hP -x tmpfs -x devtmpfs -x overlay -x squashfs -x loop 2>/dev/null | tail -n +2 | while read -r _ size used avail pcent mount; do
+    # 使用 -P 固定列格式；挂载点放在最后，read 会把其中的空格保留在 mount 中
     pct_num=${pcent%\%}
-    if [ "$pct_num" -ge 90 ]; then disk_color=$RED
-    elif [ "$pct_num" -ge 70 ]; then disk_color=$YELLOW
-    else disk_color=$GREEN; fi
+    case "$pct_num" in
+        ''|*[!0-9]*) disk_color=$RESET ;;
+        *)
+            if [ "$pct_num" -ge 90 ]; then disk_color=$RED
+            elif [ "$pct_num" -ge 70 ]; then disk_color=$YELLOW
+            else disk_color=$GREEN; fi
+            ;;
+    esac
 
     printf "    %-12s %s / %s (%b%s%b)  可用: %s\n" "$mount" "$used" "$size" "$disk_color" "$pcent" "$RESET" "$avail"
 done
 
 # ---------- 4. 内网 IP ----------
-ip_list=$(hostname -I 2>/dev/null | awk '{
-    for(i=1;i<=NF;i++){
-        if($i ~ /^127\./) continue;
-        if($i ~ /^10\./ || $i ~ /^172\.(1[6-9]|2[0-9]|3[0-1])\./ || $i ~ /^192\.168\./) printf "%s ", $i;
-        if($i ~ /^fc00:/ || $i ~ /^fd00:/) printf "%s ", $i;
-    }
+ip_list=$(ip -o addr show scope global 2>/dev/null | awk '{
+    split($4, a, "/")
+    addr = a[1]
+    if (addr ~ /^10\./ || addr ~ /^172\.(1[6-9]|2[0-9]|3[0-1])\./ || addr ~ /^192\.168\./ || addr ~ /^f[cd][0-9a-f][0-9a-f]:/) printf "%s ", addr
 }') || ip_list=""
+ip_list=${ip_list% }
 echo -e " > 内网 IP: ${CYAN}${ip_list:-未获取到}${RESET}"
 
 # ---------- 5. 公网 IP (带缓存逻辑) ----------
@@ -312,29 +321,42 @@ get_pubip_from_net() {
 
     pubip=""
     [ -n "$ipv4" ] && pubip="$ipv4"
-    [ -n "$ipv6" ] && pubip="$pubip $ipv6"
-    [ -z "$pubip" ] && pubip="未获取到"
+    [ -n "$ipv6" ] && pubip="${pubip:+$pubip }$ipv6"
     echo "$pubip"
 }
 
 fetch_pubip() {
+    # 锁目录超过 2 分钟视为上次异常退出遗留的锁，予以清理
+    if [ -d "$PUBIP_LOCK" ] && [ -n "$(find "$PUBIP_LOCK" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
+        rmdir "$PUBIP_LOCK" 2>/dev/null || true
+    fi
     if ! mkdir "$PUBIP_LOCK" 2>/dev/null; then
         return 0
     fi
-    trap 'rmdir "$PUBIP_LOCK" 2>/dev/null || true' EXIT
+    # 后台子进程中 EXIT trap 不可靠，因此直接显式释放锁
+    fetch_pubip_locked || true
+    rmdir "$PUBIP_LOCK" 2>/dev/null || true
+}
 
+fetch_pubip_locked() {
     local pubip temp
     pubip=$(get_pubip_from_net)
-    temp=$(mktemp "$PUBIP_DIR/.pubip.XXXXXX") || return 0
-    printf '%s\n' "$pubip" > "$temp"
-    chmod 0644 "$temp"
-    mv -f "$temp" "$PUBIP_FILE"
 
-    temp=$(mktemp "$PUBIP_DIR/.pubip_time.XXXXXX") || return 0
-    date '+%Y-%m-%d %H:%M:%S' > "$temp"
-    chmod 0644 "$temp"
-    mv -f "$temp" "$PUBIP_TIME_FILE"
+    # 抓取失败时保留上一次的有效结果；若从未成功过，则显示“未获取到”
+    if [ -n "$pubip" ] || [ ! -f "$PUBIP_FILE" ]; then
+        [ -n "$pubip" ] || pubip="未获取到"
+        temp=$(mktemp "$PUBIP_DIR/.pubip.XXXXXX") || return 0
+        printf '%s\n' "$pubip" > "$temp"
+        chmod 0644 "$temp"
+        mv -f "$temp" "$PUBIP_FILE"
 
+        temp=$(mktemp "$PUBIP_DIR/.pubip_time.XXXXXX") || return 0
+        date '+%Y-%m-%d %H:%M:%S' > "$temp"
+        chmod 0644 "$temp"
+        mv -f "$temp" "$PUBIP_TIME_FILE"
+    fi
+
+    # 时间戳始终更新，失败时也能按 300 秒间隔重试，避免每次登录都重新抓取
     temp=$(mktemp "$PUBIP_DIR/.pubip_timestamp.XXXXXX") || return 0
     date +%s > "$temp"
     chmod 0644 "$temp"
@@ -344,8 +366,9 @@ fetch_pubip() {
 get_cached_pubip() { cat "$PUBIP_FILE" 2>/dev/null || echo "获取中..."; }
 get_cached_pubip_time() { cat "$PUBIP_TIME_FILE" 2>/dev/null || echo "未知时间"; }
 
+# 后台进程必须脱离 MOTD 的输出管道，否则 SSH 登录或 update-motd 会一直等待它结束
 if [ ! -f "$PUBIP_FILE" ]; then
-    fetch_pubip &
+    fetch_pubip </dev/null >/dev/null 2>&1 &
 else
     (
         now=$(date +%s)
@@ -355,7 +378,7 @@ else
         if [ "$delta" -ge 300 ]; then
             fetch_pubip
         fi
-    ) &
+    ) </dev/null >/dev/null 2>&1 &
 fi
 
 pubip=$(get_cached_pubip)
