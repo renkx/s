@@ -7,6 +7,26 @@ base=/etc/dnat
 [[ $EUID -eq 0 ]] || { echo "Error: 必须以 root 运行" >&2; exit 1; }
 mkdir -p "$base" || exit 1
 
+valid_ipv4() {
+    local a b c d part
+    [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS=. read -r a b c d <<< "$1"
+    for part in "$a" "$b" "$c" "$d"; do
+        ((10#$part <= 255)) || return 1
+    done
+}
+
+valid_host() {
+    local host=$1
+    if [[ $host == *:* ]]; then
+        [[ $host =~ ^[0-9a-fA-F:.]+$ ]] && getent hosts "$host" >/dev/null 2>&1
+    elif [[ $host =~ ^[0-9.]+$ ]]; then
+        valid_ipv4 "$host"
+    else
+        [[ ${#host} -le 253 && $host =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.?$ && $host != *..* ]]
+    fi
+}
+
 load_config_path() {
     local path=$base/conf path_file=$base/config-path
     if [[ -e $path_file || -L $path_file ]]; then
@@ -32,7 +52,7 @@ init_dependency() {
     if ((${#missing[@]})); then
         echo "缺少命令: ${missing[*]}，正在安装依赖..."
         command -v apt-get >/dev/null 2>&1 || { echo "请手动安装 dnsutils、iproute2、ipset、iptables 和 util-linux" >&2; return 1; }
-        apt-get update && apt-get install -y dnsutils iproute2 ipset iptables util-linux || return 1
+        DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y dnsutils iproute2 ipset iptables util-linux || return 1
         for command in "${missing[@]}"; do
             command -v "$command" >/dev/null 2>&1 || { echo "仍缺少命令: $command" >&2; return 1; }
         done
@@ -52,7 +72,7 @@ setupService() {
 
 base=/etc/dnat
 HEADER
-    declare -f load_config_path >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
+    declare -f valid_ipv4 valid_host load_config_path >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
     cat >> "$service_tmp" <<'SERVICE' || { rm -f "$service_tmp"; return 1; }
 exec 9>"$base/service.lock" || exit 1
 flock -n 9 || { echo "[ERROR] 另一个 dnat 服务正在运行" >&2; exit 1; }
@@ -61,26 +81,6 @@ log() { echo "[$(date '+%F %T')] $*" >&2; }
 
 valid_port() {
     [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535))
-}
-
-valid_ipv4() {
-    local a b c d part
-    [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
-    IFS=. read -r a b c d <<< "$1"
-    for part in "$a" "$b" "$c" "$d"; do
-        ((10#$part <= 255)) || return 1
-    done
-}
-
-valid_host() {
-    local host=$1
-    if [[ $host == *:* ]]; then
-        [[ $host =~ ^[0-9a-fA-F:.]+$ ]] && getent hosts "$host" >/dev/null 2>&1
-    elif [[ $host =~ ^[0-9.]+$ ]]; then
-        valid_ipv4 "$host"
-    else
-        [[ ${#host} -le 253 && $host =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.?$ && $host != *..* ]]
-    fi
 }
 
 # 输出通过校验的端口、目标和端口；格式错误时保留现有规则。
@@ -92,7 +92,8 @@ read_config() {
     fi
     : > "$work/config"
     while IFS= read -r line || [[ -n $line ]]; do
-        [[ -z $line || $line =~ ^[[:space:]]*# ]] && continue
+        line=${line//[[:space:]]/}
+        [[ -z $line || $line =~ ^# ]] && continue
         if [[ $line != *'>'* ]]; then
             log "[ERROR] 配置格式错误: $line"
             return 1
@@ -207,9 +208,6 @@ build_rules() {
     {
         echo '*filter'
         echo ':DNATCFG_FWD - [0:0]'
-        if ! "$cmd" -w -C FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null; then
-            echo '-A FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD'
-        fi
         printf '%s\n' "-A DNATCFG_FWD -m conntrack --ctstate DNAT --ctdir ORIGINAL -m set --match-set $active_set dst,dst -j ACCEPT"
         printf '%s\n' "-A DNATCFG_FWD -m conntrack --ctstate DNAT --ctdir REPLY -m set --match-set $active_set src,src -j ACCEPT"
         while read -r lport host address rport; do
@@ -337,6 +335,14 @@ save_cache() {
     done
 }
 
+# 跳转必须插入到 FORWARD 第 1 位，避免被前面的 DROP 规则挡住；restore 文件不支持 -I，所以单独处理。
+ensure_forward_jump() {
+    local cmd=$1
+    if ! "$cmd" -w -C FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null; then
+        "$cmd" -w -I FORWARD 1 -m comment --comment dnatcfg -j DNATCFG_FWD
+    fi
+}
+
 sync_family() {
     local family=$1 cmd save restore desired live old_digest old_live snapshot
     local active stage set_family set_live old_set
@@ -378,10 +384,11 @@ sync_family() {
         grep '^-A DNATCFG_FWD ' <<< "$snapshot" || true
         echo COMMIT
     } > "$work/rollback$family"
-    "$restore" -w --noflush < "$work/filter$family" || {
-        log "[ERROR] IPv$family FORWARD 更新失败"
+    if ! "$restore" -w --noflush < "$work/filter$family" || ! ensure_forward_jump "$cmd"; then
+        log "[ERROR] IPv$family FORWARD 更新失败，回滚 FORWARD 链"
+        "$restore" -w --noflush < "$work/rollback$family" || log "[CRITICAL] IPv$family FORWARD 回滚失败，请立即检查规则"
         return 1
-    }
+    fi
     if ! ipset swap "$stage" "$active"; then
         log "[ERROR] IPv$family ipset 切换失败，回滚 FORWARD 链"
         "$restore" -w --noflush < "$work/rollback$family" || log "[CRITICAL] IPv$family FORWARD 回滚失败，请立即检查规则"
@@ -394,7 +401,7 @@ sync_family() {
         return 1
     fi
     clear_legacy "$cmd" || { log "[ERROR] IPv$family 旧规则清理失败，将重试"; return 1; }
-    save_cache "$family" || return 1
+    save_cache "$family" || log "[WARN] IPv$family 缓存保存失败，下一轮将重试"
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
     set_live=$(set_fingerprint "$active") || { log "[ERROR] 无法读取 ipset $active"; return 1; }
     if [[ $family == 4 ]]; then
@@ -480,23 +487,13 @@ write_config() {
 }
 
 valid_input_host() {
-    local host=$1 a b c d part
+    local host=$1
     [[ $host == \[*\] ]] && host=${host:1:${#host}-2}
-    if [[ $host == *:* ]]; then
-        [[ $host =~ ^[0-9a-fA-F:.]+$ ]] && getent hosts "$host" >/dev/null 2>&1
-    elif [[ $host =~ ^[0-9.]+$ ]]; then
-        [[ $host =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
-        IFS=. read -r a b c d <<< "$host"
-        for part in "$a" "$b" "$c" "$d"; do
-            ((10#$part <= 255)) || return 1
-        done
-    else
-        [[ ${#host} -le 253 && $host =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.?$ && $host != *..* ]]
-    fi
+    valid_host "$host"
 }
 
 addDnat() {
-    local lport rport rhost
+    local lport rport rhost confirm
     load_config_path || return 1
     read -r -p "本地端口号: " lport
     read -r -p "远程端口号: " rport
@@ -509,6 +506,15 @@ addDnat() {
     fi
     lport=$((10#$lport))
     rport=$((10#$rport))
+    # 转发在 PREROUTING 生效，本机同端口的服务会被截走，因此需要检查。
+    if [[ $lport == 22 ]]; then
+        echo "不能转发 SSH 端口 22，否则会导致本机无法远程登录" >&2
+        return 1
+    fi
+    if ss -lntu 2>/dev/null | awk -v p=":$lport" '$5 ~ p"$" {found=1} END {exit !found}'; then
+        read -r -p "本机已有端口 $lport 在监听，转发会影响它，确认继续？[y/N]: " confirm
+        [[ $confirm == [yY] ]] || { echo "已取消"; return 1; }
+    fi
     write_config "$lport" "$lport>$rhost:$rport" || {
         echo "保存配置失败" >&2
         return 1

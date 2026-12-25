@@ -7,9 +7,12 @@ black="\033[0m"
 echo "正在卸载 dnat 转发服务..."
 
 # 1. 停止并禁用 Systemd 服务
-if ! systemctl stop dnat || ! systemctl disable dnat; then
-    echo "无法停止或禁用 dnat 服务，未清理规则。" >&2
-    exit 1
+# 单元不存在说明上次卸载已执行到这一步，跳过以便重复运行。
+if systemctl cat dnat.service >/dev/null 2>&1; then
+    if ! systemctl stop dnat || ! systemctl disable dnat; then
+        echo "无法停止或禁用 dnat 服务，未清理规则。" >&2
+        exit 1
+    fi
 fi
 rm -f /lib/systemd/system/dnat.service || exit 1
 systemctl daemon-reload || { echo "systemd 重新加载失败" >&2; exit 1; }
