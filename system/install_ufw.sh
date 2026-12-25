@@ -9,7 +9,9 @@ echo_info() { echo -e "\033[34m[INFO]\033[0m $1"; }
 echo_ok() { echo -e "\033[32m[OK]\033[0m $1"; }
 echo_warn() { echo -e "\033[33m[WARN]\033[0m $1"; }
 # 检查紧邻的上一条命令状态；调用时应紧跟在需要检查的命令之后。
-judge() { if [ $? -eq 0 ]; then echo_ok "$1 成功"; else echo "[ERROR] $1 失败"; exit 1; fi }
+# apt 等安装命令的输出写入此日志，失败时便于排查。
+LOG_FILE=/var/log/ufw-install.log
+judge() { if [ $? -eq 0 ]; then echo_ok "$1 成功"; else echo "[ERROR] $1 失败，详见 $LOG_FILE"; exit 1; fi }
 
 # 等待常见 APT/DPKG 锁释放；不主动终止占锁进程，超时可用环境变量调整。
 wait_for_apt_lock() {
@@ -88,8 +90,18 @@ get_current_ssh_ports() {
     if (address ~ /^[0-9]+$/) print address
   }' <<< "$listeners" | sort -un | paste -sd, -)
 
+  # SSH 采用 socket 激活时，监听进程是 systemd 而非 sshd，此时从 socket 单元读取端口。
   if [ -z "$ports" ]; then
-    echo "[ERROR] 未检测到 sshd 的 TCP 监听端口，拒绝继续配置防火墙" >&2
+    local unit
+    for unit in ssh.socket sshd.socket; do
+      systemctl is-active --quiet "$unit" 2>/dev/null || continue
+      ports=$(systemctl show -p Listen --value "$unit" 2>/dev/null | grep -oE ':[0-9]+ \(Stream\)' | grep -oE '[0-9]+' | sort -un | paste -sd, -) || ports=""
+      [ -n "$ports" ] && break
+    done
+  fi
+
+  if [ -z "$ports" ]; then
+    echo "[ERROR] 未检测到 SSH 的 TCP 监听端口（sshd 或 ssh.socket），拒绝继续配置防火墙" >&2
     return 1
   fi
 
@@ -230,47 +242,17 @@ install_port_monitor() {
   PORT_SERVICE_CHANGED=0
   PORT_TIMER_CHANGED=0
 
-  write_with_diff /usr/local/sbin/ufw-port-sync.sh 0755 PORT_HELPER_CHANGED <<'EOF'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-
-# 此函数随独立 helper 一起安装，因此不能依赖主安装脚本中的函数定义。
-get_current_ssh_ports() {
-  local listeners ports
-
-  if ! command -v ss >/dev/null 2>&1; then
-    echo "[ERROR] 找不到 ss 命令，无法确认 SSH 监听端口" >&2
-    return 1
-  fi
-
-  if ! listeners=$(ss -H -ltnp 2>/dev/null); then
-    echo "[ERROR] 读取监听端口失败，无法确认 SSH 监听端口" >&2
-    return 1
-  fi
-
-  # ss 的本地地址在第 4 列；提取 sshd 进程的端口并去重，输出逗号分隔列表。
-  ports=$(awk '$0 ~ /sshd/ {
-    address = $4
-    sub(/^.*:/, "", address)
-    if (address ~ /^[0-9]+$/) print address
-  }' <<< "$listeners" | sort -un | paste -sd, -)
-
-  if [ -z "$ports" ]; then
-    echo "[ERROR] 未检测到 sshd 的 TCP 监听端口，拒绝继续同步 UFW 规则" >&2
-    return 1
-  fi
-
-  printf '%s\n' "$ports"
-}
+  write_with_diff /usr/local/sbin/ufw-port-sync.sh 0755 PORT_HELPER_CHANGED < <(
+  {
+    printf '#!/usr/bin/env bash\nset -Eeuo pipefail\n\n'
+    # 与主脚本共用同一份 SSH 端口检测函数，避免两处逻辑不一致。
+    declare -f get_current_ssh_ports
+    cat <<'EOF'
+# 加锁，避免定时器与手动同步同时修改 UFW 规则。
+exec 9>/run/ufw-port-sync.lock
+flock -w 60 9 || { echo "[ERROR] 等待 UFW 同步锁超时" >&2; exit 1; }
 
 ssh_ports=$(get_current_ssh_ports)
-
-# 若 UFW 尚未启用，在规则添加完成后启用，避免先启用再补 SSH 放行规则。
-ensure_ufw_enabled() {
-  if ! ufw status 2>/dev/null | grep -q '^Status: active'; then
-      printf 'y\n' | ufw enable >/dev/null
-  fi
-}
 
 # 合并 SSH 端口与其他监听端口（过滤 127.0.0.1 和 ::1），排序去重后用于和现有规则比较。
 desired_ports=$( {
@@ -329,12 +311,29 @@ stale_managed_ports=$(comm -23 \
   <(printf '%s\n' "$current_managed_ports") \
   <(printf '%s\n' "$desired_ports")) || stale_managed_ports=""
 
-  # 无规则差异时避免重复修改规则，但仍确保 UFW 处于启用状态。
+# 无规则差异时直接退出，避免定时器每次都重复修改规则。
 if [ -z "$missing_ports" ] && [ -z "$stale_managed_ports" ]; then
-  echo "[INFO] UFW 自动端口规则未变化"
-  ensure_ufw_enabled
   exit 0
 fi
+
+# 先添加缺失规则，再删除过期规则：若添加失败，已有的 SSH 放行规则不会被提前删除。
+# SSH 监听端口使用专门注释标记，其余监听端口使用通用标记，便于后续识别和清理。
+while read -r rule; do
+  [ -n "$rule" ] || continue
+  proto=${rule##*/}
+  port=${rule%/*}
+  if [ "$proto" = "tcp" ] && [[ ",$ssh_ports," == *,"$port",* ]]; then
+      if ! ufw allow "$rule" comment "SSH (Auto-sync)" >/dev/null; then
+          echo "[ERROR] 添加 UFW 自动规则失败: $rule" >&2
+          exit 1
+      fi
+  else
+      if ! ufw allow "$rule" comment "Auto-sync $proto" >/dev/null; then
+          echo "[ERROR] 添加 UFW 自动规则失败: $rule" >&2
+          exit 1
+      fi
+  fi
+done <<< "$missing_ports"
 
 managed_numbers=$(
   ufw status numbered 2>/dev/null |
@@ -379,27 +378,10 @@ while read -r number; do
   fi
 done <<< "$managed_numbers"
 
-# SSH 监听端口使用专门注释标记，其余监听端口使用通用标记，便于后续识别和清理。
-while read -r rule; do
-  [ -n "$rule" ] || continue
-  proto=${rule##*/}
-  port=${rule%/*}
-  if [ "$proto" = "tcp" ] && [[ ",$ssh_ports," == *,"$port",* ]]; then
-      if ! ufw allow "$rule" comment "SSH (Auto-sync)" >/dev/null; then
-          echo "[ERROR] 添加 UFW 自动规则失败: $rule" >&2
-          exit 1
-      fi
-  else
-      if ! ufw allow "$rule" comment "Auto-sync $proto" >/dev/null; then
-          echo "[ERROR] 添加 UFW 自动规则失败: $rule" >&2
-          exit 1
-      fi
-  fi
-done <<< "$missing_ports"
-
-ensure_ufw_enabled
 echo "[OK] UFW 自动端口规则已同步"
 EOF
+  }
+  )
 
   write_with_diff /etc/systemd/system/ufw-port-sync.service 0644 PORT_SERVICE_CHANGED <<'EOF'
 [Unit]
@@ -455,10 +437,17 @@ sync_all() {
   # --- 环境清理 (幂等性保障) ---
   # 如果检测到旧的 iptables-persistent/netfilter-persistent，则彻底卸载清理，避免干扰 UFW
   # 必须清理 netfilter-persistent，否则重启后旧规则可能覆盖 UFW 规则
-  if dpkg -l | grep -Eq '^(ii|rc)[[:space:]]+(iptables-persistent|netfilter-persistent)[[:space:]]'; then
-    echo_info "检测到旧的防火墙工具，正在卸载并迁移至 UFW..."
-    export DEBIAN_FRONTEND=noninteractive
-    apt_run apt purge iptables-persistent netfilter-persistent -y >/dev/null 2>&1
+  local old_pkgs
+  for p in iptables-persistent netfilter-persistent; do
+    status=$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null) || status=""
+    case "$status" in
+      "install ok installed"|"deinstall ok config-files") old_pkgs+="$p " ;;
+    esac
+  done
+  if [ -n "$old_pkgs" ]; then
+    echo_info "检测到旧的防火墙工具 ($old_pkgs), 正在卸载并迁移至 UFW..."
+    apt_run apt purge -y iptables-persistent netfilter-persistent >>"$LOG_FILE" 2>&1
+    judge "旧防火墙工具卸载"
     rm -f /etc/iptables/rules.v4 /etc/iptables/rules.v6
   fi
 
@@ -468,27 +457,39 @@ sync_all() {
   local deps=(ufw fail2ban ipset python3-pyinotify)
   local missing=()
   for pkg in "${deps[@]}"; do
-    if ! dpkg -l | grep -q "ii  $pkg "; then missing+=("$pkg"); fi
+    if [ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" != "install ok installed" ]; then missing+=("$pkg"); fi
   done
 
   if [ ${#missing[@]} -gt 0 ]; then
     echo_info "正在安装缺失组件: ${missing[*]}..."
-    apt_run apt update >/dev/null 2>&1 && apt_run apt install -y "${missing[@]}" >/dev/null 2>&1
+    apt_run apt update >>"$LOG_FILE" 2>&1 && apt_run apt install -y "${missing[@]}" >>"$LOG_FILE" 2>&1
     judge "核心组件安装"
   fi
 
   # 不执行 reset，避免重复运行时清空自定义规则或中断现有连接
-  echo_info "正在应用 UFW 默认策略..."
-  ufw --force default deny incoming > /dev/null
-  ufw --force default allow outgoing > /dev/null
+  # UFW 未开启 IPv6 时不会过滤 IPv6 流量，这里自动开启
+  if grep -q '^IPV6=no' /etc/default/ufw; then
+      echo_info "开启 UFW IPv6 支持..."
+      sed -i 's/^IPV6=no/IPV6=yes/' /etc/default/ufw
+  fi
 
   install_port_monitor
 
+  # 先同步端口放行规则，再应用默认策略并启用，避免新连接在放行规则生效前被拒绝。
   echo_info "正在同步当前监听端口..."
   if ! /usr/local/sbin/ufw-port-sync.sh; then
       echo_warn "UFW 监听端口同步失败，请检查: journalctl -u ufw-port-sync.service"
       return 1
   fi
+
+  echo_info "正在应用 UFW 默认策略并启用..."
+  ufw --force default deny incoming > /dev/null
+  ufw --force default allow outgoing > /dev/null
+  # 本机需要转发（IP_FORWARD_ENABLED=1），放行 routed 流量
+  ufw --force default allow routed > /dev/null
+  ufw --force enable > /dev/null
+  # 重新加载以应用可能变更的 IPv6 设置
+  ufw reload > /dev/null
 
   echo_info "正在同步 Fail2ban 配置..."
 
@@ -503,7 +504,7 @@ sync_all() {
 
   # 幂等修复本机 Hostname 解析，防止 Fail2ban 启动时报“无法解析主机”。
   hn=$(hostname)
-  if ! grep -q "127.0.0.1.*$hn" /etc/hosts; then
+  if ! awk -v h="$hn" '$1 == "127.0.0.1" { for (i = 2; i <= NF; i++) if ($i == h) found = 1 } END { exit !found }' /etc/hosts; then
       echo_info "修复 Hostname 解析 ..."
       echo "127.0.0.1    $hn" >> /etc/hosts
   fi
@@ -534,15 +535,13 @@ sync_all() {
   # --- Fail2ban jail 配置 ---
   # allowipv6=auto 配合全局 banaction，确保所有同步开启的端口都受 ipset 高性能保护
   write_with_diff /etc/fail2ban/jail.d/00-default.local 0644 FAIL2BAN_CHANGED <<EOF
-[Definition]
+[DEFAULT]
 # 开启对 IPv6 地址的自动检测和封禁支持
 allowipv6 = auto
-
-[DEFAULT]
 # auto 会按顺序尝试 pyinotify 和 polling 来处理日志文件
 # pyinotify 更好，是一个 Python 库，需要安装
 backend = auto
-# 全局默认动作：使用 ipset 进行精准端口拦截 (不限端口则使用 iptables-ipset-proto6-allports)
+# 全局默认动作：使用 ipset 进行精准端口拦截 (不限端口可用 iptables-ipset[type=allports])
 banaction = iptables-ipset-proto6[blocktype=DROP]
 # 白名单 IP，避免封禁本地或局域网段
 ignoreip = 127.0.0.1/8 ::1 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12
@@ -565,8 +564,7 @@ maxretry = 2
 enabled = true
 # 1. 显式拆分 Action，确保同时封锁 TCP 和 UDP (HTTP/3)
 # 2. 使用数字端口 80,443 避免服务名解析失败
-action = iptables-ipset-proto6[name=nginx-stream-nine, protocol=tcp, port="80,443", actname=nginx-stream-nine-tcp-t, blocktype=DROP]
-         iptables-ipset-proto6[name=nginx-stream-nine, protocol=udp, port="80,443", actname=nginx-stream-nine-udp-t, blocktype=DROP]
+action = iptables-ipset[name=nginx-stream-nine-tcp, type=allports, protocol="tcp,udp", blocktype=DROP]
 filter = nginx-stream-nine-tcp
 logpath = $nginx_stream_error_log
 backend = pyinotify
@@ -579,22 +577,20 @@ maxretry = 10
 enabled = true
 # 1. 显式拆分 Action，确保同时封锁 TCP 和 UDP (HTTP/3)
 # 2. 使用数字端口 80,443 避免服务名解析失败
-action = iptables-ipset-proto6[name=nginx-stream-nine, protocol=tcp, port="80,443", actname=nginx-stream-nine-tcp-u, blocktype=DROP]
-         iptables-ipset-proto6[name=nginx-stream-nine, protocol=udp, port="80,443", actname=nginx-stream-nine-udp-u, blocktype=DROP]
+action = iptables-ipset[name=nginx-stream-nine-udp, type=allports, protocol="tcp,udp", blocktype=DROP]
 filter = nginx-stream-nine-udp
 logpath = $nginx_stream_error_log
 backend = pyinotify
 bantime = 1h
 findtime = 10m
-maxretry = 100
+maxretry = 10
 
 # 针对 HTTP 层陷阱（444）
 [nginx-444]
 enabled = true
 # 1. 显式拆分 Action，确保同时封锁 TCP 和 UDP (HTTP/3)
 # 2. 使用数字端口 80,443 避免服务名解析失败
-action = iptables-ipset-proto6[name=nginx-444, protocol=tcp, port="80,443", actname=nginx-444-tcp, blocktype=DROP]
-         iptables-ipset-proto6[name=nginx-444, protocol=udp, port="80,443", actname=nginx-444-udp, blocktype=DROP]
+action = iptables-ipset[name=nginx-444, type=allports, protocol="tcp,udp", blocktype=DROP]
 filter = nginx-http-444
 logpath = $nginx_http_access_log
 backend = pyinotify
@@ -607,8 +603,7 @@ maxretry = 2
 enabled = true
 # 1. 显式拆分 Action，确保同时封锁 TCP 和 UDP (HTTP/3)
 # 2. 使用数字端口 80,443 避免服务名解析失败
-action = iptables-ipset-proto6[name=nginx-bad-request, protocol=tcp, port="80,443", actname=nginx-bad-request-tcp, blocktype=DROP]
-         iptables-ipset-proto6[name=nginx-bad-request, protocol=udp, port="80,443", actname=nginx-bad-request-udp, blocktype=DROP]
+action = iptables-ipset[name=nginx-bad-request, type=allports, protocol="tcp,udp", blocktype=DROP]
 filter = nginx-http-bad-request
 logpath = $nginx_http_access_log
 backend = pyinotify
@@ -620,8 +615,7 @@ maxretry = 5
 enabled = true
 # 1. 显式拆分 Action，确保同时封锁 TCP 和 UDP (HTTP/3)
 # 2. 使用数字端口 80,443 避免服务名解析失败
-action = iptables-ipset-proto6[name=nginx-cc, protocol=tcp, port="80,443", actname=nginx-cc-tcp, blocktype=DROP]
-         iptables-ipset-proto6[name=nginx-cc, protocol=udp, port="80,443", actname=nginx-cc-udp, blocktype=DROP]
+action = iptables-ipset[name=nginx-cc, type=allports, protocol="tcp,udp", blocktype=DROP]
 filter = nginx-http-cc
 logpath = $nginx_http_access_log
 backend = pyinotify
@@ -631,24 +625,6 @@ bantime = 2h
 findtime = 10m
 # 允许 1000 次请求 (排除掉图片 js 后，1000 次足以应对绝大多数高频)
 maxretry = 1000
-EOF
-
-  # recidive 累犯封禁配置目前刻意禁用：以下内容只输出到 /dev/null，不会写入配置或生效。
-  # 若要启用，应将其写入独立 jail 文件，并先验证 action 与协议设置。
-  cat <<EOF >/dev/null
-[recidive]
-enabled = true
-logpath = /var/log/fail2ban.log
-filter = recidive
-# 既然是惯犯，直接封锁所有端口，不给任何试探机会，所以用的 allports
-banaction = iptables-ipset-proto6-allports
-# 默认只有tcp，这块需要封禁全协议，把udp也阻挡了
-protocol = all
-# 封禁时长：365天
-bantime  = 365d
-# 检测窗口：7天内达到 maxretry 次则执行封禁
-findtime  = 7d
-maxretry = 2
 EOF
 
   # 仅在 Fail2ban 配置文件发生变化时重启服务，避免无意义的中断。
@@ -667,8 +643,4 @@ EOF
 }
 
 # --- 执行入口 ---
-case "${1:-}" in
-  *)
-    sync_all
-    ;;
-esac
+sync_all

@@ -1,14 +1,11 @@
 #!/bin/bash
-# shellcheck disable=SC2329
+# shellcheck disable=SC2329  # 步骤函数通过 run_required_step 间接调用，shellcheck 无法追踪
 set -Eeuo pipefail
 
 PATH="/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:${HOME}/bin"
 export PATH
-
-cd "$(
-    cd "$(dirname "$0")" || exit
-    pwd
-)" || exit
+export DEBIAN_FRONTEND=noninteractive
+INS="${INS:-apt-get}"
 
 #fonts color
 Green="\033[32m"
@@ -60,10 +57,12 @@ wait_for_apt_lock() {
   done
 }
 
+# 第一个参数为 apt-get；保留已有配置文件，避免升级时卡在配置文件询问
 apt_run() {
   wait_for_apt_lock || return 1
-  export DEBIAN_FRONTEND=noninteractive
-  "$@"
+  local apt_bin=$1
+  shift
+  "$apt_bin" -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
 }
 
 write_with_diff() {
@@ -83,7 +82,11 @@ write_with_diff() {
       else
           echo_info "新建配置文件: $target"
       fi
-      install -m "$mode" "$temp" "$target"
+      if ! install -m "$mode" "$temp" "$target"; then
+          rm -f "$temp"
+          echo_error "写入 $target 失败"
+          return 1
+      fi
       printf -v "$changed_var" 1
   fi
   rm -f "$temp"
@@ -153,6 +156,7 @@ check_network_env() {
     else
       ENV_TIP="🚫 网络连接异常"
       IsGlobal=0
+      echo_error "网络探测失败（Google 与百度均不可达），将按国内源配置；如不符合实际请设置 RENKX_NTP_MODE"
     fi
   fi
 
@@ -161,9 +165,9 @@ check_network_env() {
 }
 
 check_system() {
-  if [[ "${ID}" == "debian" ]] && dpkg --compare-versions "${VERSION_ID}" ge "8"; then
+  # 仅支持 Debian 12 / 13，与下方依赖包的版本分支保持一致
+  if [[ "${ID}" == "debian" ]] && [[ "${VERSION_ID}" == "12" || "${VERSION_ID}" == "13" ]]; then
     echo_ok "当前系统为 Debian ${VERSION_ID} ${VERSION}"
-    INS="apt-get"
     if apt_run "$INS" update; then
       echo_ok "更新软件包索引完成"
     else
@@ -186,6 +190,14 @@ is_root() {
 }
 
 chrony_install() {
+  # 网络探测依赖 curl，需先确保其已安装
+  if ! command -v curl >/dev/null 2>&1; then
+      if ! apt_run "$INS" install -y curl; then
+          echo_error "安装 curl 失败，无法探测网络环境"
+          return 1
+      fi
+  fi
+
   # 检查并安装 chrony
   if ! command -v chronyd &>/dev/null && ! command -v chrony &>/dev/null; then
       if ! apt_run "${INS}" -y install chrony; then
@@ -243,7 +255,6 @@ EOF
   fi
 
   if [ "$CHRONY_CHANGED" -eq 1 ]; then
-      systemctl stop "$service_name" >/dev/null 2>&1 || true
       if ! systemctl restart "$service_name"; then
           echo_error "配置已变化，但重新启动 $service_name 失败"
           return 1
@@ -274,8 +285,8 @@ EOF
       return 1
   fi
 
-  chronyc burst 4/4 >/dev/null 2>&1
-  chronyc makestep >/dev/null 2>&1
+  chronyc burst 4/4 >/dev/null 2>&1 || true
+  chronyc makestep >/dev/null 2>&1 || true
 
   echo_ok "等待 Chrony 同步时间中 ..."
   local max_wait="${RENKX_CHRONY_WAIT:-60}"
@@ -284,7 +295,7 @@ EOF
   local tracking_info ref_id offset is_sync
 
   while true; do
-    tracking_info=$(chronyc tracking 2>/dev/null)
+    tracking_info=$(chronyc tracking 2>/dev/null || true)
     ref_id=$(echo "$tracking_info" | awk -F': ' '/Reference ID/ {print $2}' | awk '{print $1}')
 
     if [[ -n "$ref_id" && "$ref_id" != "0.0.0.0" ]]; then
@@ -303,7 +314,7 @@ EOF
     elapsed=$((elapsed + interval))
     if [[ $elapsed -ge $max_wait ]]; then
         if [[ -n "$ref_id" && "$ref_id" != "0.0.0.0" ]]; then
-            echo_ok "达到等待上限，但检测到已连接源 $ref_id，强制通过。"
+            echo_error "达到等待上限，已连接源 $ref_id，但偏差仍为 ${offset:-未知} 秒，请稍后执行 chronyc tracking 复查"
             break
         fi
         echo_error "时间同步握手超时。建议检查机器 UDP 123 端口出站权限。"
@@ -312,7 +323,7 @@ EOF
   done
 
   chronyc sources -v || true
-  chronyc tracking -v
+  chronyc tracking -v || true
   date
   echo_ok "查看最终系统时间完成"
 }
@@ -323,16 +334,27 @@ update_unattended_upgrades() {
   local file_99="/etc/apt/apt.conf.d/99-renkx-unattended-upgrades"
   local timer_conf_dir="/etc/systemd/system/apt-daily-upgrade.timer.d"
   local timer_conf_file="$timer_conf_dir/override.conf"
+  local upgrade_time="${RENKX_UPGRADE_TIME:-02:00}"
+  local upgrade_delay="${RENKX_UPGRADE_DELAY:-0}"
+  local unattended_days="${RENKX_UNATTENDED_DAYS:-3}"
 
-  export DEBIAN_FRONTEND=noninteractive
-  if ! apt_run "${INS:-apt-get}" install -y unattended-upgrades; then
+  if [[ ! "$upgrade_time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+    echo_error "RENKX_UPGRADE_TIME 格式无效，应为 HH:MM"
+    return 1
+  fi
+  if [[ ! "$upgrade_delay" =~ ^[0-9]+$ ]] || [[ ! "$unattended_days" =~ ^[0-9]+$ ]]; then
+    echo_error "RENKX_UPGRADE_DELAY 与 RENKX_UNATTENDED_DAYS 必须为非负整数"
+    return 1
+  fi
+
+  if ! apt_run "$INS" install -y unattended-upgrades; then
     echo_error "安装 unattended-upgrades 失败"
     return 1
   fi
 
   write_with_diff "$file_20" 0644 AUTO_UPGRADE_CHANGED <<EOF
 APT::Periodic::Update-Package-Lists "1";
-APT::Periodic::Unattended-Upgrade "3";
+APT::Periodic::Unattended-Upgrade "$unattended_days";
 APT::Periodic::AutocleanInterval "1";
 APT::Periodic::CleanInterval "1";
 EOF
@@ -357,8 +379,8 @@ EOF
   write_with_diff "$timer_conf_file" 0644 TIMER_CHANGED <<EOF
 [Timer]
 OnCalendar=
-OnCalendar=${RENKX_UPGRADE_TIME:-02:00}
-RandomizedDelaySec=${RENKX_UPGRADE_DELAY:-0}
+OnCalendar=$upgrade_time
+RandomizedDelaySec=$upgrade_delay
 EOF
 
   if ! systemctl daemon-reload ||
@@ -404,23 +426,28 @@ dependency_install() {
     return 1
   fi
 
+  local optional_packages=() package
   for package in htop iftop btop gdu; do
     if apt-cache show "$package" >/dev/null 2>&1; then
-      if apt_run "${INS}" install -y "$package"; then
-        echo_ok "安装可选工具 $package 完成"
-      else
-        echo_error "安装可选工具 $package 失败，已跳过"
-      fi
+      optional_packages+=("$package")
     else
       echo_error "可选工具 $package 在当前软件源中不可用，已跳过"
     fi
   done
 
-  if touch /var/spool/cron/crontabs/root && chmod 600 /var/spool/cron/crontabs/root; then
-    echo_ok "创建 crontab 文件完成"
-  else
-    echo_error "创建 crontab 文件失败"
-    return 1
+  if [ "${#optional_packages[@]}" -gt 0 ]; then
+    if apt_run "${INS}" install -y "${optional_packages[@]}"; then
+      echo_ok "安装可选工具 ${optional_packages[*]} 完成"
+    else
+      echo_error "批量安装可选工具失败，逐个重试"
+      for package in "${optional_packages[@]}"; do
+        if apt_run "${INS}" install -y "$package"; then
+          echo_ok "安装可选工具 $package 完成"
+        else
+          echo_error "安装可选工具 $package 失败，已跳过"
+        fi
+      done
+    fi
   fi
 
   if systemctl enable --now cron; then
@@ -456,8 +483,12 @@ EOF
     return 1
   fi
 
+fi
+
+# 权限单独检查：即使 rc.local 已存在也要保证可执行
+if [[ ! -x /etc/rc.local ]]; then
   if chmod +x /etc/rc.local; then
-    echo_ok "创建并设置 /etc/rc.local 可执行权限完成"
+    echo_ok "设置 /etc/rc.local 可执行权限完成"
   else
     echo_error "设置 /etc/rc.local 可执行权限失败"
     return 1
@@ -470,9 +501,7 @@ if ! systemctl enable --now rc-local >/dev/null 2>&1; then
 fi
 echo_ok "rc-local 设置开机启动完成"
 
-##### /etc/resolv.conf 不能修改，以下是处理逻辑：#####
-# dhclient 这个是debian13之前使用的，13之后就没了
-# 以下设置可以不用设置了，统一使用 chattr +i /etc/resolv.conf 加锁的形式，禁止更改
+##### /etc/resolv.conf 防覆盖（仅 dhclient 环境需要；Debian 13 默认不使用 dhclient，此处自动跳过）#####
 if ! command -v dhclient >/dev/null 2>&1; then
   echo "dhclient 未安装，跳过 resolv.conf hook"
 else
@@ -501,36 +530,33 @@ fi
 
 }
 
+# 步骤直接调用（不放在 if/|| 中），使 set -e 生效；任何未处理的失败都会触发 ERR 陷阱并以 1 退出
+on_error() {
+  echo_error "执行失败 (退出码: $1, 行: $2): $3"
+  echo_error "基础环境初始化失败，统一退出码: 1"
+  exit 1
+}
+trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
+
 run_required_step() {
   local description=$1
   shift
 
   echo_info "正在执行: $description"
-  if "$@"; then
-    echo_ok "$description 完成"
-    return 0
-  else
-    local status=$?
-    echo_error "$description 失败 (退出码: $status)"
-    return 1
-  fi
+  "$@"
+  echo_ok "$description 完成"
 }
 
 install_base() {
-  run_required_step "检查 root 用户" is_root || return 1
-  run_required_step "检查并更新系统" check_system || return 1
-  run_required_step "配置 Chrony 时间同步" chrony_install || return 1
-  run_required_step "安装基础依赖" dependency_install || return 1
-  run_required_step "配置自动安全更新" update_unattended_upgrades || return 1
-  run_required_step "配置 rc.local 和 DHCP DNS 策略" rc_local_enable || return 1
+  run_required_step "检查 root 用户" is_root
+  run_required_step "检查并更新系统" check_system
+  run_required_step "配置 Chrony 时间同步" chrony_install
+  run_required_step "安装基础依赖" dependency_install
+  run_required_step "配置自动安全更新" update_unattended_upgrades
+  run_required_step "配置 rc.local 和 DHCP DNS 策略" rc_local_enable
 
   echo_ok "基础环境初始化全部完成"
-  return 0
 }
 
-if install_base; then
-  exit 0
-else
-  echo_error "基础环境初始化失败，统一退出码: 1"
-  exit 1
-fi
+install_base
+exit 0
