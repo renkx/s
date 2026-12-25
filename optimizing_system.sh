@@ -8,6 +8,9 @@
 # 2. 优化 nf_conntrack 哈希表性能，解决 Softirq 瓶颈
 # 3. 突破 Systemd 与文件句柄限制，支持百万级并发
 # 4. 自动配置持久化，确保重启不还原
+#
+# 可选环境变量：
+#   LOAD_CONNTRACK=auto|0|1  默认 auto：仅在检测到 Docker 或防火墙规则时加载 nf_conntrack
 # ==============================================================================
 
 set -euo pipefail
@@ -56,6 +59,8 @@ sanitize_apt_sources() {
     [[ -f "$file" ]] || continue
     if grep -qiE 'ftp\.sjtu\.edu\.cn|mirror\.sjtu\.edu\.cn|mirrors\.sjtu\.edu\.cn' "$file"; then
       echo_info "检测到失效的上海交大 APT 源，正在替换为 USTC 镜像..."
+      # 备份放在 .bak 后缀下，APT 只读取 .list/.sources，不会重复加载
+      cp -a "$file" "$file.bak.$(date +%Y%m%d%H%M%S)"
       sed -i \
         -e 's#https\?://ftp\.sjtu\.edu\.cn/debian#https://mirrors.ustc.edu.cn/debian#g' \
         -e 's#https\?://mirror\.sjtu\.edu\.cn/debian#https://mirrors.ustc.edu.cn/debian#g' \
@@ -86,6 +91,18 @@ write_with_diff() {
       printf -v "$changed_var" 1
   fi
   rm -f "$temp"
+}
+
+# 是否需要加载 nf_conntrack：有 Docker 或已有防火墙规则时才有意义；LOAD_CONNTRACK=0/1 可强制指定
+conntrack_needed() {
+    case "${LOAD_CONNTRACK:-auto}" in
+        1) return 0 ;;
+        0) return 1 ;;
+    esac
+    command -v docker >/dev/null 2>&1 && return 0
+    [ -n "$(nft list ruleset 2>/dev/null)" ] && return 0
+    iptables-save 2>/dev/null | grep -q '^-A ' && return 0
+    return 1
 }
 
 # 增加 99 权重，确保配置优先级最高
@@ -123,18 +140,18 @@ if [ "$MEM_MB" -le 600 ]; then
     # 针对 512MB 左右的小内存大带宽 VPS 优化
     echo_info "检测到内存为 ${MEM_MB}MB，采用 [小内存-高带宽] 保守策略..."
     CONNTRACK_MAX="262144"
-    TARGET_HASHSIZE="32768"
+    TARGET_HASHSIZE="65536"
     VM_SWAPPINESS="10"        # 统一策略：优先保留物理内存，仅在必要时使用 swap
     VM_DIRTY_RATIO="10"       # 减少脏数据堆积，防止小内存写磁盘时卡死
     VM_DIRTY_BACKGROUND_RATIO="5"
-    TCP_BUFFER_MAX="33554432" # 32MB：兼顾高 RTT 和小内存，实际占用由内核自动调节
+    TCP_BUFFER_MAX="16777216" # 16MB：小内存机器更保守，单连接在 200ms RTT 下仍可约 670Mbps
     VM_MIN_FREE="16384"       # 预留 16MB 紧急内存
 elif [ "$MEM_MB" -le 2048 ]; then
     # 标准级 VPS (512MB - 2GB) - 通用模式
     # 策略：性能与稳定平衡，使用 64MB 缓冲上限
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [标准性能型] 策略..."
     CONNTRACK_MAX="524288"
-    TARGET_HASHSIZE="65536"
+    TARGET_HASHSIZE="131072"
     VM_SWAPPINESS="10"
     VM_DIRTY_RATIO="15"
     VM_DIRTY_BACKGROUND_RATIO="10"
@@ -145,7 +162,7 @@ else
     # 策略：释放性能，尽量多用物理内存
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [极致性能型] 策略..."
     CONNTRACK_MAX="1048576"
-    TARGET_HASHSIZE="131072"
+    TARGET_HASHSIZE="262144"
     VM_SWAPPINESS="10"        # 所有内存档位统一策略：尽量不用 swap
     VM_DIRTY_RATIO="20"       # 允许更多内存作为磁盘缓存
     VM_DIRTY_BACKGROUND_RATIO="10"
@@ -153,13 +170,25 @@ else
     VM_MIN_FREE="65536"       # 预留 64MB
 fi
 
+# conntrack 超时（主 sysctl 文件与 udev 重应用脚本共用）
+NF_TIMEOUT_ESTABLISHED=3600
+NF_TIMEOUT_CLOSE_WAIT=60
+NF_TIMEOUT_FIN_WAIT=120
+NF_TIMEOUT_TIME_WAIT=120
+
 # --- 核心优化逻辑 ---
 optimizing_system() {
   echo_info "正在开始系统环境检查与组件安装..."
+  # 所有 *_CHANGED 变量需预先初始化，避免未变更时 set -u 报错
+  SYSCTL_CHANGED=0
   UDEV_CHANGED=0
+  MODPROBE_CHANGED=0
+  NETFILTER_SCRIPT_CHANGED=0
   NETWORK_SCRIPT_CHANGED=0
   NETWORK_SERVICE_CHANGED=0
   DOCKER_DROPIN_CHANGED=0
+  SYSTEMD_CONF_CHANGED=0
+  LIMITS_CHANGED=0
   JOURNALD_CHANGED=0
 
   # 更新软件源
@@ -167,8 +196,9 @@ optimizing_system() {
   apt_run apt update
 
   # 安装必要组件
-  if ! command -v ethtool >/dev/null 2>&1 || ! command -v tc >/dev/null 2>&1; then
-      apt_run apt -y install ethtool iproute2
+  # psmisc 提供 fuser，用于 APT 锁检测；缺失时锁检测会被跳过
+  if ! command -v tc >/dev/null 2>&1 || ! command -v fuser >/dev/null 2>&1; then
+      apt_run apt -y install iproute2 psmisc
   fi
 
   # BBR 与 Conntrack 可能是模块，也可能编译进内核；modprobe 在两种情况下都可安全调用
@@ -185,7 +215,11 @@ optimizing_system() {
   else
       echo_err "BBR 不可用，将保留内核默认拥塞控制"
   fi
-  modprobe nf_conntrack 2>/dev/null || true
+  if conntrack_needed; then
+      modprobe nf_conntrack 2>/dev/null || true
+  else
+      echo_info "未检测到 Docker 或防火墙规则，跳过加载 nf_conntrack（可设置 LOAD_CONNTRACK=1 强制加载）"
+  fi
 
   # 创建 sysctl 配置目录
   mkdir -p /etc/sysctl.d
@@ -209,6 +243,9 @@ net.ipv4.conf.all.forwarding=1
 net.ipv4.conf.default.forwarding=1
 net.ipv6.conf.all.forwarding=1
 net.ipv6.conf.default.forwarding=1
+# 开启转发后内核默认忽略 IPv6 Router Advertisement，SLAAC 环境下 IPv6 默认路由可能丢失；设为 2 保持接收 RA
+net.ipv6.conf.all.accept_ra=2
+net.ipv6.conf.default.accept_ra=2
 FORWARD_EOF
 )
   fi
@@ -234,8 +271,7 @@ net.ipv4.tcp_window_scaling=1
 # 接收窗口比例设定，-1 代表自动计算 (默认推荐)
 net.ipv4.tcp_adv_win_scale=-1
 
-# 提高 TSO 自动调节灵敏度
-# 改为 1 可以让 BBR 在发送小块数据时更连贯，减少延迟抖动
+# 单个 TSO 包的最小分段数（默认 2），降为 1 让 BBR 的 pacing 控制发送节奏，减少突发与延迟抖动
 net.ipv4.tcp_min_tso_segs=1
 # 开启 TCP RACK (RFC 8985)
 # 6.x 内核的标配。它改变了丢包探测机制，不再只看序号，而是看时间戳。
@@ -281,7 +317,7 @@ net.ipv4.tcp_fin_timeout=15
 net.ipv4.tcp_keepalive_time=300
 net.ipv4.tcp_keepalive_intvl=15
 net.ipv4.tcp_keepalive_probes=5
-# 优化重传次数：值 8 对应 RFC 1122 的至少 100 秒下限，兼顾波动和死连接回收
+# 优化重传次数：跨境链路丢包率高，8次(约25-30秒)既能容忍抖动，又不会死等太久
 net.ipv4.tcp_retries2=8
 # 空闲后不进入慢启动，保持高速状态 (VPN 保持吞吐的关键)
 net.ipv4.tcp_slow_start_after_idle=0
@@ -313,6 +349,21 @@ net.ipv4.tcp_abort_on_overflow=0
 $IP_FORWARD_CONFIG
 
 # =========================
+# 基础安全加固
+# =========================
+# rp_filter 使用宽松模式(2)：仍过滤伪造源地址，同时兼容转发场景下的非对称路由
+net.ipv4.conf.all.rp_filter=2
+net.ipv4.conf.default.rp_filter=2
+# 不接受也不发送 ICMP 重定向
+net.ipv4.conf.all.accept_redirects=0
+net.ipv4.conf.default.accept_redirects=0
+net.ipv4.conf.all.send_redirects=0
+net.ipv4.conf.default.send_redirects=0
+# 拒绝源路由包
+net.ipv4.conf.all.accept_source_route=0
+net.ipv4.conf.default.accept_source_route=0
+
+# =========================
 # UDP & Core 队列 (针对 QUIC/Hysteria)
 # =========================
 # 网卡设备积压队列
@@ -321,9 +372,7 @@ net.core.netdev_max_backlog=65535
 net.core.somaxconn=65535
 # UDP 缓冲区下限优化，提升极速传输稳定性
 net.ipv4.udp_rmem_min=16384
-# UDP socket 上限保留足够余量，代理进程可按需设置 SO_RCVBUF/SO_SNDBUF
-net.core.rmem_max=$TCP_BUFFER_MAX
-net.core.wmem_max=$TCP_BUFFER_MAX
+# UDP socket 上限沿用上方的 rmem_max/wmem_max，代理进程可按需设置 SO_RCVBUF/SO_SNDBUF
 net.core.rmem_default=262144
 net.core.wmem_default=262144
 
@@ -333,11 +382,11 @@ net.core.wmem_default=262144
 # 提高最大连接跟踪数，防止在高并发下出现 "table full" 错误
 net.netfilter.nf_conntrack_max=${CONNTRACK_MAX:-1048576}
 # 建立连接超时：建议 3600(1小时)，防止 SSH 等长连接空闲断开
-net.netfilter.nf_conntrack_tcp_timeout_established=3600
+net.netfilter.nf_conntrack_tcp_timeout_established=$NF_TIMEOUT_ESTABLISHED
 # 缩短这些中间状态的超时，加快条目回收
-net.netfilter.nf_conntrack_tcp_timeout_close_wait=60
-net.netfilter.nf_conntrack_tcp_timeout_fin_wait=120
-net.netfilter.nf_conntrack_tcp_timeout_time_wait=120
+net.netfilter.nf_conntrack_tcp_timeout_close_wait=$NF_TIMEOUT_CLOSE_WAIT
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait=$NF_TIMEOUT_FIN_WAIT
+net.netfilter.nf_conntrack_tcp_timeout_time_wait=$NF_TIMEOUT_TIME_WAIT
 
 # 虚拟内存优化
 vm.swappiness=$VM_SWAPPINESS
@@ -364,25 +413,30 @@ EOF
   sysctl -e --system
 
   # ========================================================
-  # 修正 nf_conntrack 哈希表性能瓶颈 这里的 hashsize 建议为 nf_conntrack_max 的 1/8 左右
+  # nf_conntrack 哈希表：hashsize 取 nf_conntrack_max 的 1/4（与内核默认比例一致）
   # ========================================================
   echo_info "优化 nf_conntrack 哈希桶大小 (hashsize)..."
 
-  # 尝试立即修改当前环境
-  if [ -f "/sys/module/nf_conntrack/parameters/hashsize" ]; then
-      if echo "$TARGET_HASHSIZE" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null; then
+  HASHSIZE_PATH=/sys/module/nf_conntrack/parameters/hashsize
+  if [ -d /sys/module/nf_conntrack ] && ! grep -q '^nf_conntrack ' /proc/modules 2>/dev/null; then
+      echo_err "nf_conntrack 为内核内置模块，modprobe 配置不会生效；请在 GRUB_CMDLINE_LINUX 中加入 nf_conntrack.hashsize=$TARGET_HASHSIZE 后重启"
+  fi
+
+  # 尝试立即修改当前环境，并回读确认是否生效
+  if [ -f "$HASHSIZE_PATH" ]; then
+      if echo "$TARGET_HASHSIZE" > "$HASHSIZE_PATH" 2>/dev/null && [ "$(cat "$HASHSIZE_PATH")" = "$TARGET_HASHSIZE" ]; then
           echo_ok "当前 hashsize 已提升至 $TARGET_HASHSIZE"
       else
-          echo_err "当前 hashsize 不可写入，已保留并在重启或模块重新加载时应用"
+          echo_err "当前 hashsize 写入失败或未生效，将在重启或模块重新加载时应用"
       fi
   fi
 
-  # 永久写入模块配置
+  # 永久写入模块配置（仅对 modprobe 动态加载的模块生效）
   mkdir -p /etc/modprobe.d
   write_with_diff '/etc/modprobe.d/nf_conntrack.conf' 0644 MODPROBE_CHANGED <<EOF
 options nf_conntrack hashsize=$TARGET_HASHSIZE
 EOF
-  echo_ok "已确认 hashsize 持久化配置"
+  echo_ok "已写入 hashsize 模块持久化配置"
 
   write_with_diff '/usr/local/sbin/vpn-reapply-netfilter.sh' 0755 NETFILTER_SCRIPT_CHANGED <<EOF
 #!/usr/bin/env bash
@@ -393,10 +447,10 @@ TARGET_HASHSIZE="$TARGET_HASHSIZE"
 
 if [ -d /proc/sys/net/netfilter ]; then
     sysctl -w net.netfilter.nf_conntrack_max="\$CONNTRACK_MAX" >/dev/null 2>&1 || true
-    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=3600 >/dev/null 2>&1 || true
-    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_close_wait=60 >/dev/null 2>&1 || true
-    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_fin_wait=120 >/dev/null 2>&1 || true
-    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=120 >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=$NF_TIMEOUT_ESTABLISHED >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_close_wait=$NF_TIMEOUT_CLOSE_WAIT >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_fin_wait=$NF_TIMEOUT_FIN_WAIT >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=$NF_TIMEOUT_TIME_WAIT >/dev/null 2>&1 || true
 fi
 
 if [ -f /sys/module/nf_conntrack/parameters/hashsize ]; then
@@ -428,19 +482,21 @@ EOF
       echo_ok "udev 规则未变化，无需重载"
   fi
 
-  if systemctl cat docker.service >/dev/null 2>&1; then
-      mkdir -p /etc/systemd/system/docker.service.d
-      write_with_diff '/etc/systemd/system/docker.service.d/99-vpn-netfilter.conf' 0644 DOCKER_DROPIN_CHANGED <<'EOF'
+  # 无论当前是否安装 Docker 都写入；docker.service 不存在时 systemd 会忽略该 drop-in，便于之后安装 Docker 直接生效
+  mkdir -p /etc/systemd/system/docker.service.d
+  write_with_diff '/etc/systemd/system/docker.service.d/99-vpn-netfilter.conf' 0644 DOCKER_DROPIN_CHANGED <<'EOF'
 [Service]
 ExecStartPost=/usr/local/sbin/vpn-reapply-netfilter.sh
 EOF
-      echo_ok "Docker 启动后 conntrack 重应用钩子已配置"
-  fi
+  echo_ok "Docker 启动后 conntrack 重应用钩子已配置"
 
   echo_info "配置物理网卡 fq qdisc 与 RPS..."
   write_with_diff '/usr/local/sbin/vpn-network-tuning.sh' 0755 NETWORK_SCRIPT_CHANGED <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+
+# 与 rps_sock_flow_entries 保持一致，各队列 rps_flow_cnt 之和不超过该值
+SOCK_FLOW_ENTRIES=65536
 
 cpu_count=$(nproc)
 cpu_mask=""
@@ -454,74 +510,78 @@ for ((i = 0; i < full_nibbles; i++)); do
     cpu_mask="${cpu_mask}f"
 done
 
-configured_interfaces=0
-iface=$(ip route show default 2>/dev/null | awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+is_physical_iface() {
+    local iface=$1
+    [ -n "$iface" ] && [ "$iface" != "lo" ] && [ -d "/sys/class/net/$iface/device" ]
+}
 
-if [ -z "$iface" ]; then
+default_iface() {
+    ip "$1" route show default 2>/dev/null | awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
+}
+
+tune_iface() {
+    local iface=$1
+    local dir queue rx_count flow_cnt
+    local rx_dirs=() tx_dirs=()
+
+    if ! tc qdisc replace dev "$iface" root fq; then
+        echo "[WARN] $iface 应用 fq qdisc 失败" >&2
+        return 1
+    fi
+    echo "[OK] $iface 已应用 fq qdisc"
+
+    for dir in "/sys/class/net/$iface"/queues/rx-*; do
+        if [ -d "$dir" ]; then rx_dirs+=("$dir"); fi
+    done
+    for dir in "/sys/class/net/$iface"/queues/tx-*; do
+        if [ -d "$dir" ]; then tx_dirs+=("$dir"); fi
+    done
+
+    rx_count=${#rx_dirs[@]}
+    if [ "$rx_count" -eq 0 ]; then rx_count=1; fi
+    flow_cnt=$((SOCK_FLOW_ENTRIES / rx_count))
+
+    for dir in "${rx_dirs[@]}"; do
+        queue=$(basename "$dir")
+        if ! { echo "$cpu_mask" > "$dir/rps_cpus"; } 2>/dev/null; then
+            echo "[WARN] $iface/$queue RPS CPU 配置不可写，已跳过" >&2
+        fi
+        if ! { echo "$flow_cnt" > "$dir/rps_flow_cnt"; } 2>/dev/null; then
+            echo "[WARN] $iface/$queue RPS flow count 配置不可写，已跳过" >&2
+        fi
+    done
+    for dir in "${tx_dirs[@]}"; do
+        queue=$(basename "$dir")
+        if ! { echo "$cpu_mask" > "$dir/xps_cpus"; } 2>/dev/null; then
+            echo "[WARN] $iface/$queue XPS CPU 配置不可写，已跳过" >&2
+        fi
+    done
+    return 0
+}
+
+iface4=$(default_iface -4)
+if [ -z "$iface4" ]; then
     echo "[ERROR] 未找到 IPv4 默认出口网卡" >&2
     exit 1
 fi
-if [ "$iface" = "lo" ] || [ ! -d "/sys/class/net/$iface/device" ]; then
-    echo "[ERROR] 默认出口 $iface 不是可配置的物理网卡" >&2
-    exit 1
+iface6=$(default_iface -6)
+if [ "$iface6" = "$iface4" ]; then
+    iface6=""
 fi
 
-if tc qdisc replace dev "$iface" root fq; then
-    echo "[OK] $iface 已应用 fq qdisc"
-else
-    echo "[ERROR] $iface 应用 fq qdisc 失败" >&2
-    exit 1
-fi
-configured_interfaces=1
-
-for queue_dir in "/sys/class/net/$iface"/queues/rx-*; do
-    [ -d "$queue_dir" ] || continue
-    queue=$(basename "$queue_dir")
-    if ! echo "$cpu_mask" > "/sys/class/net/$iface/queues/$queue/rps_cpus" 2>/dev/null; then
-        echo "[WARN] $iface/$queue RPS CPU 配置不可写，已跳过" >&2
+configured=0
+for iface in "$iface4" "$iface6"; do
+    [ -n "$iface" ] || continue
+    if ! is_physical_iface "$iface"; then
+        echo "[WARN] 默认出口 $iface 不是可配置的物理网卡，已跳过" >&2
+        continue
     fi
-    if ! echo 2048 > "/sys/class/net/$iface/queues/$queue/rps_flow_cnt" 2>/dev/null; then
-        echo "[WARN] $iface/$queue RPS flow count 配置不可写，已跳过" >&2
-    fi
-done
-for queue_dir in "/sys/class/net/$iface"/queues/tx-*; do
-    [ -d "$queue_dir" ] || continue
-    queue=$(basename "$queue_dir")
-    if ! echo "$cpu_mask" > "/sys/class/net/$iface/queues/$queue/xps_cpus" 2>/dev/null; then
-        echo "[WARN] $iface/$queue XPS CPU 配置不可写，已跳过" >&2
+    if tune_iface "$iface"; then
+        configured=$((configured + 1))
     fi
 done
 
-iface6=$(ip -6 route show default 2>/dev/null | awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
-if [ -n "$iface6" ] && [ "$iface6" != "lo" ] && [ -d "/sys/class/net/$iface6/device" ]; then
-    if [ "$iface6" != "$iface" ]; then
-        if tc qdisc replace dev "$iface6" root fq; then
-            echo "[OK] $iface6 已应用 fq qdisc"
-            configured_interfaces=$((configured_interfaces + 1))
-        else
-            echo "[WARN] $iface6 应用 fq qdisc 失败" >&2
-        fi
-        for queue_dir in "/sys/class/net/$iface6"/queues/rx-*; do
-            [ -d "$queue_dir" ] || continue
-            queue=$(basename "$queue_dir")
-            if ! echo "$cpu_mask" > "/sys/class/net/$iface6/queues/$queue/rps_cpus" 2>/dev/null; then
-                echo "[WARN] $iface6/$queue RPS CPU 配置不可写，已跳过" >&2
-            fi
-            if ! echo 2048 > "/sys/class/net/$iface6/queues/$queue/rps_flow_cnt" 2>/dev/null; then
-                echo "[WARN] $iface6/$queue RPS flow count 配置不可写，已跳过" >&2
-            fi
-        done
-        for queue_dir in "/sys/class/net/$iface6"/queues/tx-*; do
-            [ -d "$queue_dir" ] || continue
-            queue=$(basename "$queue_dir")
-            if ! echo "$cpu_mask" > "/sys/class/net/$iface6/queues/$queue/xps_cpus" 2>/dev/null; then
-                echo "[WARN] $iface6/$queue XPS CPU 配置不可写，已跳过" >&2
-            fi
-        done
-    fi
-fi
-
-echo "[OK] 已为 $configured_interfaces 张物理网卡配置 RPS"
+echo "[OK] 已为 $configured 张物理网卡配置 RPS"
 EOF
   write_with_diff '/etc/systemd/system/vpn-network-tuning.service' 0644 NETWORK_SERVICE_CHANGED <<EOF
 [Unit]
@@ -542,13 +602,16 @@ EOF
   if [ "$NETWORK_SERVICE_CHANGED" -eq 1 ] || [ "$DOCKER_DROPIN_CHANGED" -eq 1 ]; then
       systemctl daemon-reload
   fi
-  systemctl enable vpn-network-tuning.service
-  if systemctl is-active --quiet vpn-network-tuning.service; then
-      if [ "$NETWORK_SCRIPT_CHANGED" -eq 1 ] || [ "$NETWORK_SERVICE_CHANGED" -eq 1 ]; then
-          systemctl restart vpn-network-tuning.service
+  systemctl enable vpn-network-tuning.service || echo_err "vpn-network-tuning.service 启用失败"
+  # 网卡或脚本变化时重启；服务未运行时也启动。失败只告警，不中断整体优化
+  if [ "$NETWORK_SCRIPT_CHANGED" -eq 1 ] || [ "$NETWORK_SERVICE_CHANGED" -eq 1 ] || ! systemctl is-active --quiet vpn-network-tuning.service; then
+      if systemctl restart vpn-network-tuning.service; then
+          echo_ok "网络调优服务已应用"
+      else
+          echo_err "网络调优服务启动失败，已跳过（查看: journalctl -u vpn-network-tuning.service）"
       fi
   else
-      systemctl start vpn-network-tuning.service
+      echo_ok "网络调优服务未变化，保持运行"
   fi
 
   echo_info "配置 Systemd 资源限制..."
@@ -587,7 +650,6 @@ EOF
 
   echo_info "优化系统日志 Journald..."
   mkdir -p /etc/systemd/journald.conf.d
-  JOURNALD_CHANGED=0
   write_with_diff '/etc/systemd/journald.conf.d/99-vpn.conf' 0644 JOURNALD_CHANGED <<EOF
 [Journal]
 SystemMaxUse=300M
@@ -602,16 +664,20 @@ EOF
       echo_ok "Journald 配置未变化，无需重启"
   fi
 
-  # 写入 profile
+  # 清理旧版本写入 /etc/profile 的 ulimit 行；资源限制已由 limits.d 和 pam_limits 提供，不再追加
   sed -i '/ulimit -SHn/d' /etc/profile
   sed -i '/ulimit -SHu/d' /etc/profile
-  echo "ulimit -SHn 1000000" >>/etc/profile
 
-  # 配置 PAM 模块
-  if ! grep -q "pam_limits.so" /etc/pam.d/common-session; then
+  # 仅在缺失时补充 PAM limits 模块（Debian 默认已包含）
+  if [ -f /etc/pam.d/common-session ] && ! grep -q "pam_limits.so" /etc/pam.d/common-session; then
     echo "session required pam_limits.so" >>/etc/pam.d/common-session
   fi
 
+  # system.conf.d 的 DefaultLimit* 需要 daemon-reexec 才能生效，daemon-reload 不够
+  if [ "$SYSTEMD_CONF_CHANGED" -eq 1 ]; then
+      systemctl daemon-reexec
+      echo_ok "systemd 已重新执行，资源限制已生效"
+  fi
   systemctl daemon-reload
   echo_ok "系统深度优化已全部应用完成！"
   echo_info "【重要】为了使所有修改（尤其是 Hashsize 和 Systemd 限制）彻底生效，请务必执行：reboot"
