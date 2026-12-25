@@ -31,6 +31,10 @@ echo_error() {
   printf '%b %b %s %b\n' "$Error" "$RedBG" "$*" "$Font" >&2
 }
 
+echo_warn() {
+  printf '%b %s %b\n' "$Info" "⚠️ $*" "$Font" >&2
+}
+
 declare -a TEMP_FILES=()
 declare -a TEMP_DIRS=()
 
@@ -748,10 +752,40 @@ exit_menu() {
     exit 0
 }
 
+# swap 目标值（MB）：按内存取 1G/等同内存/2G，再不超过根目录可用空间减 512 MB；低于 256 MB 返回 0 表示跳过
+calc_swap_mb() {
+    local mem_mb avail_mb target cap
+    mem_mb=$(LC_ALL=C free -m | awk '/^Mem:/ {print $2+0}')
+    avail_mb=$(LC_ALL=C df -Pk / | awk 'NR==2 {print int($4/1024)}')
+    if [ "$mem_mb" -le 1024 ]; then
+        target=1024
+    elif [ "$mem_mb" -le 2048 ]; then
+        target=$mem_mb
+    else
+        target=2048
+    fi
+    cap=$((avail_mb - 512))
+    if [ "$cap" -lt "$target" ]; then
+        target=$cap
+    fi
+    if [ "$target" -lt 256 ]; then
+        echo 0
+    else
+        echo "$target"
+    fi
+}
+
 run_all() {
+    local swap_mb
+    swap_mb=$(calc_swap_mb)
+
     echo_info "🚀 开始全自动化安装与优化..."
     echo_info "将依次运行以下步骤:"
-    echo "  100. 虚拟内存设置（1025M）"
+    if [ "$swap_mb" -gt 0 ]; then
+        echo "  100. 虚拟内存设置（${swap_mb}M）"
+    else
+        echo "  100. 虚拟内存设置（跳过：可用空间不足）"
+    fi
     echo "  1. 系统优化"
     echo "  2. 安装 系统基础"
     echo "  3. 安装 ufw、fail2ban"
@@ -761,8 +795,12 @@ run_all() {
     echo "  8. 部署 supervisor"
     echo "  9. 清理系统垃圾"
 
-    # 创建1024M虚拟内存
-    run_step update_swap 1025 || { echo_error "666 流程在虚拟内存设置处失败，已停止"; return 1; }
+    # swap 不是后续步骤的前置条件，失败或跳过只警告，不中断整个流程
+    if [ "$swap_mb" -gt 0 ]; then
+        run_step update_swap "$swap_mb" || echo_warn "虚拟内存设置失败，已跳过，继续后续步骤"
+    else
+        echo_warn "可用磁盘空间不足（需保留 512 MB），跳过虚拟内存设置，继续后续步骤"
+    fi
     for cmd in optimizing_system install_base install_ufw install_docker install_on_my_zsh update_motd install_supervisor clean_system_rubbish; do
         run_step "$cmd" || { echo_error "666 流程在 $cmd 处失败，已停止"; return 1; }
     done
