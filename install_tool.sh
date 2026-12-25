@@ -62,9 +62,8 @@ setup_apt_lock_wrapper() {
 #!/bin/bash
 set -uo pipefail
 
-real_apt="/usr/bin/apt"
-[[ -x "$real_apt" ]] || real_apt="$(command -v apt 2>/dev/null)"
-real_apt="$(readlink -f "$real_apt" 2>/dev/null || printf '%s' "$real_apt")"
+# 同一脚本通过符号链接同时作为 apt 和 apt-get 使用，按调用名选择真实命令
+real_apt="/usr/bin/$(basename "$0")"
 timeout="${APT_LOCK_WAIT_TIMEOUT:-600}"
 interval=5
 elapsed=0
@@ -97,11 +96,8 @@ export DEBIAN_FRONTEND=noninteractive
 exec "$real_apt" -o "DPkg::Lock::Timeout=$timeout" "$@"
 EOF
 
-  sed 's|real_apt="/usr/bin/apt"|real_apt="/usr/bin/apt-get"|;
-       s|apt 2>/dev/null|apt-get 2>/dev/null|' \
-    "$wrapper_dir/apt" > "$wrapper_dir/apt-get"
-
-  chmod 0755 "$wrapper_dir/apt" "$wrapper_dir/apt-get"
+  ln -s apt "$wrapper_dir/apt-get"
+  chmod 0755 "$wrapper_dir/apt"
   export PATH="$wrapper_dir:$PATH"
   export APT_LOCK_WAIT_TIMEOUT="${APT_LOCK_WAIT_TIMEOUT:-600}"
 }
@@ -127,7 +123,7 @@ run_step() {
       echo_ok "$cmd 执行成功"
       echo_info "耗时: $((SECONDS - start_seconds)) 秒"
   else
-      echo_error "$cmd 执行失败，666 流程已停止"
+      echo_error "$cmd 执行失败"
       echo_info "耗时: $((SECONDS - start_seconds)) 秒"
       return 1
   fi
@@ -186,6 +182,17 @@ ensure_sudo_command() {
 
 ensure_sudo_command
 
+# 缺少 fuser 时 APT 锁包装器无法检测锁，需要先安装 psmisc
+ensure_fuser() {
+  command -v fuser >/dev/null 2>&1 && return 0
+  echo_info "正在安装 psmisc（提供 fuser，用于等待 APT 锁）..."
+  if ! apt-get install -y psmisc; then
+      apt-get update >/dev/null 2>&1 && apt-get install -y psmisc
+  fi
+}
+
+ensure_fuser || echo_error "psmisc 安装失败，APT 锁等待功能不可用，将继续执行"
+
 # 检测网络
 check_network_env() {
   [ -n "${IsGlobal:-}" ] && return
@@ -236,10 +243,14 @@ remote_execute() {
         return 1
     fi
 
-    local script_dir
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    local local_file="${script_dir}/${file_path}"
-    if [[ -f "$local_file" ]]; then
+    # curl | bash 时 BASH_SOURCE[0] 不是文件，不能误用当前目录下的同名文件
+    local local_file=""
+    if [[ -f "${BASH_SOURCE[0]:-}" ]]; then
+        local script_dir
+        script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+        local_file="${script_dir}/${file_path}"
+    fi
+    if [[ -n "$local_file" && -f "$local_file" ]]; then
         echo_info "使用本地脚本: ${local_file}"
         if ! bash -n "$local_file"; then
             echo_error "本地脚本语法检查失败: ${file_path}"
@@ -300,7 +311,14 @@ update_nameserver() {
       return 1
   fi
 
-  if ! chattr -i /etc/resolv.conf 2>/dev/null; then
+  # 符号链接会指向 /run 下的临时文件，锁定无效，先替换为普通文件
+  if [[ -L /etc/resolv.conf ]]; then
+      echo_info "/etc/resolv.conf 是符号链接，替换为普通文件后再写入"
+      if ! rm -f /etc/resolv.conf; then
+          echo_error "无法删除 /etc/resolv.conf 符号链接"
+          return 1
+      fi
+  elif [[ -e /etc/resolv.conf ]] && ! chattr -i /etc/resolv.conf 2>/dev/null; then
       echo_error "无法解锁 /etc/resolv.conf"
       return 1
   fi
@@ -309,10 +327,15 @@ update_nameserver() {
   local dns_server="8.8.8.8"
   [[ "$IsGlobal" != "1" ]] && dns_server="223.5.5.5"
 
-  cat >/etc/resolv.conf <<EOF
+  if ! cat >/etc/resolv.conf <<EOF
 nameserver 127.0.0.1
 nameserver $dns_server
 EOF
+  then
+      echo_error "写入 /etc/resolv.conf 失败"
+      return 1
+  fi
+
     if chattr +i /etc/resolv.conf 2>/dev/null; then
         echo_ok "DNS 已更新为 $dns_server 并加锁"
     else
@@ -429,7 +452,8 @@ clean_system_rubbish() {
   fi
 
   # 日志清理
-  if command -v journalctl >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
+  # /run/systemd/system 存在即表示 systemd 在运行；is-system-running 在 degraded 状态下返回非 0，不能用于判断
+  if command -v journalctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
       echo_info "压缩并清理系统日志..."
       if [[ "$dry_run" == false ]]; then
           if ! journalctl --rotate; then
@@ -471,8 +495,9 @@ clean_system_rubbish() {
       echo_info "清理 ${core_days} 天前的系统崩溃转储..."
       if [[ "$dry_run" == true ]]; then
           find /var/crash -xdev -mindepth 1 -type f -mtime +"${core_days}" -print 2>/dev/null
-      else
-          find /var/crash -xdev -mindepth 1 -type f -mtime +"${core_days}" -delete 2>/dev/null
+      elif ! find /var/crash -xdev -mindepth 1 -type f -mtime +"${core_days}" -delete 2>/dev/null; then
+          echo_error "系统崩溃转储清理失败"
+          cleanup_failed=$((cleanup_failed + 1))
       fi
   fi
 
@@ -601,8 +626,6 @@ check_status() {
   # 1. 内核类型判定
   if [[ "$kern" == *bbrplus* ]]; then
       kernel_status="BBRplus"
-  elif [[ "$kern" =~ (4\.9\.0-4|4\.15\.0-30|4\.8\.0-36|3\.16\.0-77|2\.6\.32-504) ]]; then
-      kernel_status="Lotserver"
   elif [[ $(echo "${kern%%-*}" | awk -F. '{if($1>4 || ($1==4 && $2>=9)) print "yes"}') == "yes" ]]; then
       kernel_status="BBR"
   else
@@ -625,13 +648,6 @@ check_status() {
               run_status="${net_congestion_control} 启动成功"
           else
               run_status="插件未启动"
-          fi
-          ;;
-      "Lotserver")
-          if [ -f "/appex/bin/lotServer.sh" ]; then
-              /appex/bin/lotServer.sh status | grep -q "running!" && run_status="启动成功" || run_status="启动失败"
-          else
-              run_status="未安装加速模块"
           fi
           ;;
       *)
@@ -746,9 +762,9 @@ run_all() {
     echo "  9. 清理系统垃圾"
 
     # 创建1024M虚拟内存
-    run_step update_swap 1025
+    run_step update_swap 1025 || { echo_error "666 流程在虚拟内存设置处失败，已停止"; return 1; }
     for cmd in optimizing_system install_base install_ufw install_docker install_on_my_zsh update_motd install_supervisor clean_system_rubbish; do
-        run_step "$cmd"
+        run_step "$cmd" || { echo_error "666 流程在 $cmd 处失败，已停止"; return 1; }
     done
     echo_ok "✅ 所有任务已完成！"
 }
@@ -800,7 +816,8 @@ menu() {
     done
     echo -e "————————————————————————————————————————————————————————————————"
 
-    check_status
+    # 在 || 中运行：个别探测命令失败时不让 set -e 直接退出菜单
+    check_status || true
 
     echo -e " 系统信息: ${Green}${opsy:-未知}${Font} | 虚拟化: ${Green}${virtual:-未知}${Font}"
     echo -e " 系统架构: ${Green}${arch:-未知}${Font} | 内核版本: ${Green}${kern:-未知}${Font}"
@@ -817,7 +834,10 @@ menu() {
     echo -e " 活跃 TCP 算法: ${Green}${active_tcp_congestion}${Font}"
 
     while true; do
-        read -e -rp " 请输入数字：" menu_num < /dev/tty || return 1
+        read -e -rp " 请输入数字：" menu_num < /dev/tty || {
+            echo_error "无法读取终端输入"
+            exit 1
+        }
         menu_num=$(printf '%s' "$menu_num" | tr -d '[:space:]')
 
         local valid_menu_item=false
@@ -830,7 +850,8 @@ menu() {
         done
 
         if [[ "$valid_menu_item" == true ]]; then
-            action_logic "$menu_num"
+            # 失败信息已由 action_logic 输出，返回菜单继续
+            action_logic "$menu_num" || true
             break
         fi
 
