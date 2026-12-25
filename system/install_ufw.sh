@@ -437,7 +437,7 @@ sync_all() {
   # --- 环境清理 (幂等性保障) ---
   # 如果检测到旧的 iptables-persistent/netfilter-persistent，则彻底卸载清理，避免干扰 UFW
   # 必须清理 netfilter-persistent，否则重启后旧规则可能覆盖 UFW 规则
-  local old_pkgs
+  local old_pkgs=""
   for p in iptables-persistent netfilter-persistent; do
     status=$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null) || status=""
     case "$status" in
