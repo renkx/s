@@ -2,7 +2,7 @@
 # 用法: bash cf_ddns.sh API令牌 一级域名 完整记录名 [TTL] [IPv4] [IPv6]
 # 环境变量模式: 设置 CF_DDNS_TOKEN、CF_DDNS_ZONE 和 CF_DDNS_RECORD 后可直接执行 bash cf_ddns.sh
 # 示例: bash cf_ddns.sh cf-api-token example.com www.example.com 120 203.0.113.8 2001:db8::8
-# 依赖 curl；推荐安装 jq 或 Python 3；并发锁可使用 flock 或 shlock。
+# 依赖 curl、jq 和 flock。
 
 PATH="/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:$HOME/bin"
 export PATH
@@ -35,8 +35,11 @@ check_interval="${CF_DDNS_INTERVAL:-}"   # 持续模式下每轮检查间隔；�
 
 LOG="/var/log/cf_ddns_${record_name}.log" # 运行日志路径。
 LOGROTATE_CONF="/etc/logrotate.d/cf_ddns_${record_name}" # 日志轮转配置路径。
-id_file="/tmp/cf_ddns_cloudflare_${record_name}.ids" # 可手动查看的 Zone ID 缓存。
-lock_file="/tmp/cf_ddns_${record_name}.lock" # 并发锁文件。
+state_dir="${TMPDIR:-/tmp}" # 状态文件目录；文件名包含 UID，避免多用户共享 /tmp 时冲突。
+state_dir=${state_dir%/}
+state_key="cf_ddns_$(id -u)_${zone_name}_${record_name}"
+id_file="${state_dir}/${state_key}.ids" # 可手动查看的 Zone ID 缓存。
+lock_file="${state_dir}/${state_key}.lock" # 并发锁文件。
 
 if [ -z "${CF_DDNS_TOKEN:-}" ]; then
     if [ "$#" -lt 3 ] || [ "$#" -gt 6 ]; then
@@ -74,21 +77,12 @@ if [ -n "$check_interval" ]; then
     check_interval=$((10#$check_interval))
 fi
 
-for dependency in curl; do
+for dependency in curl jq flock; do
     if ! command -v "$dependency" >/dev/null 2>&1; then
         echo "错误: 缺少依赖 ${dependency}，请先安装。" >&2
         exit 1
     fi
 done
-
-if command -v jq >/dev/null 2>&1; then
-    json_parser=jq # json_parser：优先使用 jq 解析 JSON。
-elif command -v python3 >/dev/null 2>&1; then
-    json_parser=python3 # json_parser：jq 不可用时使用 Python 3。
-else
-    echo "错误: 解析 API 响应需要 jq 或 Python 3，请先安装。" >&2
-    exit 1
-fi
 
 # --- 日志与动态 Logrotate 配置 ---
 ensure_logrotate_config() {
@@ -115,7 +109,9 @@ ensure_logrotate_config
 
 # --- 日志函数 ---
 log() {
-    local msg="[$(date '+%Y-%m-%d %H:%M:%S')] - $1" # msg：带时间戳的日志内容。
+    local ts msg
+    ts=$(date '+%Y-%m-%d %H:%M:%S')
+    msg="[$ts] - $1" # msg：带时间戳的日志内容。
     echo "$msg"
     if [ -w "$(dirname "$LOG")" ] 2>/dev/null || [ "$(id -u)" = "0" ]; then
         echo "$msg" >> "$LOG" 2>/dev/null || echo "警告: 无法写入日志 ${LOG}。" >&2
@@ -129,32 +125,45 @@ log() {
 notify() {
     if [ -n "$notify_command" ]; then
         if [ -x "$notify_command" ]; then
-            "$notify_command" "$1" "$2" >/dev/null 2>&1 || true
+            "$notify_command" "$1" "$2" 9>&- >/dev/null 2>&1 || true
         else
             echo "警告: 通知程序不可执行或不存在: $notify_command" >&2
         fi
     fi
 }
 
+# 同一类故障只通知一次；全部恢复正常后发送一次恢复通知。
+active_failures="" # active_failures：当前已通知过的故障类型，空格分隔。
+report_failure() {
+    local key=$1 title=$2 body=$3
+    if [[ " $active_failures " != *" $key "* ]]; then
+        active_failures="$active_failures $key"
+        notify "$title" "$body"
+    fi
+}
+
+report_success() {
+    if [ -n "$active_failures" ]; then
+        active_failures=""
+        notify "Cloudflare DDNS 已恢复" "域名: ${record_name}；DDNS 更新已恢复正常"
+    fi
+}
+
+# 记录“IP 未改变”的日志，避免每轮重复输出；IP 变化或更新后会清除该记录。
+declare -A unchanged_logged=()
+
 # --- 并发锁 ---
-# 优先使用 flock；flock 不可用时回退到 shlock，并清理正常退出时的锁文件。
-if command -v flock >/dev/null 2>&1; then
-    if ! (umask 077; : >> "$lock_file") || ! exec 9>>"$lock_file"; then
-        echo "错误: 无法打开锁文件 ${lock_file}。" >&2
-        exit 1
-    fi
-    if ! flock -n 9; then
-        echo "错误: 同一记录的 Cloudflare DDNS 任务正在运行。" >&2
-        exit 1
-    fi
-elif command -v shlock >/dev/null 2>&1; then
-    if ! shlock -p "$$" -f "$lock_file"; then
-        echo "错误: 同一记录的 Cloudflare DDNS 任务正在运行。" >&2
-        exit 1
-    fi
-    trap 'rm -f "$lock_file"' EXIT
-else
-    echo "错误: 并发锁需要 flock 或 shlock，请先安装。" >&2
+# 使用 flock 防止同一记录并发运行；锁文件不能是符号链接。
+if [ -L "$lock_file" ]; then
+    echo "错误: 锁文件 ${lock_file} 是符号链接，已拒绝使用。" >&2
+    exit 1
+fi
+if ! (umask 077; : >> "$lock_file") || ! exec 9>>"$lock_file"; then
+    echo "错误: 无法打开锁文件 ${lock_file}。" >&2
+    exit 1
+fi
+if ! flock -n 9; then
+    echo "错误: 同一记录的 Cloudflare DDNS 任务正在运行。" >&2
     exit 1
 fi
 
@@ -171,19 +180,40 @@ valid_ipv4() {
 }
 
 valid_ipv6() {
-    local address=$1
-    if command -v python3 >/dev/null 2>&1; then
-        python3 - "$address" <<'PY'
-import ipaddress, sys
-try:
-    address = ipaddress.ip_address(sys.argv[1])
-    raise SystemExit(0 if address.version == 6 else 1)
-except ValueError:
-    raise SystemExit(1)
-PY
-        return
+    local address=$1 head tail part
+    local -a groups=() head_groups=() tail_groups=()
+    [[ "$address" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+    [[ "$address" != *:::* ]] || return 1
+    [[ ! "$address" =~ ^:[^:] ]] || return 1
+    [[ ! "$address" =~ [^:]:$ ]] || return 1
+    if [[ "$address" == *::* ]]; then
+        head=${address%%::*}
+        tail=${address#*::}
+        [[ "$tail" != *::* ]] || return 1
+        [ -n "$head" ] && IFS=: read -r -a head_groups <<< "$head"
+        [ -n "$tail" ] && IFS=: read -r -a tail_groups <<< "$tail"
+        (( ${#head_groups[@]} + ${#tail_groups[@]} <= 7 )) || return 1
+        groups=("${head_groups[@]}" "${tail_groups[@]}")
+    else
+        IFS=: read -r -a groups <<< "$address"
+        (( ${#groups[@]} == 8 )) || return 1
     fi
-    [[ "$address" =~ ^([0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}$ ]]
+    for part in "${groups[@]}"; do
+        [[ "$part" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    done
+}
+
+# 公网 IPv4 校验：拒绝私网、回环、链路本地、CGNAT、组播和保留地址。
+is_public_ipv4() {
+    local a b c d
+    valid_ipv4 "$1" || return 1
+    IFS=. read -r a b c d <<< "$1"
+    (( a == 0 || a == 10 || a == 127 || a >= 224 )) && return 1
+    (( a == 169 && b == 254 )) && return 1
+    (( a == 172 && b >= 16 && b <= 31 )) && return 1
+    (( a == 192 && b == 168 )) && return 1
+    (( a == 100 && b >= 64 && b <= 127 )) && return 1
+    return 0
 }
 
 # --- URL 参数编码 ---
@@ -204,8 +234,8 @@ url_encode() {
 get_ipv4() {
     local url candidate # url：IPv4 源地址；candidate：候选公网 IP。
     for url in https://ipv4.icanhazip.com https://ip.sb https://ident.me; do
-        if candidate=$(curl -fsS4 -m 5 --connect-timeout 2 --retry 2 --retry-delay 1 --retry-all-errors "$url" 2>/dev/null) &&
-           valid_ipv4 "$candidate"; then
+        if candidate=$(curl -fsS4 -m 5 --connect-timeout 2 --retry 2 --retry-delay 1 "$url" 2>/dev/null) &&
+           is_public_ipv4 "$candidate"; then
             printf '%s\n' "$candidate"
             return 0
         fi
@@ -216,7 +246,7 @@ get_ipv4() {
 get_ipv6() {
     local url candidate
     for url in https://ipv6.icanhazip.com https://ip.sb https://ident.me; do
-        if candidate=$(curl -fsS6 -m 5 --connect-timeout 2 --retry 2 --retry-delay 1 --retry-all-errors "$url" 2>/dev/null) &&
+        if candidate=$(curl -fsS6 -m 5 --connect-timeout 2 --retry 2 --retry-delay 1 "$url" 2>/dev/null) &&
            valid_ipv6 "$candidate"; then
             printf '%s\n' "$candidate"
             return 0
@@ -225,14 +255,131 @@ get_ipv6() {
     return 1
 }
 
+# --- Cloudflare API 请求 ---
+# 用法: cf_request 方法 URL [JSON数据] 响应正文变量名 HTTP状态码变量名。
+# 通过 printf -v 写回调用方变量，不依赖全局 response/http_status。
+cf_request() {
+    local method=$1 url=$2 data=$3 body_var=$4 status_var=$5
+    local output code
+    local -a curl_args=(-sS -m 20 --connect-timeout 5 --retry 2 --retry-delay 1 -w '\n%{http_code}' -X "$method" -H "Authorization: Bearer ${auth_key}" -H "Content-Type: application/json")
+    [ -n "$data" ] && curl_args+=(--data "$data")
+    if ! output=$(curl "${curl_args[@]}" "$url"); then
+        printf -v "$body_var" '%s' ""
+        printf -v "$status_var" '%s' "000"
+        return 1
+    fi
+    code=${output##*$'\n'}
+    printf -v "$body_var" '%s' "${output%$'\n'*}"
+    printf -v "$status_var" '%s' "$code"
+    [[ "$code" =~ ^2[0-9][0-9]$ ]]
+}
+
+# --- 获取 Zone ID ---
+# 优先复用缓存中的 Zone ID，缓存缺失或格式不对时才查询 Cloudflare。
+# 网络失败不会删除缓存；记录查询返回 4xx 时由 update_record 删除缓存。
+resolve_zone_id() {
+    local body zone_code
+    zone_identifier=""
+    if [ -f "$id_file" ] && [ ! -L "$id_file" ]; then
+        zone_identifier=$(head -n 1 "$id_file" 2>/dev/null)
+    fi
+    if [[ "$zone_identifier" =~ ^[0-9a-fA-F]{32}$ ]]; then
+        return 0
+    fi
+    zone_identifier=""
+
+    if ! cf_request GET "https://api.cloudflare.com/client/v4/zones?name=$(url_encode "$zone_name")" "" body zone_code; then
+        log "错误: Cloudflare Zone 查询失败，HTTP ${zone_code}，响应: $body"
+        return 1
+    fi
+    zone_identifier=$(printf '%s' "$body" | jq -r --arg name "$zone_name" '
+        select(.success == true) | [.result[]? | select((.name | ascii_downcase) == ($name | ascii_downcase))]
+        | select(length == 1) | .[0].id // empty') || zone_identifier=""
+    if [ -z "$zone_identifier" ]; then
+        log "错误: 无法取得唯一匹配的 Zone ID，请检查 API Token 和一级域名。"
+        return 1
+    fi
+
+    if [ -L "$id_file" ]; then
+        log "警告: Zone ID 缓存 ${id_file} 是符号链接，已跳过写入。"
+    elif ! (umask 077; printf '%s\n' "$zone_identifier" > "$id_file"); then
+        log "警告: 无法写入 Zone ID 缓存 ${id_file}。"
+    fi
+    return 0
+}
+
+# --- 更新单条 A 或 AAAA 记录 ---
+update_record() {
+    local record_type=$1 # record_type：A 或 AAAA。
+    local current_ip=$2  # current_ip：本次准备写入的公网地址。
+    local record_url record_body record_code record_line record_identifier current_cloud_ip proxied_status
+    local update_data update_body update_code
+
+    [ -n "$current_ip" ] || return 0
+
+    record_url="https://api.cloudflare.com/client/v4/zones/${zone_identifier}/dns_records"
+    if ! cf_request GET "${record_url}?name=$(url_encode "$record_name")&type=$(url_encode "$record_type")" "" record_body record_code; then
+        log "[$record_type] 错误: 查询记录失败，HTTP ${record_code}，响应: $record_body"
+        # 4xx 通常表示缓存的 Zone ID 或 Token 权限有问题，删除缓存以便下一轮重新查询。
+        if [[ "$record_code" =~ ^4 ]]; then
+            rm -f "$id_file"
+        fi
+        return 1
+    fi
+
+    record_line=$(printf '%s' "$record_body" | jq -r \
+        --arg name "$record_name" --arg type "$record_type" '
+        select(.success == true) | [.result[]? | select((.name | ascii_downcase) == ($name | ascii_downcase) and .type == $type)]
+        | select(length == 1) | .[0] | [.id, .content, ((.proxied // false) | tostring)] | @tsv') || record_line=""
+    if [ -z "$record_line" ]; then
+        log "[$record_type] 错误: 找不到唯一匹配的 ${record_name} 记录，响应: $record_body"
+        return 1
+    fi
+    IFS=$'\t' read -r record_identifier current_cloud_ip proxied_status <<< "$record_line"
+    if [ -z "$record_identifier" ]; then
+        log "[$record_type] 错误: 匹配记录没有有效 ID。"
+        return 1
+    fi
+
+    if [ "$current_ip" = "$current_cloud_ip" ]; then
+        if [ "${unchanged_logged[$record_type]:-}" != "$current_ip" ]; then
+            log "[$record_type] IP 未改变 (Cloud: $current_cloud_ip)，跳过更新。"
+            unchanged_logged[$record_type]=$current_ip
+        fi
+        return 0
+    fi
+
+    update_data=$(jq -nc --arg type "$record_type" --arg name "$record_name" \
+        --arg content "$current_ip" --argjson proxied "$proxied_status" --argjson ttl "$ttl" \
+        '{type: $type, name: $name, content: $content, ttl: $ttl, proxied: $proxied}') || {
+        log "[$record_type] 错误: 无法生成更新请求。"
+        return 1
+    }
+
+    if ! cf_request PUT "$record_url/$record_identifier" "$update_data" update_body update_code; then
+        log "[$record_type] 错误: 更新失败，HTTP ${update_code}，响应: $update_body"
+        return 1
+    fi
+    if ! printf '%s' "$update_body" | jq -e --arg id "$record_identifier" \
+        '.success == true and (.result.id == $id)' >/dev/null 2>&1; then
+        log "[$record_type] 错误: 更新响应无效，响应: $update_body"
+        return 1
+    fi
+
+    unset "unchanged_logged[$record_type]"
+    log "[$record_type] 更新成功: $current_cloud_ip -> $current_ip (Proxied: $proxied_status)"
+    return 0
+}
+
 # --- 单轮 DDNS 检查 ---
 # 持续模式会周期性调用此函数；每轮都重新获取公网 IP 并判断是否需要更新。
 run_once() {
+local ip4="" ip6=""
 # 优先使用手动指定地址；未指定时获取并校验公网地址。
 if [ -n "$manual_ip4" ]; then
     ip4=$manual_ip4
-    if ! valid_ipv4 "$ip4"; then
-        log "警告: 手动指定的 IPv4 [$ip4] 无效，将跳过 IPv4 更新。"
+    if ! is_public_ipv4 "$ip4"; then
+        log "警告: 手动指定的 IPv4 [$ip4] 无效或不是公网地址，将跳过 IPv4 更新。"
         ip4=""
     fi
 else
@@ -253,207 +400,25 @@ fi
 
 if [ -z "$ip4" ] && [ -z "$ip6" ]; then
     log "错误: 未能获取到任何有效的 IPv4 或 IPv6 地址，退出执行。"
-    notify "Cloudflare DDNS 获取 IP 失败" "域名: ${record_name}；未能获取有效的 IPv4 或 IPv6 地址"
+    report_failure "ip" "Cloudflare DDNS 获取 IP 失败" "域名: ${record_name}；未能获取有效的 IPv4 或 IPv6 地址"
     return 1
 fi
 
-# --- Cloudflare API 请求 ---
-api_get() {
-    local url=$1 output status # url：请求地址；output/status：响应正文和 HTTP 状态码。
-    if ! output=$(curl -sS --retry 2 --retry-delay 1 --retry-all-errors -m 15 \
-        --connect-timeout 5 -w '\n%{http_code}' \
-        -H "Authorization: Bearer $auth_key" \
-        -H "Content-Type: application/json" \
-        "$url"); then
-        response=""
-        http_status="000"
-        return 1
-    fi
-    http_status=${output##*$'\n'}
-    response=${output%$'\n'*}
-    [[ "$http_status" =~ ^2[0-9][0-9]$ ]]
-}
-
-api_put() {
-    local url=$1 data=$2 output status
-    if ! output=$(curl -sS --retry 2 --retry-delay 1 --retry-all-errors -m 25 \
-        --connect-timeout 5 -X PUT -w '\n%{http_code}' \
-        -H "Authorization: Bearer $auth_key" \
-        -H "Content-Type: application/json" \
-        --data "$data" "$url"); then
-        response=""
-        http_status="000"
-        return 1
-    fi
-    http_status=${output##*$'\n'}
-    response=${output%$'\n'*}
-    [[ "$http_status" =~ ^2[0-9][0-9]$ ]]
-}
-
-# --- 获取并校验 Zone ID ---
-zone_identifier=""
-if [ -f "$id_file" ]; then
-    zone_identifier=$(head -n 1 "$id_file")
-fi
-
-zone_url="https://api.cloudflare.com/client/v4/zones"
-if ! api_get "$zone_url?name=$(url_encode "$zone_name")"; then
-    log "错误: Cloudflare Zone 查询失败，HTTP ${http_status}，响应: $response"
-    zone_identifier=""
-else
-    if [ "$json_parser" = jq ]; then
-        cached_zone_valid=$(printf '%s' "$response" | jq -e \
-            --arg id "$zone_identifier" --arg name "$zone_name" \
-            '.success == true and ((.result[]? | select(.id == $id and (.name | ascii_downcase) == ($name | ascii_downcase))) != null)' \
-            >/dev/null 2>&1 && echo yes || echo no)
-    else
-        cached_zone_valid=$(printf '%s' "$response" | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-    zone_id, name = sys.argv[1:]
-    valid = data.get("success") is True and any(
-        z.get("id") == zone_id and z.get("name", "").lower() == name.lower()
-        for z in data.get("result", [])
-    )
-    raise SystemExit(0 if valid else 1)
-' "$zone_identifier" "$zone_name" >/dev/null 2>&1 && echo yes || echo no)
-    fi
-
-    if [ "$cached_zone_valid" != yes ]; then
-        if [ "$json_parser" = jq ]; then
-            zone_identifier=$(printf '%s' "$response" | jq -r \
-                --arg name "$zone_name" \
-                'select(.success == true) | [.result[]? | select((.name | ascii_downcase) == ($name | ascii_downcase))] | select(length == 1) | .[0].id // empty')
-        else
-            zone_identifier=$(printf '%s' "$response" | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-    name = sys.argv[1]
-    zones = [z for z in data.get("result", []) if z.get("name", "").lower() == name.lower()]
-    print(zones[0]["id"] if data.get("success") is True and len(zones) == 1 else "")
-except Exception:
-    print("")
-' "$zone_name")
-        fi
-    fi
-fi
-
-if [ -z "$zone_identifier" ]; then
-    rm -f "$id_file"
-    log "错误: 无法取得唯一匹配的 Zone ID，请检查 API Token 和一级域名。"
-    notify "Cloudflare DDNS 获取 Zone 失败" "域名: ${zone_name}；无法取得唯一匹配的 Zone ID"
+if ! resolve_zone_id; then
+    report_failure "zone" "Cloudflare DDNS 获取 Zone 失败" "域名: ${zone_name}；无法取得唯一匹配的 Zone ID"
     return 1
 fi
-
-if [ ! -f "$id_file" ] || [ "$(head -n 1 "$id_file" 2>/dev/null)" != "$zone_identifier" ]; then
-    (umask 077; printf '%s\n' "$zone_identifier" > "$id_file") || log "警告: 无法写入 Zone ID 缓存 ${id_file}。"
-fi
-chmod 600 "$id_file" 2>/dev/null || log "警告: 无法将 Zone ID 缓存权限设为 600。"
-
-# --- 更新单条 A 或 AAAA 记录 ---
-update_record() {
-    local record_type=$1 # record_type：A 或 AAAA。
-    local current_ip=$2  # current_ip：本次准备写入的公网地址。
-    local record_res record_identifier="" current_cloud_ip="" proxied_status="false"
-
-    [ -n "$current_ip" ] || return 0
-
-    record_url="https://api.cloudflare.com/client/v4/zones/$zone_identifier/dns_records"
-    if ! api_get "${record_url}?name=$(url_encode "$record_name")&type=$(url_encode "$record_type")"; then
-        log "[$record_type] 错误: 查询记录失败，HTTP ${http_status}，响应: $response"
-        return 1
-    fi
-
-    if [ "$json_parser" = jq ]; then
-        record_res=$(printf '%s' "$response" | jq -e \
-            --arg name "$record_name" --arg type "$record_type" \
-            'select(.success == true) | [.result[]? | select((.name | ascii_downcase) == ($name | ascii_downcase) and .type == $type)]')
-        if [ "$?" -ne 0 ] || [ "$(printf '%s' "$record_res" | jq 'length')" -ne 1 ]; then
-            log "[$record_type] 错误: 找不到唯一匹配的 $record_name 记录，响应: $response"
-            return 1
-        fi
-        record_identifier=$(printf '%s' "$record_res" | jq -r '.[0].id // empty')
-        current_cloud_ip=$(printf '%s' "$record_res" | jq -r '.[0].content // empty')
-        proxied_status=$(printf '%s' "$record_res" | jq -r '.[0].proxied // false')
-    else
-        record_res=$(printf '%s' "$response" | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-    name, record_type = sys.argv[1:]
-    records = [r for r in data.get("result", [])
-               if r.get("name", "").lower() == name.lower() and r.get("type") == record_type]
-    if data.get("success") is not True or len(records) != 1:
-        raise SystemExit(1)
-    record = records[0]
-    print("\t".join([str(record.get("id", "")), str(record.get("content", "")),
-                     "true" if record.get("proxied") is True else "false"]))
-except Exception:
-    raise SystemExit(1)
-' "$record_name" "$record_type") || {
-            log "[$record_type] 错误: 找不到唯一匹配的 $record_name 记录，响应: $response"
-            return 1
-        }
-        IFS=$'\t' read -r record_identifier current_cloud_ip proxied_status <<< "$record_res"
-    fi
-
-    [ -n "$record_identifier" ] || {
-        log "[$record_type] 错误: 匹配记录没有有效 ID。"
-        return 1
-    }
-
-    if [ "$current_ip" = "$current_cloud_ip" ]; then
-        log "[$record_type] IP 未改变 (Cloud: $current_cloud_ip)，跳过更新。"
-        return 0
-    fi
-
-    update_data=$(jq -nc --arg type "$record_type" --arg name "$record_name" \
-        --arg content "$current_ip" --argjson proxied "$proxied_status" \
-        --argjson ttl "$ttl" \
-        '{type:$type,name:$name,content:$content,ttl:$ttl,proxied:$proxied}' 2>/dev/null) ||
-    update_data=$(python3 -c 'import json,sys; print(json.dumps({"type":sys.argv[1],"name":sys.argv[2],"content":sys.argv[3],"ttl":int(sys.argv[4]),"proxied":sys.argv[5]=="true"}))' \
-        "$record_type" "$record_name" "$current_ip" "$ttl" "$proxied_status")
-
-    if ! api_put "$record_url/$record_identifier" "$update_data"; then
-        log "[$record_type] 错误: 更新失败，HTTP ${http_status}，响应: $response"
-        return 1
-    fi
-
-    if [ "$json_parser" = jq ]; then
-        printf '%s' "$response" | jq -e \
-            --arg id "$record_identifier" \
-            '.success == true and (.result.id == $id)' >/dev/null 2>&1 || {
-            log "[$record_type] 错误: 更新响应无效，响应: $response"
-            return 1
-        }
-    else
-        printf '%s' "$response" | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-    raise SystemExit(0 if data.get("success") is True and data.get("result", {}).get("id") == sys.argv[1] else 1)
-except Exception:
-    raise SystemExit(1)
-' "$record_identifier" || {
-            log "[$record_type] 错误: 更新响应无效，响应: $response"
-            return 1
-        }
-    fi
-
-    log "[$record_type] 更新成功: $current_cloud_ip -> $current_ip (Proxied: $proxied_status)"
-    return 0
-}
 
 # --- 依次更新 A 和 AAAA；任一失败都会保留非零退出码 ---
-exit_status=0 # exit_status：最终退出状态；任意记录更新失败则置为 1。
+local exit_status=0
 update_record "A" "$ip4" || exit_status=1
 update_record "AAAA" "$ip6" || exit_status=1
 if [ "$exit_status" -ne 0 ]; then
-    notify "Cloudflare DDNS 更新失败" "记录: ${record_name}；A 或 AAAA 更新存在失败，请查看日志"
+    report_failure "update" "Cloudflare DDNS 更新失败" "记录: ${record_name}；A 或 AAAA 更新存在失败，请查看日志"
+    return 1
 fi
-return "$exit_status"
+report_success
+return 0
 }
 
 # 未设置 CF_DDNS_INTERVAL 时保持原有的一次执行行为。
