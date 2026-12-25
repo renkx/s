@@ -171,7 +171,7 @@ else
 fi
 
 # conntrack 超时（主 sysctl 文件与 udev 重应用脚本共用）
-NF_TIMEOUT_ESTABLISHED=3600
+NF_TIMEOUT_ESTABLISHED=86400
 NF_TIMEOUT_CLOSE_WAIT=60
 NF_TIMEOUT_FIN_WAIT=120
 NF_TIMEOUT_TIME_WAIT=120
@@ -381,7 +381,7 @@ net.core.wmem_default=262144
 # =========================
 # 提高最大连接跟踪数，防止在高并发下出现 "table full" 错误
 net.netfilter.nf_conntrack_max=${CONNTRACK_MAX:-1048576}
-# 建立连接超时：建议 3600(1小时)，防止 SSH 等长连接空闲断开
+# 建立连接超时：1 天。Xray 入站默认不做 TCP 保活，空闲超过该时长的连接会被回收
 net.netfilter.nf_conntrack_tcp_timeout_established=$NF_TIMEOUT_ESTABLISHED
 # 缩短这些中间状态的超时，加快条目回收
 net.netfilter.nf_conntrack_tcp_timeout_close_wait=$NF_TIMEOUT_CLOSE_WAIT
