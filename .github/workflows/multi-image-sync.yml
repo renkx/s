@@ -1,0 +1,227 @@
+name: Multi-Image Sync
+
+on:
+  workflow_dispatch:
+    # 增加手动输入参数
+    inputs:
+      sync_target:
+        description: '选择要同步的镜像 (Default: all)'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - nginx
+          - smartdns
+          - watchtower
+          - subconverter-extended
+  schedule:
+    # 每天北京时间凌晨 6:00 (对应 UTC 22:00)
+    - cron: '0 22 * * *'
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      fail-fast: false  # 其中一个镜像失败不影响其他镜像同步
+      matrix:
+        include:
+          - image_tag: "nginx"
+            # 参加定时同步
+            scheduled_sync: true
+            source_list: "nginx:1.28-alpine3.23-slim"
+            aliyun_path: "registry.cn-beijing.aliyuncs.com/renkx/nginx"
+
+          - image_tag: "smartdns"
+            # 参加定时同步
+            scheduled_sync: true
+            source_list: "pymumu/smartdns:latest"
+            aliyun_path: "registry.cn-beijing.aliyuncs.com/renkx/smartdns"
+
+          - image_tag: "watchtower"
+            # 参加定时同步
+            scheduled_sync: true
+            source_list: "nickfedor/watchtower:latest"
+            aliyun_path: "registry.cn-beijing.aliyuncs.com/renkx/watchtower"
+
+          - image_tag: "subconverter-extended"
+            # 参加定时同步
+            scheduled_sync: true
+            source_list: "ghcr.io/aethersailor/subconverter-extended:latest"
+            aliyun_path: "registry.cn-beijing.aliyuncs.com/renkx/subconverter-extended"
+
+    steps:
+      # 判断逻辑：
+      # 1. 如果是定时任务 (schedule)，则镜像的 scheduled_sync 必须为 true
+      # 2. 如果是手动任务 (workflow_dispatch)，则选择 'all' 或者 匹配具体的 image_tag
+      - name: Check if should run
+        id: should_run
+        run: |
+          # 定义判断逻辑
+          IS_SCHEDULE="${{ github.event_name == 'schedule' }}"
+          SYNC_ALL="${{ github.event.inputs.sync_target == 'all' }}"
+          SYNC_MATCH="${{ github.event.inputs.sync_target == matrix.image_tag }}"
+          IS_CONFIG_SCHEDULED="${{ matrix.scheduled_sync }}"
+          
+          if [ "$IS_SCHEDULE" = "true" ]; then
+            if [ "$IS_CONFIG_SCHEDULED" = "true" ]; then
+              echo "exec=true" >> $GITHUB_OUTPUT
+            else
+              echo "exec=false" >> $GITHUB_OUTPUT
+            fi
+          elif [ "$SYNC_ALL" = "true" ] || [ "$SYNC_MATCH" = "true" ]; then
+            echo "exec=true" >> $GITHUB_OUTPUT
+          else
+            echo "exec=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Login to GHCR
+        if: steps.should_run.outputs.exec == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Aliyun Registry
+        if: steps.should_run.outputs.exec == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: registry.cn-beijing.aliyuncs.com
+          username: ${{ secrets.ALIYUN_DOCKER_USERNAME }}
+          password: ${{ secrets.ALIYUN_DOCKER_PASSWORD }}
+
+      - name: Setup crane
+        if: steps.should_run.outputs.exec == 'true'
+        uses: imjasonh/setup-crane@v0.4
+
+      - name: Atomic Pull and Push
+        id: check_sync
+        if: steps.should_run.outputs.exec == 'true'
+        run: |
+          # 1. 初始化基础变量
+          # 使用 printf 处理矩阵中的换行符并存入数组
+          readarray -t SOURCES <<< "$(echo -e "${{ matrix.source_list }}")"
+          PLATFORMS=("amd64" "arm64")
+          
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          GHCR_BASE="ghcr.io/${OWNER_LOWER}/${{ matrix.image_tag }}"
+          ALIYUN_BASE="${{ matrix.aliyun_path }}"
+
+          SUCCESS=false
+
+          # 获取某个仓库指定 tag (默认 latest) 的 Config Digest 组合 (amd64-arm64)，不存在则返回 not_found
+          get_combined_config() {
+            local REF_BASE="$1"
+            local TAG="${2:-latest}"
+            local RAW
+            RAW=$(docker buildx imagetools inspect "$REF_BASE:$TAG" --raw 2>/dev/null || echo "")
+            if [ -z "$RAW" ]; then
+              echo "not_found"
+              return
+            fi
+            local AMD64_CONFIG ARM64_CONFIG
+            AMD64_CONFIG=$(echo "$RAW" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest' | xargs -I {} docker buildx imagetools inspect "$REF_BASE@{}" --raw | jq -r '.config.digest' || echo "not_found")
+            ARM64_CONFIG=$(echo "$RAW" | jq -r '.manifests[] | select(.platform.architecture=="arm64") | .digest' | xargs -I {} docker buildx imagetools inspect "$REF_BASE@{}" --raw | jq -r '.config.digest' || echo "not_found")
+            echo "${AMD64_CONFIG}-${ARM64_CONFIG}"
+          }
+
+          # 在上游仓库版本号最高的前 30 个 tag (如 2.3.45) 中查找与源镜像 digest 相同的那个，找不到则输出空
+          resolve_version() {
+            local SRC="$1"
+            local REPO="${SRC%:*}"
+            local SRC_DIGEST t
+            SRC_DIGEST=$(crane digest "$SRC" 2>/dev/null) || return 0
+            for t in $(crane ls "$REPO" 2>/dev/null | grep -E '^v?[0-9]+(\.[0-9]+)+$' | sort -Vr | head -n 30); do
+              if [ "$(crane digest "$REPO:$t" 2>/dev/null)" = "$SRC_DIGEST" ]; then
+                echo "$t"
+                return 0
+              fi
+            done
+            return 0
+          }
+
+          for CURRENT_SOURCE in "${SOURCES[@]}"; do
+            [ -z "$CURRENT_SOURCE" ] && continue
+            echo ">>>> [${{ matrix.image_tag }}] Checking source: $CURRENT_SOURCE"
+          
+            # 2. 获取上游 Config Digest (深层哈希校验)
+            NEW_AMD64_DESCRIPTOR=$(docker buildx imagetools inspect "$CURRENT_SOURCE" --raw | jq -cer --arg name "$CURRENT_SOURCE" '.manifests[] | select(.platform.architecture=="amd64" and .platform.os=="linux") | . + {name:$name}' || echo "failed")
+            NEW_ARM64_DESCRIPTOR=$(docker buildx imagetools inspect "$CURRENT_SOURCE" --raw | jq -cer --arg name "$CURRENT_SOURCE" '.manifests[] | select(.platform.architecture=="arm64" and .platform.os=="linux") | . + {name:$name}' || echo "failed")
+            NEW_AMD64_DIGEST=$(printf '%s' "$NEW_AMD64_DESCRIPTOR" | jq -er '.digest' || echo "failed")
+            NEW_ARM64_DIGEST=$(printf '%s' "$NEW_ARM64_DESCRIPTOR" | jq -er '.digest' || echo "failed")
+            NEW_AMD64_CONFIG=$(docker buildx imagetools inspect "$CURRENT_SOURCE@$NEW_AMD64_DIGEST" --raw | jq -er '.config.digest' || echo "failed")
+            NEW_ARM64_CONFIG=$(docker buildx imagetools inspect "$CURRENT_SOURCE@$NEW_ARM64_DIGEST" --raw | jq -er '.config.digest' || echo "failed")
+            NEW_COMBINED="${NEW_AMD64_CONFIG}-${NEW_ARM64_CONFIG}"
+
+            # 3. 获取 GHCR 与阿里云现有 Config Digest，两边都需与上游一致才跳过
+            OLD_COMBINED=$(get_combined_config "$GHCR_BASE")
+            ALIYUN_OLD_COMBINED=$(get_combined_config "$ALIYUN_BASE")
+          
+            echo "Upstream Config Combined: $NEW_COMBINED"
+            echo "Your GHCR Config Combined: $OLD_COMBINED"
+            echo "Your Aliyun Config Combined: $ALIYUN_OLD_COMBINED"
+
+            # 4. 判定逻辑
+            if [[ "$NEW_COMBINED" != *"failed"* ]] && [ "$NEW_COMBINED" == "$OLD_COMBINED" ] && [ "$NEW_COMBINED" == "$ALIYUN_OLD_COMBINED" ]; then
+              echo ">>>> Deep content check: Config digests match! No sync needed."
+              echo "skip_next_steps=true" >> $GITHUB_OUTPUT
+              SUCCESS=true
+              break 
+            fi
+          
+            # 5. 执行同步逻辑
+            # latest 源：查找上游版本号 (如 2.3.45) 作为额外标签
+            # 固定版本源 (如 nginx:1.28-alpine3.23-slim)：直接使用源的 tag 作为额外标签
+            VERSION=""
+            if [[ "$CURRENT_SOURCE" == *":latest" ]]; then
+              VERSION=$(resolve_version "$CURRENT_SOURCE")
+            else
+              VERSION="${CURRENT_SOURCE##*:}"
+            fi
+            echo "Extra version tag: ${VERSION:-none}"
+
+            ATTEMPT_FAILED=false
+            for arch in "${PLATFORMS[@]}"; do
+              echo "Pulling $arch from $CURRENT_SOURCE..."
+              if ! docker pull --platform linux/$arch $CURRENT_SOURCE; then
+                echo "!! Failed to pull $arch. Trying next source if available."
+                ATTEMPT_FAILED=true
+                break 
+              fi
+            done
+          
+            if [ "$ATTEMPT_FAILED" = false ]; then
+              echo ">>>> Pull success. Creating amd64/arm64-only index (attestations excluded)..."
+              # crane keeps only the listed platforms, which drops OCI attestation manifests.
+              # Aliyun rejects those manifests with "unknown manifest class".
+              crane index filter "$CURRENT_SOURCE" \
+                --platform linux/amd64 --platform linux/arm64 \
+                -t "${GHCR_BASE}:latest"
+              crane index filter "$CURRENT_SOURCE" \
+                --platform linux/amd64 --platform linux/arm64 \
+                -t "${ALIYUN_BASE}:latest"
+
+              if [ -n "$VERSION" ]; then
+                for REG_BASE in "$GHCR_BASE" "$ALIYUN_BASE"; do
+                  crane index filter "$CURRENT_SOURCE" \
+                    --platform linux/amd64 --platform linux/arm64 \
+                    -t "${REG_BASE}:${VERSION}"
+                done
+              fi
+
+              SUCCESS=true
+              echo "skip_next_steps=true" >> $GITHUB_OUTPUT
+              break
+            fi
+            docker image prune -f
+          done
+          
+          if [ "$SUCCESS" = false ]; then
+            echo "Error: All sources for ${{ matrix.image_tag }} failed."
+            exit 1
+          fi
