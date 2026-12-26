@@ -299,8 +299,10 @@ remote_execute() {
                 break 2
             fi
             if ((attempt < max_attempts)); then
-                echo_warn "下载失败（第 ${attempt}/${max_attempts} 次），2 秒后重试..."
-                sleep 2
+                # 指数退避：第 1 次失败等 1 秒，第 2 次失败等 2 秒
+                local delay=$((1 << (attempt - 1)))
+                echo_warn "下载失败（第 ${attempt}/${max_attempts} 次），${delay} 秒后重试..."
+                sleep "$delay"
             fi
         done
         echo_warn "从 ${base_url} 下载失败，尝试备用源..."
