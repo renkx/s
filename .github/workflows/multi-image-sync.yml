@@ -12,7 +12,6 @@ on:
         options:
           - all
           - nginx
-          - smartdns
           - watchtower
           - subconverter-extended
   schedule:
@@ -35,12 +34,6 @@ jobs:
             scheduled_sync: true
             source_list: "nginx:1.28-alpine3.23-slim"
             aliyun_path: "registry.cn-beijing.aliyuncs.com/renkx/nginx"
-
-          - image_tag: "smartdns"
-            # 参加定时同步
-            scheduled_sync: true
-            source_list: "pymumu/smartdns:latest"
-            aliyun_path: "registry.cn-beijing.aliyuncs.com/renkx/smartdns"
 
           - image_tag: "watchtower"
             # 参加定时同步
@@ -148,6 +141,7 @@ jobs:
           for CURRENT_SOURCE in "${SOURCES[@]}"; do
             [ -z "$CURRENT_SOURCE" ] && continue
             echo ">>>> [${{ matrix.image_tag }}] Checking source: $CURRENT_SOURCE"
+
           
             # 2. 获取上游 Config Digest (深层哈希校验)
             NEW_AMD64_DESCRIPTOR=$(docker buildx imagetools inspect "$CURRENT_SOURCE" --raw | jq -cer --arg name "$CURRENT_SOURCE" '.manifests[] | select(.platform.architecture=="amd64" and .platform.os=="linux") | . + {name:$name}' || echo "failed")
