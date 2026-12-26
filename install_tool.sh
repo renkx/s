@@ -286,9 +286,12 @@ remote_execute() {
     for base_url in "${base_urls[@]}"; do
         echo_info "正在获取脚本: ${file_path} (${base_url}) ..."
         for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-            if curl -fsS --proto '=https' --tlsv1.2 \
+            # -L: Gitee 等镜像会 302 跳转到带签名的真实地址，不跟随就会拿到跳转页
+            # 首字节为 "<" 说明拿到的是 HTML（跳转页/错误页），不是脚本，同样视为失败
+            if curl -fsSL --proto '=https' --tlsv1.2 \
                 --connect-timeout 10 --max-time 120 \
-                -o "$temp_file" "${base_url}/${file_path}" 2>/dev/null; then
+                -o "$temp_file" "${base_url}/${file_path}" 2>/dev/null \
+                && [[ "$(head -c 1 "$temp_file")" != "<" ]]; then
                 downloaded=1
                 if ((attempt > 1)); then
                     echo_info "第 ${attempt} 次尝试下载成功（前面的临时错误已自动重试）"
