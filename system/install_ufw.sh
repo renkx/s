@@ -594,10 +594,10 @@ action = iptables-ipset[name=nginx-444, type=allports, protocol="tcp,udp", block
 filter = nginx-http-444
 logpath = $nginx_http_access_log
 backend = pyinotify
-# 既然是手动 return 444 的，误伤概率极低，可以设得严一点
-bantime = 30d
+# 444 既包括扫描器，也包括不在白名单内的 UA 访问 /sub/；家人偶发的 444 不应立即封禁，因此阈值放宽到 5 次/10 分钟，封禁 1 天
+bantime = 1d
 findtime = 10m
-maxretry = 2
+maxretry = 5
 
 [nginx-bad-request]
 enabled = true
