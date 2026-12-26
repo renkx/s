@@ -1,0 +1,19 @@
+FROM alpine:3
+
+ARG FRP_VERSION
+ARG TZ
+# Docker 构建时会自动注入 TARGETARCH (amd64, arm64 等)
+ARG TARGETARCH
+
+RUN apk --no-cache add wget bash tzdata \
+    && cp "/usr/share/zoneinfo/$TZ" /etc/localtime \
+    && echo "$TZ" > /etc/timezone \
+    # 根据架构动态下载对应的二进制文件
+    && wget https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_${FRP_VERSION}_linux_${TARGETARCH}.tar.gz -O /tmp/frp.tar.gz \
+    && tar -xzf /tmp/frp.tar.gz -C /tmp \
+    && mv /tmp/frp_${FRP_VERSION}_linux_${TARGETARCH} /frp \
+    && rm -rf /tmp/* \
+    && chown -R root:root /frp \
+    && chmod -R 755 /frp
+
+WORKDIR /frp
