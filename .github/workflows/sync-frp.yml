@@ -1,0 +1,160 @@
+name: Sync FRP Images
+
+on:
+  workflow_dispatch:
+  # 每天 UTC 22:30（北京时间 06:30）自动触发
+  schedule:
+    - cron: '30 22 * * *'
+
+concurrency:
+  group: sync-frp
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [frps, frpc]
+
+    env:
+      SOURCE_REPO: ghcr.io/fatedier/${{ matrix.image }}
+      CRANE_IMAGE: gcr.io/go-containerregistry/crane@sha256:fc86bcad43a000c2a1ca926a1e167db26c053cebc3fa5d14285c72773fb8c11d
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Setup crane
+        uses: imjasonh/setup-crane@v0.4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Aliyun Registry
+        uses: docker/login-action@v3
+        with:
+          registry: registry.cn-beijing.aliyuncs.com
+          username: ${{ secrets.ALIYUN_DOCKER_USERNAME }}
+          password: ${{ secrets.ALIYUN_DOCKER_PASSWORD }}
+
+      - name: Resolve max upstream version and check changes
+        id: check
+        run: |
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          GHCR_DEST="ghcr.io/${OWNER_LOWER}/${{ matrix.image }}"
+          ALIYUN_DEST="registry.cn-beijing.aliyuncs.com/renkx/${{ matrix.image }}"
+
+          # 上游没有 latest tag，取语义化版本号最大的 tag 作为 latest
+          VERSION=$(crane ls "${SOURCE_REPO}" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          if [ -z "$VERSION" ]; then
+            echo "错误：未在 ${SOURCE_REPO} 中找到版本号 tag！"
+            exit 1
+          fi
+          echo "上游最大版本: ${SOURCE_REPO}:${VERSION}"
+
+          # 列出所有 Linux 真实平台的 config digest；index 重建后整体 digest 会变，所以比较 config digest
+          platform_configs() {
+            local REF="$1"
+            docker buildx imagetools inspect "$REF" --raw 2>/dev/null |
+              jq -er '.manifests[] | select(.platform.os=="linux" and .platform.architecture!="unknown") | "\(.platform.architecture)\(.platform.variant // "")=\(.digest)"' 2>/dev/null |
+              while IFS='=' read -r PLATFORM DIGEST; do
+                CFG=$(docker buildx imagetools inspect "${REF%:*}@${DIGEST}" --raw 2>/dev/null | jq -er '.config.digest' || echo "not_found")
+                echo "${PLATFORM}=${CFG}"
+              done | sort
+          }
+
+          SOURCE_CFG=$(platform_configs "${SOURCE_REPO}:${VERSION}")
+          GHCR_VER_CFG=$(platform_configs "${GHCR_DEST}:${VERSION}")
+          GHCR_LATEST_CFG=$(platform_configs "${GHCR_DEST}:latest")
+          ALIYUN_VER_CFG=$(platform_configs "${ALIYUN_DEST}:${VERSION}")
+          ALIYUN_LATEST_CFG=$(platform_configs "${ALIYUN_DEST}:latest")
+
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$SOURCE_CFG" ] && [[ "$SOURCE_CFG" != *"not_found"* ]] &&
+             [ "$SOURCE_CFG" = "$GHCR_VER_CFG" ] && [ "$SOURCE_CFG" = "$GHCR_LATEST_CFG" ] &&
+             [ "$SOURCE_CFG" = "$ALIYUN_VER_CFG" ] && [ "$SOURCE_CFG" = "$ALIYUN_LATEST_CFG" ]; then
+            echo "上游版本 ${VERSION} 未变化，跳过同步。"
+            echo "need_sync=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "need_sync=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sync Image without Rebuild
+        if: steps.check.outputs.need_sync == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.VERSION }}
+        run: |
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          GHCR_DEST="ghcr.io/${OWNER_LOWER}/${{ matrix.image }}"
+          ALIYUN_DEST="registry.cn-beijing.aliyuncs.com/renkx/${{ matrix.image }}"
+
+          echo "=========================================="
+          echo "源镜像: ${SOURCE_REPO}:${VERSION}"
+          echo "目标 GHCR: ${GHCR_DEST}:latest 和 ${GHCR_DEST}:${VERSION}"
+          echo "目标 阿里云: ${ALIYUN_DEST}:latest 和 ${ALIYUN_DEST}:${VERSION}"
+          echo "=========================================="
+
+          # 只取真实 Linux 平台 manifest，排除 attestation/空 manifest（阿里云会拒绝这些 manifest）。
+          SOURCE_DIGEST_LIST=$(docker buildx imagetools inspect "${SOURCE_REPO}:${VERSION}" --raw |
+            jq -er '.manifests[] |
+              select(.platform.os == "linux" and .platform.architecture != "unknown") |
+              select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest") |
+              .digest')
+
+          if [ -z "$SOURCE_DIGEST_LIST" ]; then
+            echo "错误：未找到可同步的 Linux 平台 manifest！"
+            exit 1
+          fi
+
+          mapfile -t SOURCE_DIGESTS <<< "$SOURCE_DIGEST_LIST"
+          CRANE_MANIFEST_ARGS=()
+          for digest in "${SOURCE_DIGESTS[@]}"; do
+            CRANE_MANIFEST_ARGS+=(--manifest "${SOURCE_REPO}@${digest}")
+          done
+
+          DOCKER_CONFIG_DIR="${DOCKER_CONFIG:-${HOME}/.docker}"
+          if [ ! -f "${DOCKER_CONFIG_DIR}/config.json" ]; then
+            echo "错误：未找到 Docker 登录配置 ${DOCKER_CONFIG_DIR}/config.json！"
+            exit 1
+          fi
+
+          sync_index() {
+            local target="$1"
+            docker run --rm \
+              --user 0 \
+              --volume "${DOCKER_CONFIG_DIR}:/root/.docker:ro" \
+              "$CRANE_IMAGE" \
+              index append "${CRANE_MANIFEST_ARGS[@]}" --tag "${target}:latest"
+            docker run --rm \
+              --user 0 \
+              --volume "${DOCKER_CONFIG_DIR}:/root/.docker:ro" \
+              "$CRANE_IMAGE" \
+              index append "${CRANE_MANIFEST_ARGS[@]}" --tag "${target}:${VERSION}"
+          }
+
+          sync_index "${GHCR_DEST}"
+          sync_index "${ALIYUN_DEST}"
+
+          # 推送后校验：4 个引用都必须能解析，且 digest 与 GHCR 版本号一致
+          EXPECTED_DIGEST=$(crane digest "${GHCR_DEST}:${VERSION}")
+          for ref in "${GHCR_DEST}:latest" "${GHCR_DEST}:${VERSION}" "${ALIYUN_DEST}:latest" "${ALIYUN_DEST}:${VERSION}"; do
+            ACTUAL_DIGEST=$(crane digest "$ref")
+            if [ "$ACTUAL_DIGEST" != "$EXPECTED_DIGEST" ]; then
+              echo "错误：校验失败 $ref digest=$ACTUAL_DIGEST，期望 $EXPECTED_DIGEST"
+              exit 1
+            fi
+            echo "校验通过: $ref"
+          done
+
+          echo "${{ matrix.image }} 同步成功！"
