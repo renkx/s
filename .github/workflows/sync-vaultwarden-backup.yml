@@ -2,9 +2,9 @@ name: Sync VaultWarden Backup Image
 
 on:
   workflow_dispatch:
-  # 每 2 天的 UTC 02:30（北京时间 10:30）自动触发
+  # 每天的 UTC 02:30（北京时间 10:30）自动触发
   schedule:
-    - cron: '30 2 */2 * *'
+    - cron: '30 2 * * *'
 
 concurrency:
   group: sync-vaultwarden-backup
