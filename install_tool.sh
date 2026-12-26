@@ -275,16 +275,37 @@ remote_execute() {
     }
     TEMP_FILES+=("$temp_file")
 
-    local base_url="https://raw.githubusercontent.com/renkx/s/main"
-    [[ "$IsGlobal" != "1" ]] && base_url="https://gitee.com/renkx/ss/raw/main"
+    local github_url="https://raw.githubusercontent.com/renkx/s/main"
+    local gitee_url="https://gitee.com/renkx/ss/raw/main"
+    local base_urls=("$github_url" "$gitee_url")
+    [[ "$IsGlobal" != "1" ]] && base_urls=("$gitee_url" "$github_url")
 
-    echo_info "正在获取脚本: ${file_path} ..."
+    # 源站偶发 503 等临时错误：每个源最多尝试 3 次，失败后切换到另一个源；
+    # 重试由脚本自己完成，便于在日志中说明异常后又成功的情况
+    local downloaded=0 base_url attempt max_attempts=3
+    for base_url in "${base_urls[@]}"; do
+        echo_info "正在获取脚本: ${file_path} (${base_url}) ..."
+        for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+            if curl -fsS --proto '=https' --tlsv1.2 \
+                --connect-timeout 10 --max-time 120 \
+                -o "$temp_file" "${base_url}/${file_path}" 2>/dev/null; then
+                downloaded=1
+                if ((attempt > 1)); then
+                    echo_info "第 ${attempt} 次尝试下载成功（前面的临时错误已自动重试）"
+                fi
+                break 2
+            fi
+            if ((attempt < max_attempts)); then
+                echo_warn "下载失败（第 ${attempt}/${max_attempts} 次），2 秒后重试..."
+                sleep 2
+            fi
+        done
+        echo_warn "从 ${base_url} 下载失败，尝试备用源..."
+    done
 
-    if ! curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
-        --connect-timeout 10 --max-time 120 \
-        -o "$temp_file" "${base_url}/${file_path}"; then
+    if [[ "$downloaded" != "1" ]]; then
         rm -f "$temp_file"
-        echo_error "脚本下载失败，请检查网络连接。"
+        echo_error "脚本下载失败，请检查网络连接或稍后重试。"
         return 1
     fi
 
