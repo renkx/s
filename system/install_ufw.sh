@@ -552,18 +552,16 @@ enabled = true
 port = $current_ssh_ports
 # 设定日志抓取后端为 systemd，去读取系统的 journald，sshd需要这个
 backend = systemd
-# 封禁时长：30天
-bantime = 30d
+# 封禁时长：1天
+bantime = 1d
 # 检测窗口：30分钟内达到 maxretry 次则执行封禁
 findtime = 30m
-# 允许失败的最大次数
-maxretry = 2
+# 允许失败的最大次数：密钥登录下密码失败风险低，放宽以免误操作自锁
+maxretry = 5
 
 # 针对 Stream TCP 层探测（127.0.0.1:9）
 [nginx-stream-nine-tcp]
 enabled = true
-# 1. 显式拆分 Action，确保同时封锁 TCP 和 UDP (HTTP/3)
-# 2. 使用数字端口 80,443 避免服务名解析失败
 action = iptables-ipset[name=nginx-stream-nine-tcp, type=allports, protocol="tcp,udp", blocktype=DROP]
 filter = nginx-stream-nine-tcp
 logpath = $nginx_stream_error_log
@@ -575,8 +573,6 @@ maxretry = 10
 # 针对 Stream UDP 层探测（127.0.0.1:9）
 [nginx-stream-nine-udp]
 enabled = true
-# 1. 显式拆分 Action，确保同时封锁 TCP 和 UDP (HTTP/3)
-# 2. 使用数字端口 80,443 避免服务名解析失败
 action = iptables-ipset[name=nginx-stream-nine-udp, type=allports, protocol="tcp,udp", blocktype=DROP]
 filter = nginx-stream-nine-udp
 logpath = $nginx_stream_error_log
@@ -588,8 +584,6 @@ maxretry = 10
 # 针对 HTTP 层陷阱（444）
 [nginx-444]
 enabled = true
-# 1. 显式拆分 Action，确保同时封锁 TCP 和 UDP (HTTP/3)
-# 2. 使用数字端口 80,443 避免服务名解析失败
 action = iptables-ipset[name=nginx-444, type=allports, protocol="tcp,udp", blocktype=DROP]
 filter = nginx-http-444
 logpath = $nginx_http_access_log
@@ -601,8 +595,6 @@ maxretry = 5
 
 [nginx-bad-request]
 enabled = true
-# 1. 显式拆分 Action，确保同时封锁 TCP 和 UDP (HTTP/3)
-# 2. 使用数字端口 80,443 避免服务名解析失败
 action = iptables-ipset[name=nginx-bad-request, type=allports, protocol="tcp,udp", blocktype=DROP]
 filter = nginx-http-bad-request
 logpath = $nginx_http_access_log
@@ -613,8 +605,6 @@ maxretry = 5
 
 [nginx-cc]
 enabled = true
-# 1. 显式拆分 Action，确保同时封锁 TCP 和 UDP (HTTP/3)
-# 2. 使用数字端口 80,443 避免服务名解析失败
 action = iptables-ipset[name=nginx-cc, type=allports, protocol="tcp,udp", blocktype=DROP]
 filter = nginx-http-cc
 logpath = $nginx_http_access_log
@@ -623,8 +613,8 @@ backend = pyinotify
 bantime = 2h
 # 10 分钟观察期
 findtime = 10m
-# 允许 1000 次请求 (排除掉图片 js 后，1000 次足以应对绝大多数高频)
-maxretry = 1000
+# 允许 100 次请求；高频 CC 主要由 nginx limit_req 兜底，此处仅作为 fail2ban 层的二道防线
+maxretry = 100
 EOF
 
   # 仅在 Fail2ban 配置文件发生变化时重启服务，避免无意义的中断。
