@@ -2,8 +2,8 @@ name: Keepalive Workflow
 
 on:
   schedule:
-    # 每 30 天运行一次（在 60 天限制内保活）
-    - cron: '0 0 */30 * *'
+    # 每月 1 号和 15 号运行（间隔约 14 天，远小于 60 天限制）
+    - cron: '0 0 1,15 * *'
   workflow_dispatch:
 
 jobs:
@@ -17,8 +17,8 @@ jobs:
 
       - name: Set up Git config
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "renkx"
+          git config --global user.email "26194193+renkx@users.noreply.github.com"
 
       - name: Create an empty commit on a dedicated keepalive branch
         run: |
