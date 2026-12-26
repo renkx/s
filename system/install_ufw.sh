@@ -152,9 +152,9 @@ EOF
   # 防高频 CC 攻击
   write_with_diff /etc/fail2ban/filter.d/nginx-http-cc.conf 0644 FAIL2BAN_CHANGED <<EOF
 [Definition]
-# 1. 增加了对 HTTP 版本的匹配，更加严谨
-# 2. 依然保留 200/3xx，作为 CC 的兜底逻辑
-failregex = ^<HOST> - \S+ \[.*\] "(?:GET|POST|HEAD|OPTIONS) \S+ HTTP/\d(?:\.\d)?" (?:200|301|302|404|403|429)
+# 仅统计异常响应（403/404/429），不统计 200/3xx，避免误封正常的监控 agent 轮询和后台操作
+# 高频 CC 由 nginx limit_req 处理
+failregex = ^<HOST> - \S+ \[.*\] "(?:GET|POST|HEAD|OPTIONS) \S+ HTTP/\d(?:\.\d)?" (?:403|404|429)
 
 # 覆盖所有常见的静态资源后缀
 ignoreregex = \.(?:jpg|jpeg|png|gif|ico|css|js|woff2?|ttf|svg|mp4|webm|map|json|xml)(?:\?.*)?(?=\s|")
