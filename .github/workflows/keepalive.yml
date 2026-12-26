@@ -2,26 +2,14 @@ name: Keepalive Workflow
 
 on:
   schedule:
-    # 每月 1 号和 15 号运行（间隔约 14 天，远小于 60 天限制）
-    - cron: '0 0 1,15 * *'
+    - cron: '0 0 * * *'
   workflow_dispatch:
 
 jobs:
   keepalive:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      actions: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Git config
-        run: |
-          git config --global user.name "renkx"
-          git config --global user.email "26194193+renkx@users.noreply.github.com"
-
-      - name: Create an empty commit on a dedicated keepalive branch
-        run: |
-          git switch --orphan keepalive
-          git commit --allow-empty -m "chore: refresh github actions keepalive timer"
-          git push --force origin HEAD:keepalive
+      - uses: liskin/gh-workflow-keepalive@v1
