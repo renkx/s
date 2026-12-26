@@ -17,12 +17,10 @@ jobs:
       contents: read
       packages: write
 
-    env:
-      IMAGE_TAG: nginx
-      SOURCE_LIST: nginx:1.28-alpine3.23-slim
-      ALIYUN_PATH: registry.cn-beijing.aliyuncs.com/renkx/nginx
-
     steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Login to GHCR
         uses: docker/login-action@v3
         with:
@@ -40,103 +38,135 @@ jobs:
       - name: Setup crane
         uses: imjasonh/setup-crane@v0.4
 
-      - name: Atomic Pull and Push
-        id: check_sync
+      - name: Check upstream stable changed
+        id: check
         run: |
-          # 1. 初始化基础变量
-          readarray -t SOURCES <<< "$(echo -e "$SOURCE_LIST")"
-          PLATFORMS=("amd64" "arm64")
-
           OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          GHCR_BASE="ghcr.io/${OWNER_LOWER}/${IMAGE_TAG}"
-          ALIYUN_BASE="${ALIYUN_PATH}"
+          UPSTREAM="docker.io/library/nginx:stable-alpine-slim"
+          GHCR_DEST="ghcr.io/${OWNER_LOWER}/nginx"
+          ALIYUN_DEST="registry.cn-beijing.aliyuncs.com/renkx/nginx"
 
-          SUCCESS=false
-
-          # 获取某个仓库指定 tag (默认 latest) 的 Config Digest 组合 (amd64-arm64)，不存在则返回 not_found
-          get_combined_config() {
-            local REF_BASE="$1"
-            local TAG="${2:-latest}"
-            local RAW
-            RAW=$(docker buildx imagetools inspect "$REF_BASE:$TAG" --raw 2>/dev/null || echo "")
-            if [ -z "$RAW" ]; then
-              echo "not_found"
-              return
-            fi
-            local AMD64_CONFIG ARM64_CONFIG
-            AMD64_CONFIG=$(echo "$RAW" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest' | xargs -I {} docker buildx imagetools inspect "$REF_BASE@{}" --raw | jq -r '.config.digest' || echo "not_found")
-            ARM64_CONFIG=$(echo "$RAW" | jq -r '.manifests[] | select(.platform.architecture=="arm64") | .digest' | xargs -I {} docker buildx imagetools inspect "$REF_BASE@{}" --raw | jq -r '.config.digest' || echo "not_found")
-            echo "${AMD64_CONFIG}-${ARM64_CONFIG}"
+          # 取某平台 manifest 的 config digest；index 重建后整体 digest 会变，所以比较 config digest
+          platform_config() {
+            local REF="$1" ARCH="$2" DIGEST
+            DIGEST=$(docker buildx imagetools inspect "$REF" --raw 2>/dev/null |
+              jq -er --arg a "$ARCH" '.manifests[] | select(.platform.os=="linux" and .platform.architecture==$a) | .digest') || { echo "not_found"; return; }
+            docker buildx imagetools inspect "${REF%:*}@${DIGEST}" --raw 2>/dev/null | jq -er '.config.digest' || echo "not_found"
           }
 
-          for CURRENT_SOURCE in "${SOURCES[@]}"; do
-            [ -z "$CURRENT_SOURCE" ] && continue
-            echo ">>>> [${IMAGE_TAG}] Checking source: $CURRENT_SOURCE"
+          combined_config() {
+            echo "$(platform_config "$1" amd64)-$(platform_config "$1" arm64)"
+          }
 
-            # 2. 获取上游 Config Digest (深层哈希校验)
-            NEW_AMD64_DESCRIPTOR=$(docker buildx imagetools inspect "$CURRENT_SOURCE" --raw | jq -cer --arg name "$CURRENT_SOURCE" '.manifests[] | select(.platform.architecture=="amd64" and .platform.os=="linux") | . + {name:$name}' || echo "failed")
-            NEW_ARM64_DESCRIPTOR=$(docker buildx imagetools inspect "$CURRENT_SOURCE" --raw | jq -cer --arg name "$CURRENT_SOURCE" '.manifests[] | select(.platform.architecture=="arm64" and .platform.os=="linux") | . + {name:$name}' || echo "failed")
-            NEW_AMD64_DIGEST=$(printf '%s' "$NEW_AMD64_DESCRIPTOR" | jq -er '.digest' || echo "failed")
-            NEW_ARM64_DIGEST=$(printf '%s' "$NEW_ARM64_DESCRIPTOR" | jq -er '.digest' || echo "failed")
-            NEW_AMD64_CONFIG=$(docker buildx imagetools inspect "$CURRENT_SOURCE@$NEW_AMD64_DIGEST" --raw | jq -er '.config.digest' || echo "failed")
-            NEW_ARM64_CONFIG=$(docker buildx imagetools inspect "$CURRENT_SOURCE@$NEW_ARM64_DIGEST" --raw | jq -er '.config.digest' || echo "failed")
-            NEW_COMBINED="${NEW_AMD64_CONFIG}-${NEW_ARM64_CONFIG}"
+          UPSTREAM_COMBINED=$(combined_config "$UPSTREAM")
+          GHCR_COMBINED=$(combined_config "${GHCR_DEST}:latest")
+          ALIYUN_COMBINED=$(combined_config "${ALIYUN_DEST}:latest")
 
-            # 3. 获取 GHCR 与阿里云现有 Config Digest，两边都需与上游一致才跳过
-            OLD_COMBINED=$(get_combined_config "$GHCR_BASE")
-            ALIYUN_OLD_COMBINED=$(get_combined_config "$ALIYUN_BASE")
+          echo "上游: $UPSTREAM_COMBINED"
+          echo "GHCR: $GHCR_COMBINED"
+          echo "阿里云: $ALIYUN_COMBINED"
 
-            echo "Upstream Config Combined: $NEW_COMBINED"
-            echo "Your GHCR Config Combined: $OLD_COMBINED"
-            echo "Your Aliyun Config Combined: $ALIYUN_OLD_COMBINED"
+          if [[ "$UPSTREAM_COMBINED" != *"not_found"* ]] && [ "$UPSTREAM_COMBINED" = "$GHCR_COMBINED" ] && [ "$UPSTREAM_COMBINED" = "$ALIYUN_COMBINED" ]; then
+            echo "上游 stable 未变化，跳过同步。"
+            echo "need_sync=false" >> $GITHUB_OUTPUT
+          else
+            echo "need_sync=true" >> $GITHUB_OUTPUT
+          fi
 
-            # 4. 判定逻辑
-            if [[ "$NEW_COMBINED" != *"failed"* ]] && [ "$NEW_COMBINED" == "$OLD_COMBINED" ] && [ "$NEW_COMBINED" == "$ALIYUN_OLD_COMBINED" ]; then
-              echo ">>>> Deep content check: Config digests match! No sync needed."
-              SUCCESS=true
+      - name: Get upstream stable version
+        id: get_version
+        if: steps.check.outputs.need_sync == 'true'
+        run: |
+          SOURCE_REPO="docker.io/library/nginx"
+          echo "正在查询 ${SOURCE_REPO}:stable-alpine-slim 对应的版本号..."
+
+          STABLE_DIGEST=$(crane digest "${SOURCE_REPO}:stable-alpine-slim")
+
+          # 只比对形如 1.30.9-alpine-slim 的版本号 tag，取版本号最高的前 30 个再比对 digest
+          VERSION=""
+          for t in $(crane ls "${SOURCE_REPO}" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+-alpine-slim$' | sort -Vr | head -n 30); do
+            if [ "$(crane digest "${SOURCE_REPO}:${t}" 2>/dev/null)" = "$STABLE_DIGEST" ]; then
+              VERSION="$t"
               break
             fi
-
-            # 5. 执行同步逻辑：固定版本源直接使用源的 tag 作为额外标签
-            VERSION="${CURRENT_SOURCE##*:}"
-            echo "Extra version tag: ${VERSION}"
-
-            ATTEMPT_FAILED=false
-            for arch in "${PLATFORMS[@]}"; do
-              echo "Pulling $arch from $CURRENT_SOURCE..."
-              if ! docker pull --platform linux/$arch "$CURRENT_SOURCE"; then
-                echo "!! Failed to pull $arch. Trying next source if available."
-                ATTEMPT_FAILED=true
-                break
-              fi
-            done
-
-            if [ "$ATTEMPT_FAILED" = false ]; then
-              echo ">>>> Pull success. Creating amd64/arm64-only index (attestations excluded)..."
-              # crane keeps only the listed platforms, which drops OCI attestation manifests.
-              # Aliyun rejects those manifests with "unknown manifest class".
-              crane index filter "$CURRENT_SOURCE" \
-                --platform linux/amd64 --platform linux/arm64 \
-                -t "${GHCR_BASE}:latest"
-              crane index filter "$CURRENT_SOURCE" \
-                --platform linux/amd64 --platform linux/arm64 \
-                -t "${ALIYUN_BASE}:latest"
-
-              if [ -n "$VERSION" ]; then
-                for REG_BASE in "$GHCR_BASE" "$ALIYUN_BASE"; do
-                  crane index filter "$CURRENT_SOURCE" \
-                    --platform linux/amd64 --platform linux/arm64 \
-                    -t "${REG_BASE}:${VERSION}"
-                done
-              fi
-
-              SUCCESS=true
-              break
-            fi
-            docker image prune -f
           done
 
-          if [ "$SUCCESS" = false ]; then
-            echo "Error: All sources for ${IMAGE_TAG} failed."
+          if [ -z "$VERSION" ]; then
+            echo "错误：在最新 30 个版本号 tag 中未找到与 stable-alpine-slim 相同 digest 的版本！"
             exit 1
           fi
+
+          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+          echo "stable-alpine-slim 对应版本: $VERSION (digest: $STABLE_DIGEST)"
+
+      - name: Sync Image without Rebuild
+        if: steps.check.outputs.need_sync == 'true'
+        run: |
+          SOURCE_REPO="docker.io/library/nginx"
+          VERSION="${{ steps.get_version.outputs.VERSION }}"
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+
+          GHCR_DEST="ghcr.io/${OWNER_LOWER}/nginx"
+          ALIYUN_DEST="registry.cn-beijing.aliyuncs.com/renkx/nginx"
+
+          SOURCE_IMAGE="${SOURCE_REPO}:stable-alpine-slim"
+
+          echo "=========================================="
+          echo "源镜像: ${SOURCE_IMAGE}"
+          echo "目标 GHCR: ${GHCR_DEST}:latest、${GHCR_DEST}:stable-alpine-slim 和 ${GHCR_DEST}:${VERSION}"
+          echo "目标 阿里云: ${ALIYUN_DEST}:latest、${ALIYUN_DEST}:stable-alpine-slim 和 ${ALIYUN_DEST}:${VERSION}"
+          echo "=========================================="
+
+          # 只取真实 Linux 平台 manifest，排除 attestation/空 manifest（阿里云会拒绝这些 manifest）。
+          SOURCE_DIGEST_LIST=$(docker buildx imagetools inspect "${SOURCE_IMAGE}" --raw |
+            jq -er '.manifests[] |
+              select(.platform.os == "linux" and .platform.architecture != "unknown") |
+              select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest") |
+              .digest')
+
+          if [ -z "$SOURCE_DIGEST_LIST" ]; then
+            echo "错误：未找到可同步的 Linux 平台 manifest！"
+            exit 1
+          fi
+
+          mapfile -t SOURCE_DIGESTS <<< "$SOURCE_DIGEST_LIST"
+          CRANE_MANIFEST_ARGS=()
+          for digest in "${SOURCE_DIGESTS[@]}"; do
+            CRANE_MANIFEST_ARGS+=(--manifest "${SOURCE_REPO}@${digest}")
+          done
+
+          DOCKER_CONFIG_DIR="${DOCKER_CONFIG:-${HOME}/.docker}"
+          if [ ! -f "${DOCKER_CONFIG_DIR}/config.json" ]; then
+            echo "错误：未找到 Docker 登录配置 ${DOCKER_CONFIG_DIR}/config.json！"
+            exit 1
+          fi
+
+          sync_index() {
+            local target="$1" tag
+            for tag in latest stable-alpine-slim "${VERSION}"; do
+              docker run --rm \
+                --user 0 \
+                --volume "${DOCKER_CONFIG_DIR}:/root/.docker:ro" \
+                gcr.io/go-containerregistry/crane@sha256:fc86bcad43a000c2a1ca926a1e167db26c053cebc3fa5d14285c72773fb8c11d \
+                index append "${CRANE_MANIFEST_ARGS[@]}" --tag "${target}:${tag}"
+            done
+          }
+
+          sync_index "${GHCR_DEST}"
+          sync_index "${ALIYUN_DEST}"
+
+          # 推送后校验：6 个引用都必须能解析，且 digest 与 GHCR 版本号一致
+          EXPECTED_DIGEST=$(crane digest "${GHCR_DEST}:${VERSION}")
+          for dest in "$GHCR_DEST" "$ALIYUN_DEST"; do
+            for tag in latest stable-alpine-slim "$VERSION"; do
+              ref="${dest}:${tag}"
+              ACTUAL_DIGEST=$(crane digest "$ref")
+              if [ "$ACTUAL_DIGEST" != "$EXPECTED_DIGEST" ]; then
+                echo "错误：校验失败 $ref digest=$ACTUAL_DIGEST，期望 $EXPECTED_DIGEST"
+                exit 1
+              fi
+              echo "校验通过: $ref"
+            done
+          done
+
+          echo "Nginx 同步成功！"
