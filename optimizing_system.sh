@@ -284,8 +284,8 @@ net.ipv4.tcp_window_scaling=1
 # 接收窗口比例设定，-1 代表自动计算 (默认推荐)
 net.ipv4.tcp_adv_win_scale=-1
 
-# 单个 TSO 包的最小分段数（默认 2），降为 1 让 BBR 的 pacing 控制发送节奏，减少突发与延迟抖动
-net.ipv4.tcp_min_tso_segs=1
+# 单个 TSO 包的最小分段数，使用内核默认值 2；仅对单流速率低于约 24Mbps 的流有影响
+net.ipv4.tcp_min_tso_segs=2
 # 开启 TCP RACK (RFC 8985)
 # 6.x 内核的标配。它改变了丢包探测机制，不再只看序号，而是看时间戳。
 # 在翻墙这种丢包、乱序严重的链路下，RACK 能让重传极其精准，不误降速
@@ -330,8 +330,8 @@ net.ipv4.tcp_fin_timeout=15
 net.ipv4.tcp_keepalive_time=300
 net.ipv4.tcp_keepalive_intvl=15
 net.ipv4.tcp_keepalive_probes=5
-# 优化重传次数：跨境链路丢包率高，8次(约25-30秒)既能容忍抖动，又不会死等太久
-net.ipv4.tcp_retries2=8
+# 使用内核默认重传次数：默认 15 次约 924 秒后才判定连接失效，8 次会在跨境链路抖动时过早断开连接
+net.ipv4.tcp_retries2=15
 # 空闲后不进入慢启动，保持高速状态 (VPN 保持吞吐的关键)
 net.ipv4.tcp_slow_start_after_idle=0
 # 开启 TIME_WAIT 复用，应对高并发短连接
