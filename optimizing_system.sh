@@ -385,6 +385,7 @@ net.core.netdev_max_backlog=65535
 net.core.somaxconn=65535
 # UDP 缓冲区下限优化，提升极速传输稳定性
 net.ipv4.udp_rmem_min=16384
+net.ipv4.udp_wmem_min=16384
 # UDP socket 上限沿用上方的 rmem_max/wmem_max，代理进程可按需设置 SO_RCVBUF/SO_SNDBUF
 net.core.rmem_default=262144
 net.core.wmem_default=262144
