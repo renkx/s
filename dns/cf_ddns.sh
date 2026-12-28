@@ -29,7 +29,7 @@ zone_name="${CF_DDNS_ZONE:-${2:-}}"      # Zone 名称：优先读取环境变�
 record_name="${CF_DDNS_RECORD:-${3:-}}"  # 完整记录名：优先读取环境变量，其次读取第 3 位参数。
 ttl="${CF_DDNS_TTL:-${4:-120}}"          # TTL：优先读取环境变量，其次读取第 4 位参数。
 manual_ip4="${CF_DDNS_IPV4:-${5:-}}"     # 可选手动 IPv4：优先读取环境变量，其次读取第 5 位参数。
-manual_ip6="${CF_DDNS_IPV6:-${6:-}}"     # 可选手动 IPv6：优先读取环境变量，其次读取第 6 位参数。
+manual_ip6="${CF_DDNS_IPV6:-${6:-}}"     # 可选手动 IPv6：优先读取环境变量，其次读取第 6 位参数；设为 none 时跳过 AAAA。
 notify_command="${CF_DDNS_NOTIFY_COMMAND:-}" # 可选通知程序；收到“标题”和“内容”两个参数。
 check_interval="${CF_DDNS_INTERVAL:-}"   # 持续模式下每轮检查间隔；未设置时执行一次后退出。
 
@@ -151,6 +151,25 @@ report_success() {
 
 # 记录“IP 未改变”的日志，避免每轮重复输出；IP 变化或更新后会清除该记录。
 declare -A unchanged_logged=()
+declare -A record_outcome=() # 每条记录的结果：updated、unchanged、failed 或 skipped。
+record_changed=0             # 本轮是否实际修改过任一记录。
+
+# 输出一行机器可读的结果供远程调用方解析，并以同样的退出码返回。
+# 退出码：0 成功（已更新或已是目标 IP）；1 配置错误；2 手动 IP 无效；3 无法获取 IP；
+# 4 Zone 查询失败；5 记录更新失败；6 同一记录的任务正在运行。
+emit_result() {
+    local code=$1 status
+    if [ "$code" -ne 0 ]; then
+        status=failed
+    elif [ "$record_changed" -eq 1 ]; then
+        status=updated
+    else
+        status=unchanged
+    fi
+    printf 'CF_DDNS_RESULT status=%s code=%s A=%s AAAA=%s\n' \
+        "$status" "$code" "${record_outcome[A]:-skipped}" "${record_outcome[AAAA]:-skipped}"
+    return "$code"
+}
 
 # --- 并发锁 ---
 # 使用 flock 防止同一记录并发运行；锁文件不能是符号链接。
@@ -164,7 +183,8 @@ if ! (umask 077; : >> "$lock_file") || ! exec 9>>"$lock_file"; then
 fi
 if ! flock -n 9; then
     echo "错误: 同一记录的 Cloudflare DDNS 任务正在运行。" >&2
-    exit 1
+    emit_result 6
+    exit 6
 fi
 
 # --- IP 校验 ---
@@ -346,6 +366,7 @@ update_record() {
             log "[$record_type] IP 未改变 (Cloud: $current_cloud_ip)，跳过更新。"
             unchanged_logged[$record_type]=$current_ip
         fi
+        record_outcome[$record_type]=unchanged
         return 0
     fi
 
@@ -367,6 +388,8 @@ update_record() {
     fi
 
     unset "unchanged_logged[$record_type]"
+    record_outcome[$record_type]=updated
+    record_changed=1
     log "[$record_type] 更新成功: $current_cloud_ip -> $current_ip (Proxied: $proxied_status)"
     return 0
 }
@@ -374,51 +397,67 @@ update_record() {
 # --- 单轮 DDNS 检查 ---
 # 持续模式会周期性调用此函数；每轮都重新获取公网 IP 并判断是否需要更新。
 run_once() {
-local ip4="" ip6=""
-# 优先使用手动指定地址；未指定时获取并校验公网地址。
-if [ -n "$manual_ip4" ]; then
-    ip4=$manual_ip4
-    if ! is_public_ipv4 "$ip4"; then
-        log "警告: 手动指定的 IPv4 [$ip4] 无效或不是公网地址，将跳过 IPv4 更新。"
-        ip4=""
+    local ip4="" ip6="" input_error=0 exit_status=0
+    record_outcome=()
+    record_changed=0
+
+    # 优先使用手动指定地址；手动地址无效时直接报错，不能静默当作成功。
+    if [ -n "$manual_ip4" ]; then
+        ip4=$manual_ip4
+        if ! is_public_ipv4 "$ip4"; then
+            log "错误: 手动指定的 IPv4 [$ip4] 无效或不是公网地址。"
+            input_error=1
+            ip4=""
+        fi
+    else
+        ip4=$(get_ipv4) || ip4=""
+        [ -n "$ip4" ] || log "警告: 未能获取到有效的公网 IPv4，将跳过 IPv4 更新。"
     fi
-else
-    ip4=$(get_ipv4) || ip4=""
-    [ -n "$ip4" ] || log "警告: 未能获取到有效的公网 IPv4，将跳过 IPv4 更新。"
-fi
 
-if [ -n "$manual_ip6" ]; then
-    ip6=$manual_ip6
-    if ! valid_ipv6 "$ip6"; then
-        log "警告: 手动指定的 IPv6 [$ip6] 无效，将跳过 IPv6 更新。"
-        ip6=""
+    if [ -n "$manual_ip6" ]; then
+        ip6=$manual_ip6
+        if [ "$ip6" = "none" ]; then
+            ip6=""
+        elif ! valid_ipv6 "$ip6"; then
+            log "错误: 手动指定的 IPv6 [$ip6] 无效。"
+            input_error=1
+            ip6=""
+        fi
+    else
+        ip6=$(get_ipv6) || ip6=""
+        [ -n "$ip6" ] || log "警告: 未能获取到有效的公网 IPv6，将跳过 IPv6 更新。"
     fi
-else
-    ip6=$(get_ipv6) || ip6=""
-    [ -n "$ip6" ] || log "警告: 未能获取到有效的公网 IPv6，将跳过 IPv6 更新。"
-fi
 
-if [ -z "$ip4" ] && [ -z "$ip6" ]; then
-    log "错误: 未能获取到任何有效的 IPv4 或 IPv6 地址，退出执行。"
-    report_failure "ip" "Cloudflare DDNS 获取 IP 失败" "域名: ${record_name}；未能获取有效的 IPv4 或 IPv6 地址"
-    return 1
-fi
+    if [ "$input_error" -eq 1 ]; then
+        report_failure "input" "Cloudflare DDNS 手动 IP 无效" "记录: ${record_name}；手动指定的 IP 无效或不是公网地址"
+        emit_result 2
+        return 2
+    fi
 
-if ! resolve_zone_id; then
-    report_failure "zone" "Cloudflare DDNS 获取 Zone 失败" "域名: ${zone_name}；无法取得唯一匹配的 Zone ID"
-    return 1
-fi
+    if [ -z "$ip4" ] && [ -z "$ip6" ]; then
+        log "错误: 未能获取到任何有效的 IPv4 或 IPv6 地址，退出执行。"
+        report_failure "ip" "Cloudflare DDNS 获取 IP 失败" "域名: ${record_name}；未能获取有效的 IPv4 或 IPv6 地址"
+        emit_result 3
+        return 3
+    fi
 
-# --- 依次更新 A 和 AAAA；任一失败都会保留非零退出码 ---
-local exit_status=0
-update_record "A" "$ip4" || exit_status=1
-update_record "AAAA" "$ip6" || exit_status=1
-if [ "$exit_status" -ne 0 ]; then
-    report_failure "update" "Cloudflare DDNS 更新失败" "记录: ${record_name}；A 或 AAAA 更新存在失败，请查看日志"
-    return 1
-fi
-report_success
-return 0
+    if ! resolve_zone_id; then
+        report_failure "zone" "Cloudflare DDNS 获取 Zone 失败" "域名: ${zone_name}；无法取得唯一匹配的 Zone ID"
+        emit_result 4
+        return 4
+    fi
+
+    # --- 依次更新 A 和 AAAA；任一失败都会保留非零退出码 ---
+    update_record "A" "$ip4" || exit_status=1
+    update_record "AAAA" "$ip6" || exit_status=1
+    if [ "$exit_status" -ne 0 ]; then
+        report_failure "update" "Cloudflare DDNS 更新失败" "记录: ${record_name}；A 或 AAAA 更新存在失败，请查看日志"
+        emit_result 5
+        return 5
+    fi
+    report_success
+    emit_result 0
+    return 0
 }
 
 # 未设置 CF_DDNS_INTERVAL 时保持原有的一次执行行为。
