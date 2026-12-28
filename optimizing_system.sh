@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # *_CHANGED 变量由 write_with_diff 通过 printf -v 间接赋值
 
 # ==============================================================================
 # Linux TCP/IP & Conntrack 高并发深度优化脚本
@@ -8,6 +9,7 @@
 # 2. 优化 nf_conntrack 哈希表性能，解决 Softirq 瓶颈
 # 3. 突破 Systemd 与文件句柄限制，支持百万级并发
 # 4. 自动配置持久化，确保重启不还原
+# 5. 设置 /etc/gai.conf 优先 IPv4（不影响 SmartDNS 与 Xray 自身的解析）
 #
 # 可选环境变量：
 #   LOAD_CONNTRACK=auto|0|1  默认 auto：仅在检测到 Docker 或防火墙规则时加载 nf_conntrack
@@ -101,7 +103,7 @@ conntrack_needed() {
     esac
     command -v docker >/dev/null 2>&1 && return 0
     [ -n "$(nft list ruleset 2>/dev/null)" ] && return 0
-    iptables-save 2>/dev/null | grep -q '^-A ' && return 0
+    grep -q '^-A ' <<<"$(iptables-save 2>/dev/null)" && return 0
     return 1
 }
 
@@ -177,6 +179,17 @@ NF_TIMEOUT_FIN_WAIT=120
 NF_TIMEOUT_TIME_WAIT=120
 
 # --- 核心优化逻辑 ---
+# 让 getaddrinfo 优先返回 IPv4：取消注释或修正 precedence 行，缺失时追加；可重复执行
+prefer_ipv4_gai() {
+  local gai=/etc/gai.conf
+  touch "$gai"
+  sed -i -E 's/^[[:space:]]*#?[[:space:]]*precedence[[:space:]]+::ffff:0:0\/96.*$/precedence ::ffff:0:0\/96  100/' "$gai"
+  if ! grep -qE '^precedence[[:space:]]+::ffff:0:0/96' "$gai"; then
+      echo 'precedence ::ffff:0:0/96  100' >> "$gai"
+  fi
+  echo_ok "已设置 $gai 为 IPv4 优先（新启动的进程立即生效）"
+}
+
 optimizing_system() {
   echo_info "正在开始系统环境检查与组件安装..."
   # 所有 *_CHANGED 变量需预先初始化，避免未变更时 set -u 报错
@@ -663,6 +676,9 @@ EOF
   else
       echo_ok "Journald 配置未变化，无需重启"
   fi
+
+  echo_info "设置地址选择优先 IPv4 (/etc/gai.conf)..."
+  prefer_ipv4_gai
 
   # 清理旧版本写入 /etc/profile 的 ulimit 行；资源限制已由 limits.d 和 pam_limits 提供，不再追加
   sed -i '/ulimit -SHn/d' /etc/profile
