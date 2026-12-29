@@ -59,7 +59,7 @@ remote() {
 
 sync_path() {
   [ "$CUR_GROUP" -ge 0 ] || { echo "❌ sync 必须写在 remote 之后"; exit 1; }
-  [ -e "$1" ] || { echo "❌ 本地路径不存在: $1"; exit 1; }
+  # 本地路径不存在不在这里退出: 由同步阶段逐项处理，避免影响其他同步项
   local mode=""
   if [ -n "${3:-}" ]; then
     [[ "$3" =~ ^[0-7]{3,4}$ ]] || { echo "❌ 权限必须是八进制，如 600: $3"; exit 1; }
@@ -78,6 +78,8 @@ after_sync() {
   C_CMD+=("$*")
 }
 
+# 配置路径是运行时参数，ShellCheck 无法静态跟踪，忽略 SC1090
+# shellcheck source=/dev/null
 source "$CONF"
 
 [ "${#G_HOST[@]}" -gt 0 ] || { echo "❌ 配置中没有 remote"; exit 1; }
@@ -125,12 +127,12 @@ rssh() {
 check_login() {
   local g=$1 err
   if err=$(rssh "$g" true 2>&1); then
-    G_ERR[$g]=""
+    G_ERR[g]=""
     return 0
   fi
   if [ "$err" != "${G_ERR[$g]:-}" ]; then
     echo "❌ ${G_HOST[$g]}:$(port_of "$g") 免密登录失败: $err"
-    G_ERR[$g]="$err"
+    G_ERR[g]="$err"
   fi
   return 1
 }
@@ -222,16 +224,21 @@ sync_group() {
     for k in "${!S_SRC[@]}"; do
       [ "${S_GROUP[$k]}" = "$g" ] || continue
       src="${S_SRC[$k]}"
-      [ -e "$src" ] || continue
+      if [ ! -e "$src" ]; then
+        # 只提示一次，路径出现后自动同步
+        [ "${S_ERR[$k]:-}" = "missing" ] || echo "⚠️ 本地路径不存在，等待出现: $src"
+        S_ERR[k]=missing
+        continue
+      fi
       if ! state=$(local_state "$src" 2>&1); then
         if [ "$state" != "${S_ERR[$k]:-}" ]; then
           echo "❌ 无法读取本地 $src: $state"
         fi
-        S_ERR[$k]=$state
+        S_ERR[k]=$state
         continue
       fi
       if [ "$state" != "${S_STATE[$k]}" ]; then
-        S_NEW[$k]=$state
+        S_NEW[k]=$state
         todo+=("$k")
       fi
     done
@@ -240,6 +247,11 @@ sync_group() {
   ensure_login "$g" || return 1
   for k in "${todo[@]}"; do
     src="${S_SRC[$k]}"
+    if [ ! -e "$src" ]; then
+      failed=$((failed + 1))
+      echo "❌ 本地路径不存在: $src"
+      continue
+    fi
     if [ "$ONCE" -eq 1 ]; then
       if item_matches "$k"; then
         echo "✅ $src 与 $host:${S_DST[$k]} 一致，无需同步"
@@ -248,15 +260,15 @@ sync_group() {
     else
       # 启动后的首次处理（状态为空）: 先比对远程，一致则只记录状态，避免重启后无谓重传和重载服务
       if [ -z "${S_STATE[$k]:-}" ] && item_matches "$k"; then
-        S_STATE[$k]="${S_NEW[$k]}"
+        S_STATE[k]="${S_NEW[k]}"
         echo "✅ $host:${S_DST[$k]} 与 $src 一致，跳过"
         continue
       fi
       echo "👉 $src 有变化，同步到 $host:${S_DST[$k]}"
     fi
     if out=$(sync_item "$k" 2>&1); then
-      [ "$ONCE" -eq 1 ] || S_STATE[$k]="${S_NEW[$k]}"
-      S_ERR[$k]=""
+      [ "$ONCE" -eq 1 ] || S_STATE[k]="${S_NEW[k]}"
+      S_ERR[k]=""
       ok=$((ok + 1))
       echo "✅ 已同步: $src -> $host:${S_DST[$k]}"
     else
@@ -265,7 +277,7 @@ sync_group() {
       if [ "$ONCE" -eq 1 ] || [ "$out" != "${S_ERR[$k]:-}" ]; then
         echo "❌ 同步 $src 到 $host 失败: $out"
       fi
-      S_ERR[$k]=$out
+      S_ERR[k]=$out
     fi
   done
   [ "$ok" -eq 0 ] || run_after "$g"
