@@ -7,6 +7,7 @@
 #
 # sync.conf 示例:
 #   INTERVAL=5
+#   VERIFY_INTERVAL=300                                # 定期全量校验远程的间隔（秒，默认 300），不一致才同步
 #   SSH_PORT=22
 #   KEY_FILE=$HOME/.ssh/id_ed25519                     # 可选，--once 自动配置时使用的本地密钥
 #
@@ -23,7 +24,9 @@
 #   after_sync systemctl reload nginx
 set -eo pipefail
 
+# 配置文件路径（第一个参数）
 CONF="${1:?用法: $0 <sync.conf> [--once]}"
+# 是否为 --once 模式（第二个参数）: 1=只同步一次并退出，0=守护模式
 ONCE=0
 if [ "${2:-}" = "--once" ]; then
   ONCE=1
@@ -32,8 +35,14 @@ fi
 # 避免 source 对不含斜杠的文件名去 PATH 中查找
 case "$CONF" in /*) ;; *) CONF="./$CONF" ;; esac
 
+# 默认值，配置文件中可覆盖
+# 守护模式下检测本地变化的间隔（秒）
 INTERVAL=5
+# 守护模式下全量校验远程的间隔（秒）
+VERIFY_INTERVAL=300
+# 默认 SSH 端口，远程未单独指定端口时使用
 SSH_PORT=22
+# 默认本地密钥路径，--once 下缺失时会自动生成
 KEY_FILE="$HOME/.ssh/id_ed25519"
 
 # 远程分组数据: G_* 为远程，S_* 为同步项（S_GROUP 指向所属远程），C_* 为后置命令（C_GROUP 指向所属远程）
@@ -49,14 +58,17 @@ S_NEW=()
 S_ERR=()
 C_GROUP=()
 C_CMD=()
+# 当前所在远程的下标，sync_path/after_sync 据此归组；-1 表示还没有 remote
 CUR_GROUP=-1
 
+# 声明一台远程: remote <user@host> [port]，之后的 sync_path/after_sync 归属于它
 remote() {
   G_HOST+=("$1")
   G_PORT+=("${2:-}")
   CUR_GROUP=$(( ${#G_HOST[@]} - 1 ))
 }
 
+# 声明一个同步项: sync_path <本地路径> [远程路径] [八进制权限]；远程路径缺省同本地路径，权限缺省不修改
 sync_path() {
   [ "$CUR_GROUP" -ge 0 ] || { echo "❌ sync 必须写在 remote 之后"; exit 1; }
   # 本地路径不存在不在这里退出: 由同步阶段逐项处理，避免影响其他同步项
@@ -72,6 +84,7 @@ sync_path() {
   S_STATE+=("")
 }
 
+# 声明后置命令: after_sync <命令...>；本批有成功同步的项后，在所属远程上执行一次
 after_sync() {
   [ "$CUR_GROUP" -ge 0 ] || { echo "❌ after_sync 必须写在 remote 之后"; exit 1; }
   C_GROUP+=("$CUR_GROUP")
@@ -85,6 +98,7 @@ source "$CONF"
 [ "${#G_HOST[@]}" -gt 0 ] || { echo "❌ 配置中没有 remote"; exit 1; }
 
 
+# 读取标准输入并输出 sha256 哈希值（优先 sha256sum，macOS 上使用 shasum）
 sha_stdin() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum | cut -d' ' -f1
@@ -109,6 +123,7 @@ local_state() {
 port_of() { echo "${G_PORT[$1]:-$SSH_PORT}"; }
 
 # 本地密钥存在时，所有 ssh/scp 都显式使用它（--once 生成密钥后也要重新设置）
+# SSH_ID 为 ssh/scp 的密钥参数数组，密钥不存在时为空数组
 set_key_opts() {
   SSH_ID=()
   if [ -f "$KEY_FILE" ]; then SSH_ID=(-i "$KEY_FILE"); fi
@@ -174,6 +189,24 @@ item_matches() {
   fi
 }
 
+# 目录校验脚本: $1=远程目录 $2=权限(可空)；stdin 为 "哈希 相对路径" 清单，输出与本地不一致的文件
+# shellcheck disable=SC2016  # 单引号内的变量由远程 bash 展开
+VERIFY_SCRIPT='cd "$1" 2>/dev/null || exit 1; m=$2; while read -r h f; do a=$(sha256sum "$f" 2>/dev/null || shasum -a 256 "$f" 2>/dev/null); a=${a%% *}; if [ "$a" != "$h" ]; then echo "$f"; elif [ -n "$m" ] && [ "$(stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f")" != "$m" ]; then echo "$f"; fi; done'
+
+# 只比对不同步。文件: 内容哈希 + 权限；目录: 逐个文件比对内容哈希与权限，远程多出的文件忽略
+verify_item() {
+  local k=$1 src="${S_SRC[$1]}" g="${S_GROUP[$1]}" mode="${S_MODE[$1]}" manifest out
+  if [ -f "$src" ]; then
+    item_matches "$k"
+    return
+  fi
+  [ -d "$src" ] || return 1
+  manifest=$(cd "$src" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do printf '%s %s\n' "$(sha_stdin < "$f")" "$f"; done) || return 1
+  [ -n "$manifest" ] || return 0
+  out=$(printf '%s\n' "$manifest" | ssh -p "$(port_of "$g")" -o BatchMode=yes -o ConnectTimeout=10 "${SSH_ID[@]}" "${G_HOST[$g]}" "bash -c $(q "$VERIFY_SCRIPT") _ $(q "${S_DST[$k]}") $(q "$mode")") || return 1
+  [ -z "$out" ]
+}
+
 # 文件: 先传到 .tmp 再 mv，避免远程服务读到写了一半的文件；目录: tar 流式覆盖解压
 sync_item() {
   local k=$1 src="${S_SRC[$1]}" g="${S_GROUP[$1]}" mode="${S_MODE[$1]}" host port dst tmp
@@ -214,6 +247,7 @@ run_after() {
 # 处理一台远程的一批同步: 只同步有变化的项；只要本批有成功项，就执行该远程的后置命令一次
 # 有失败项时返回 1（失败项守护模式下下个周期自动重试）
 sync_group() {
+  # 局部变量: g 远程下标；k 同步项下标；todo 本批待处理的同步项；ok/failed 本批成功/失败计数
   local g=$1 k src host="${G_HOST[$1]}" state out ok=0 failed=0 todo=()
   if [ "$ONCE" -eq 1 ]; then
     for k in "${!S_SRC[@]}"; do
@@ -253,13 +287,13 @@ sync_group() {
       continue
     fi
     if [ "$ONCE" -eq 1 ]; then
-      if item_matches "$k"; then
+      if verify_item "$k"; then
         echo "✅ $src 与 $host:${S_DST[$k]} 一致，无需同步"
         continue
       fi
     else
-      # 启动后的首次处理（状态为空）: 先比对远程，一致则只记录状态，避免重启后无谓重传和重载服务
-      if [ -z "${S_STATE[$k]:-}" ] && item_matches "$k"; then
+      # 启动后的首次处理及定期校验（状态为空）: 先比对远程，一致则只记录状态，避免无谓重传和重载服务
+      if [ -z "${S_STATE[$k]:-}" ] && verify_item "$k"; then
         S_STATE[k]="${S_NEW[k]}"
         echo "✅ $host:${S_DST[$k]} 与 $src 一致，跳过"
         continue
@@ -288,6 +322,7 @@ sync_group() {
 set_key_opts
 
 if [ "$ONCE" -eq 1 ]; then
+  # 退出码: 任一远程有失败项则为 1
   status=0
   for g in "${!G_HOST[@]}"; do
     sync_group "$g" || status=1
@@ -296,9 +331,19 @@ if [ "$ONCE" -eq 1 ]; then
 fi
 
 # 守护模式: 每 INTERVAL 秒检测各同步项变化，变化才同步；失败项下个周期自动重试
-echo "👉 守护模式: ${#G_HOST[@]} 台远程，${#S_SRC[@]} 个同步项，检测间隔 ${INTERVAL}s"
+# 每 VERIFY_INTERVAL 秒清空状态，所有同步项重新与远程比对一次（处理 DDNS 换 IP、远程被改动等情况）
+echo "👉 守护模式: ${#G_HOST[@]} 台远程，${#S_SRC[@]} 个同步项，检测间隔 ${INTERVAL}s，全量校验间隔 ${VERIFY_INTERVAL}s"
 
+# 上次全量校验的时间戳（秒），初始为 0 使启动后立即校验一次
+LAST_VERIFY=0
 while true; do
+  now=$(date +%s)
+  if [ $((now - LAST_VERIFY)) -ge "$VERIFY_INTERVAL" ]; then
+    LAST_VERIFY=$now
+    for k in "${!S_SRC[@]}"; do
+      S_STATE[k]=""
+    done
+  fi
   for g in "${!G_HOST[@]}"; do
     sync_group "$g" || true
   done
