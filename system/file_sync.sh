@@ -29,6 +29,8 @@ if [ "${2:-}" = "--once" ]; then
   ONCE=1
 fi
 [ -f "$CONF" ] || { echo "❌ 配置文件不存在: $CONF"; exit 1; }
+# 避免 source 对不含斜杠的文件名去 PATH 中查找
+case "$CONF" in /*) ;; *) CONF="./$CONF" ;; esac
 
 INTERVAL=5
 SSH_PORT=22
@@ -43,6 +45,8 @@ S_SRC=()
 S_DST=()
 S_MODE=()
 S_STATE=()
+S_NEW=()
+S_ERR=()
 C_GROUP=()
 C_CMD=()
 CUR_GROUP=-1
@@ -102,10 +106,19 @@ local_state() {
 # 远程端口: 分组自带端口优先，否则用 SSH_PORT
 port_of() { echo "${G_PORT[$1]:-$SSH_PORT}"; }
 
+# 本地密钥存在时，所有 ssh/scp 都显式使用它（--once 生成密钥后也要重新设置）
+set_key_opts() {
+  SSH_ID=()
+  if [ -f "$KEY_FILE" ]; then SSH_ID=(-i "$KEY_FILE"); fi
+}
+
+# 转义远程 shell 中使用的路径，防止空格和引号破坏命令
+q() { printf '%q' "$1"; }
+
 # 在远程 g 上执行命令（-n: 不占用 stdin，便于在 while 循环中使用）
 rssh() {
   local g=$1; shift
-  ssh -n -p "$(port_of "$g")" -o BatchMode=yes -o ConnectTimeout=10 "${G_HOST[$g]}" "$@"
+  ssh -n -p "$(port_of "$g")" -o BatchMode=yes -o ConnectTimeout=10 "${SSH_ID[@]}" "${G_HOST[$g]}" "$@"
 }
 
 # 免密登录检测；失败时输出 ssh 的具体错误。同一错误只输出一次，避免守护模式刷屏
@@ -128,6 +141,7 @@ setup_key() {
   if [ ! -f "$pub" ]; then
     echo "👉 本地没有密钥，生成: $KEY_FILE"
     ssh-keygen -t ed25519 -f "$KEY_FILE" -N "" -q || return 1
+    set_key_opts
   fi
   echo "👉 正在配置 ${G_HOST[$g]} 的免密登录，需要时请输入远程密码"
   ssh -p "$(port_of "$g")" -o ConnectTimeout=10 "${G_HOST[$g]}" \
@@ -146,10 +160,11 @@ ensure_login() {
 
 # 仅文件有远程比对（内容哈希 + 权限）；目录无法低成本比对，始终视为需要同步
 item_matches() {
-  local k=$1 src="${S_SRC[$1]}" g="${S_GROUP[$1]}" mode="${S_MODE[$1]}" want remote_out
+  local k=$1 src="${S_SRC[$1]}" g="${S_GROUP[$1]}" mode="${S_MODE[$1]}" want remote_out dst
+  dst=$(q "${S_DST[$k]}")
   [ -f "$src" ] || return 1
   want=$(local_state "$src")
-  remote_out=$(rssh "$g" "sha256sum '${S_DST[$k]}' 2>/dev/null | cut -d' ' -f1; stat -c %a '${S_DST[$k]}' 2>/dev/null || stat -f %Lp '${S_DST[$k]}' 2>/dev/null" || true)
+  remote_out=$(rssh "$g" "{ sha256sum $dst 2>/dev/null || shasum -a 256 $dst 2>/dev/null; } | cut -d' ' -f1; stat -c %a $dst 2>/dev/null || stat -f %Lp $dst 2>/dev/null" || true)
   if [ -n "$mode" ]; then
     [ "$remote_out" = "$want"$'\n'"$mode" ]
   else
@@ -159,28 +174,31 @@ item_matches() {
 
 # 文件: 先传到 .tmp 再 mv，避免远程服务读到写了一半的文件；目录: tar 流式覆盖解压
 sync_item() {
-  local k=$1 src="${S_SRC[$1]}" g="${S_GROUP[$1]}" dst="${S_DST[$1]}" mode="${S_MODE[$1]}" host port
+  local k=$1 src="${S_SRC[$1]}" g="${S_GROUP[$1]}" mode="${S_MODE[$1]}" host port dst tmp
   host="${G_HOST[$g]}"
   port=$(port_of "$g")
+  dst=$(q "${S_DST[$k]}")
   if [ -d "$src" ]; then
-    rssh "$g" "mkdir -p '$dst'" || return 1
-    tar -C "$src" -cf - . | ssh -p "$port" -o BatchMode=yes -o ConnectTimeout=10 "$host" "tar -C '$dst' -xf -" || return 1
+    rssh "$g" "mkdir -p $dst" || return 1
+    tar -C "$src" -cf - . | ssh -p "$port" -o BatchMode=yes -o ConnectTimeout=10 "${SSH_ID[@]}" "$host" "tar -C $dst -xf -" || return 1
     if [ -n "$mode" ]; then
-      rssh "$g" "find '$dst' -type f -exec chmod $mode {} +" || return 1
+      rssh "$g" "find $dst -type f -exec chmod $mode {} +" || return 1
     fi
   else
-    rssh "$g" "mkdir -p '$(dirname "$dst")'" || return 1
-    scp -P "$port" -p -q -o BatchMode=yes "$src" "$host:$dst.tmp" || return 1
+    tmp=$(q "${S_DST[$k]}.tmp")
+    rssh "$g" "mkdir -p $(q "$(dirname "${S_DST[$k]}")")" || return 1
+    # scp 的远程路径不经过 shell 转义，这里直接使用原始路径
+    scp -P "$port" -p -q -o BatchMode=yes "${SSH_ID[@]}" "$src" "$host:${S_DST[$k]}.tmp" || return 1
     if [ -n "$mode" ]; then
-      rssh "$g" "chmod $mode '$dst.tmp'" || return 1
+      rssh "$g" "chmod $mode $tmp" || return 1
     fi
-    rssh "$g" "mv -f '$dst.tmp' '$dst'" || return 1
+    rssh "$g" "mv -f $tmp $dst" || return 1
   fi
 }
 
 # 该远程的后置命令: 按配置顺序各执行一次，单条失败只告警
 run_after() {
-  local g=$1 k
+  local g=$1 k host="${G_HOST[$1]}"
   for k in "${!C_CMD[@]}"; do
     [ "${C_GROUP[$k]}" = "$g" ] || continue
     if rssh "$g" "${C_CMD[$k]}"; then
@@ -194,10 +212,33 @@ run_after() {
 # 处理一台远程的一批同步: 只同步有变化的项；只要本批有成功项，就执行该远程的后置命令一次
 # 有失败项时返回 1（失败项守护模式下下个周期自动重试）
 sync_group() {
-  local g=$1 k src host="${G_HOST[$1]}" state ok=0 failed=0
+  local g=$1 k src host="${G_HOST[$1]}" state out ok=0 failed=0 todo=()
+  if [ "$ONCE" -eq 1 ]; then
+    for k in "${!S_SRC[@]}"; do
+      [ "${S_GROUP[$k]}" = "$g" ] && todo+=("$k")
+    done
+  else
+    # 守护模式: 先在本地判断是否有变化，没有变化就不发起任何 ssh 连接
+    for k in "${!S_SRC[@]}"; do
+      [ "${S_GROUP[$k]}" = "$g" ] || continue
+      src="${S_SRC[$k]}"
+      [ -e "$src" ] || continue
+      if ! state=$(local_state "$src" 2>&1); then
+        if [ "$state" != "${S_ERR[$k]:-}" ]; then
+          echo "❌ 无法读取本地 $src: $state"
+        fi
+        S_ERR[$k]=$state
+        continue
+      fi
+      if [ "$state" != "${S_STATE[$k]}" ]; then
+        S_NEW[$k]=$state
+        todo+=("$k")
+      fi
+    done
+    [ "${#todo[@]}" -gt 0 ] || return 0
+  fi
   ensure_login "$g" || return 1
-  for k in "${!S_SRC[@]}"; do
-    [ "${S_GROUP[$k]}" = "$g" ] || continue
+  for k in "${todo[@]}"; do
     src="${S_SRC[$k]}"
     if [ "$ONCE" -eq 1 ]; then
       if item_matches "$k"; then
@@ -205,24 +246,28 @@ sync_group() {
         continue
       fi
     else
-      [ -e "$src" ] || continue
-      state=$(local_state "$src")
-      [ "$state" != "${S_STATE[$k]}" ] || continue
       echo "👉 $src 有变化，同步到 $host:${S_DST[$k]}"
     fi
-    if sync_item "$k"; then
-      [ "$ONCE" -eq 1 ] || S_STATE[$k]="$state"
+    if out=$(sync_item "$k" 2>&1); then
+      [ "$ONCE" -eq 1 ] || S_STATE[$k]="${S_NEW[$k]}"
+      S_ERR[$k]=""
       ok=$((ok + 1))
       echo "✅ 已同步: $src -> $host:${S_DST[$k]}"
     else
       failed=$((failed + 1))
-      echo "❌ 同步 $src 到 $host 失败"
+      # 守护模式下同一错误只输出一次；失败项下个周期自动重试
+      if [ "$ONCE" -eq 1 ] || [ "$out" != "${S_ERR[$k]:-}" ]; then
+        echo "❌ 同步 $src 到 $host 失败: $out"
+      fi
+      S_ERR[$k]=$out
     fi
   done
   [ "$ok" -eq 0 ] || run_after "$g"
   [ "$failed" -eq 0 ]
 }
 
+
+set_key_opts
 
 if [ "$ONCE" -eq 1 ]; then
   status=0
