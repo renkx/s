@@ -246,6 +246,12 @@ sync_group() {
         continue
       fi
     else
+      # 启动后的首次处理（状态为空）: 先比对远程，一致则只记录状态，避免重启后无谓重传和重载服务
+      if [ -z "${S_STATE[$k]:-}" ] && item_matches "$k"; then
+        S_STATE[$k]="${S_NEW[$k]}"
+        echo "✅ $host:${S_DST[$k]} 与 $src 一致，跳过"
+        continue
+      fi
       echo "👉 $src 有变化，同步到 $host:${S_DST[$k]}"
     fi
     if out=$(sync_item "$k" 2>&1); then
