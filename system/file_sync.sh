@@ -44,6 +44,8 @@ VERIFY_INTERVAL=300
 SSH_PORT=22
 # 默认本地密钥路径，--once 下缺失时会自动生成
 KEY_FILE="$HOME/.ssh/id_ed25519"
+# ssh 连接复用: 同一远程的多次 ssh/scp 共用一条连接，减少握手开销；连接空闲 120 秒后自动关闭
+CM_OPTS=(-o ControlMaster=auto -o ControlPersist=120 -o "ControlPath=/tmp/file_sync-%C")
 
 # 远程分组数据: G_* 为远程，S_* 为同步项（S_GROUP 指向所属远程），C_* 为后置命令（C_GROUP 指向所属远程）
 G_HOST=()
@@ -135,7 +137,7 @@ q() { printf '%q' "$1"; }
 # 在远程 g 上执行命令（-n: 不占用 stdin，便于在 while 循环中使用）
 rssh() {
   local g=$1; shift
-  ssh -n -p "$(port_of "$g")" -o BatchMode=yes -o ConnectTimeout=10 "${SSH_ID[@]}" "${G_HOST[$g]}" "$@"
+  ssh -n -p "$(port_of "$g")" -o BatchMode=yes -o ConnectTimeout=10 "${CM_OPTS[@]}" "${SSH_ID[@]}" "${G_HOST[$g]}" "$@"
 }
 
 # 免密登录检测；失败时输出 ssh 的具体错误。同一错误只输出一次，避免守护模式刷屏
@@ -203,31 +205,33 @@ verify_item() {
   [ -d "$src" ] || return 1
   manifest=$(cd "$src" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do printf '%s %s\n' "$(sha_stdin < "$f")" "$f"; done) || return 1
   [ -n "$manifest" ] || return 0
-  out=$(printf '%s\n' "$manifest" | ssh -p "$(port_of "$g")" -o BatchMode=yes -o ConnectTimeout=10 "${SSH_ID[@]}" "${G_HOST[$g]}" "bash -c $(q "$VERIFY_SCRIPT") _ $(q "${S_DST[$k]}") $(q "$mode")") || return 1
+  out=$(printf '%s\n' "$manifest" | ssh -p "$(port_of "$g")" -o BatchMode=yes -o ConnectTimeout=10 "${CM_OPTS[@]}" "${SSH_ID[@]}" "${G_HOST[$g]}" "bash -c $(q "$VERIFY_SCRIPT") _ $(q "${S_DST[$k]}") $(q "$mode")") || return 1
   [ -z "$out" ]
 }
 
 # 文件: 先传到 .tmp 再 mv，避免远程服务读到写了一半的文件；目录: tar 流式覆盖解压
 sync_item() {
-  local k=$1 src="${S_SRC[$1]}" g="${S_GROUP[$1]}" mode="${S_MODE[$1]}" host port dst tmp
+  local k=$1 src="${S_SRC[$1]}" g="${S_GROUP[$1]}" mode="${S_MODE[$1]}" host port dst tmp dir remote_cmd
   host="${G_HOST[$g]}"
   port=$(port_of "$g")
   dst=$(q "${S_DST[$k]}")
   if [ -d "$src" ]; then
-    rssh "$g" "mkdir -p $dst" || return 1
-    tar -C "$src" -cf - . | ssh -p "$port" -o BatchMode=yes -o ConnectTimeout=10 "${SSH_ID[@]}" "$host" "tar -C $dst -xf -" || return 1
+    # 目录: 一次 ssh 完成建目录、解压覆盖，并按需设置权限
+    remote_cmd="mkdir -p $dst && tar -C $dst -xf -"
     if [ -n "$mode" ]; then
-      rssh "$g" "find $dst -type f -exec chmod $mode {} +" || return 1
+      remote_cmd+=" && find $dst -type f -exec chmod $mode {} +"
     fi
+    tar -C "$src" -cf - . | ssh -p "$port" -o BatchMode=yes -o ConnectTimeout=10 "${CM_OPTS[@]}" "${SSH_ID[@]}" "$host" "$remote_cmd"
   else
+    # 文件: 一次 ssh 通过 stdin 写入 .tmp，再设置权限并 mv 覆盖，避免远程读到写了一半的文件
     tmp=$(q "${S_DST[$k]}.tmp")
-    rssh "$g" "mkdir -p $(q "$(dirname "${S_DST[$k]}")")" || return 1
-    # scp 的远程路径不经过 shell 转义，这里直接使用原始路径
-    scp -P "$port" -p -q -o BatchMode=yes "${SSH_ID[@]}" "$src" "$host:${S_DST[$k]}.tmp" || return 1
+    dir=$(q "$(dirname "${S_DST[$k]}")")
+    remote_cmd="mkdir -p $dir && cat > $tmp"
     if [ -n "$mode" ]; then
-      rssh "$g" "chmod $mode $tmp" || return 1
+      remote_cmd+=" && chmod $mode $tmp"
     fi
-    rssh "$g" "mv -f $tmp $dst" || return 1
+    remote_cmd+=" && mv -f $tmp $dst"
+    ssh -p "$port" -o BatchMode=yes -o ConnectTimeout=10 "${CM_OPTS[@]}" "${SSH_ID[@]}" "$host" "$remote_cmd" < "$src"
   fi
 }
 
