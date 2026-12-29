@@ -24,6 +24,9 @@
 #   after_sync systemctl reload nginx
 set -eo pipefail
 
+# 带时间戳的日志输出: [YYYY-MM-DD HH:MM:SS] 内容
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
 # 配置文件路径（第一个参数）
 CONF="${1:?用法: $0 <sync.conf> [--once]}"
 # 是否为 --once 模式（第二个参数）: 1=只同步一次并退出，0=守护模式
@@ -31,7 +34,7 @@ ONCE=0
 if [ "${2:-}" = "--once" ]; then
   ONCE=1
 fi
-[ -f "$CONF" ] || { echo "❌ 配置文件不存在: $CONF"; exit 1; }
+[ -f "$CONF" ] || { log "❌ 配置文件不存在: $CONF"; exit 1; }
 # 避免 source 对不含斜杠的文件名去 PATH 中查找
 case "$CONF" in /*) ;; *) CONF="./$CONF" ;; esac
 
@@ -72,11 +75,11 @@ remote() {
 
 # 声明一个同步项: sync_path <本地路径> [远程路径] [八进制权限]；远程路径缺省同本地路径，权限缺省不修改
 sync_path() {
-  [ "$CUR_GROUP" -ge 0 ] || { echo "❌ sync 必须写在 remote 之后"; exit 1; }
+  [ "$CUR_GROUP" -ge 0 ] || { log "❌ sync 必须写在 remote 之后"; exit 1; }
   # 本地路径不存在不在这里退出: 由同步阶段逐项处理，避免影响其他同步项
   local mode=""
   if [ -n "${3:-}" ]; then
-    [[ "$3" =~ ^[0-7]{3,4}$ ]] || { echo "❌ 权限必须是八进制，如 600: $3"; exit 1; }
+    [[ "$3" =~ ^[0-7]{3,4}$ ]] || { log "❌ 权限必须是八进制，如 600: $3"; exit 1; }
     mode=$(printf '%o' "$((8#$3))")
   fi
   S_GROUP+=("$CUR_GROUP")
@@ -88,7 +91,7 @@ sync_path() {
 
 # 声明后置命令: after_sync <命令...>；本批有成功同步的项后，在所属远程上执行一次
 after_sync() {
-  [ "$CUR_GROUP" -ge 0 ] || { echo "❌ after_sync 必须写在 remote 之后"; exit 1; }
+  [ "$CUR_GROUP" -ge 0 ] || { log "❌ after_sync 必须写在 remote 之后"; exit 1; }
   C_GROUP+=("$CUR_GROUP")
   C_CMD+=("$*")
 }
@@ -97,7 +100,7 @@ after_sync() {
 # shellcheck source=/dev/null
 source "$CONF"
 
-[ "${#G_HOST[@]}" -gt 0 ] || { echo "❌ 配置中没有 remote"; exit 1; }
+[ "${#G_HOST[@]}" -gt 0 ] || { log "❌ 配置中没有 remote"; exit 1; }
 
 
 # 读取标准输入并输出 sha256 哈希值（优先 sha256sum，macOS 上使用 shasum）
@@ -148,7 +151,7 @@ check_login() {
     return 0
   fi
   if [ "$err" != "${G_ERR[$g]:-}" ]; then
-    echo "❌ ${G_HOST[$g]}:$(port_of "$g") 免密登录失败: $err"
+    log "❌ ${G_HOST[$g]}:$(port_of "$g") 免密登录失败: $err"
     G_ERR[g]="$err"
   fi
   return 1
@@ -158,11 +161,11 @@ check_login() {
 setup_key() {
   local g=$1 pub="$KEY_FILE.pub"
   if [ ! -f "$pub" ]; then
-    echo "👉 本地没有密钥，生成: $KEY_FILE"
+    log "👉 本地没有密钥，生成: $KEY_FILE"
     ssh-keygen -t ed25519 -f "$KEY_FILE" -N "" -q || return 1
     set_key_opts
   fi
-  echo "👉 正在配置 ${G_HOST[$g]} 的免密登录，需要时请输入远程密码"
+  log "👉 正在配置 ${G_HOST[$g]} 的免密登录，需要时请输入远程密码"
   ssh -p "$(port_of "$g")" -o ConnectTimeout=10 "${G_HOST[$g]}" \
     'mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && key=$(cat) && { grep -qxF "$key" ~/.ssh/authorized_keys || echo "$key" >> ~/.ssh/authorized_keys; }' \
     < "$pub" || return 1
@@ -241,9 +244,9 @@ run_after() {
   for k in "${!C_CMD[@]}"; do
     [ "${C_GROUP[$k]}" = "$g" ] || continue
     if rssh "$g" "${C_CMD[$k]}"; then
-      echo "✅ $host 执行成功: ${C_CMD[$k]}"
+      log "✅ $host 执行成功: ${C_CMD[$k]}"
     else
-      echo "⚠️ $host 执行失败: ${C_CMD[$k]}"
+      log "⚠️ $host 执行失败: ${C_CMD[$k]}"
     fi
   done
 }
@@ -264,13 +267,13 @@ sync_group() {
       src="${S_SRC[$k]}"
       if [ ! -e "$src" ]; then
         # 只提示一次，路径出现后自动同步
-        [ "${S_ERR[$k]:-}" = "missing" ] || echo "⚠️ 本地路径不存在，等待出现: $src"
+        [ "${S_ERR[$k]:-}" = "missing" ] || log "⚠️ 本地路径不存在，等待出现: $src"
         S_ERR[k]=missing
         continue
       fi
       if ! state=$(local_state "$src" 2>&1); then
         if [ "$state" != "${S_ERR[$k]:-}" ]; then
-          echo "❌ 无法读取本地 $src: $state"
+          log "❌ 无法读取本地 $src: $state"
         fi
         S_ERR[k]=$state
         continue
@@ -287,33 +290,33 @@ sync_group() {
     src="${S_SRC[$k]}"
     if [ ! -e "$src" ]; then
       failed=$((failed + 1))
-      echo "❌ 本地路径不存在: $src"
+      log "❌ 本地路径不存在: $src"
       continue
     fi
     if [ "$ONCE" -eq 1 ]; then
       if verify_item "$k"; then
-        echo "✅ $src 与 $host:${S_DST[$k]} 一致，无需同步"
+        log "✅ $src 与 $host:${S_DST[$k]} 一致，无需同步"
         continue
       fi
     else
       # 启动后的首次处理及定期校验（状态为空）: 先比对远程，一致则只记录状态，避免无谓重传和重载服务
       if [ -z "${S_STATE[$k]:-}" ] && verify_item "$k"; then
         S_STATE[k]="${S_NEW[k]}"
-        echo "✅ $host:${S_DST[$k]} 与 $src 一致，跳过"
+        log "✅ $host:${S_DST[$k]} 与 $src 一致，跳过"
         continue
       fi
-      echo "👉 $src 有变化，同步到 $host:${S_DST[$k]}"
+      log "👉 $src 有变化，同步到 $host:${S_DST[$k]}"
     fi
     if out=$(sync_item "$k" 2>&1); then
       [ "$ONCE" -eq 1 ] || S_STATE[k]="${S_NEW[k]}"
       S_ERR[k]=""
       ok=$((ok + 1))
-      echo "✅ 已同步: $src -> $host:${S_DST[$k]}"
+      log "✅ 已同步: $src -> $host:${S_DST[$k]}"
     else
       failed=$((failed + 1))
       # 守护模式下同一错误只输出一次；失败项下个周期自动重试
       if [ "$ONCE" -eq 1 ] || [ "$out" != "${S_ERR[$k]:-}" ]; then
-        echo "❌ 同步 $src 到 $host 失败: $out"
+        log "❌ 同步 $src 到 $host 失败: $out"
       fi
       S_ERR[k]=$out
     fi
@@ -336,7 +339,7 @@ fi
 
 # 守护模式: 每 INTERVAL 秒检测各同步项变化，变化才同步；失败项下个周期自动重试
 # 每 VERIFY_INTERVAL 秒清空状态，所有同步项重新与远程比对一次（处理 DDNS 换 IP、远程被改动等情况）
-echo "👉 守护模式: ${#G_HOST[@]} 台远程，${#S_SRC[@]} 个同步项，检测间隔 ${INTERVAL}s，全量校验间隔 ${VERIFY_INTERVAL}s"
+log "👉 守护模式: ${#G_HOST[@]} 台远程，${#S_SRC[@]} 个同步项，检测间隔 ${INTERVAL}s，全量校验间隔 ${VERIFY_INTERVAL}s"
 
 # 上次全量校验的时间戳（秒），初始为 0 使启动后立即校验一次
 LAST_VERIFY=0
