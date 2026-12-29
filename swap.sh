@@ -171,9 +171,21 @@ ensure_swapfile(){
   new_swap=$REPLY_SWAP_MB
 
   local desired_bytes=$((new_swap * 1024 * 1024))
+  local current_bytes=0
+  if [ -L "$SWAPFILE" ]; then
+      die "$SWAPFILE 是符号链接，已停止以避免误操作"
+  elif [ -e "$SWAPFILE" ] && [ ! -f "$SWAPFILE" ]; then
+      die "$SWAPFILE 存在但不是普通文件"
+  elif [ -f "$SWAPFILE" ]; then
+      current_bytes=$(LC_ALL=C wc -c < "$SWAPFILE" 2>/dev/null) || die "无法读取 $SWAPFILE 大小"
+      current_bytes=${current_bytes//[[:space:]]/}
+  fi
+
+  # 空间检查放在"大小相同则跳过"之后；替换时旧文件的空间也计入可用
   local available_kb
   available_kb=$(LC_ALL=C df -Pk / | awk 'NR==2 {print $4+0}')
   [ -n "$available_kb" ] && [ "$available_kb" -gt 0 ] || die "无法检测根目录可用空间"
+  available_kb=$((available_kb + current_bytes / 1024))
 
   local reserve_kb=$((512 * 1024))
   local desired_kb=$((new_swap * 1024))
@@ -183,16 +195,6 @@ ensure_swapfile(){
           max_swap_mb=0
       fi
       die "可用磁盘空间不足：为避免磁盘耗尽，至少需保留 512 MB，最大可创建约 ${max_swap_mb} MB"
-  fi
-
-  local current_bytes=0
-  if [ -L "$SWAPFILE" ]; then
-      die "$SWAPFILE 是符号链接，已停止以避免误操作"
-  elif [ -e "$SWAPFILE" ] && [ ! -f "$SWAPFILE" ]; then
-      die "$SWAPFILE 存在但不是普通文件"
-  elif [ -f "$SWAPFILE" ]; then
-      current_bytes=$(LC_ALL=C wc -c < "$SWAPFILE" 2>/dev/null) || die "无法读取 $SWAPFILE 大小"
-      current_bytes=${current_bytes//[[:space:]]/}
   fi
 
   if [ "$current_bytes" -eq "$desired_bytes" ]; then

@@ -780,17 +780,28 @@ exit_menu() {
     exit 0
 }
 
-# swap 目标值（MB）：按内存取 1G/等同内存/2G，再不超过根目录可用空间减 512 MB；低于 256 MB 返回 0 表示跳过
+# swap 目标值（MB）：按内存取 1G/等同内存/2G，再不超过根目录总容量的 10%，
+# 以及根目录可用空间（已有的 /swapfile 会被替换，计入可用）减 512 MB；低于 256 MB 返回 0 表示跳过
 calc_swap_mb() {
-    local mem_mb avail_mb target cap
+    local mem_mb avail_mb total_mb existing_mb target cap
     mem_mb=$(LC_ALL=C free -m | awk '/^Mem:/ {print $2+0}')
     avail_mb=$(LC_ALL=C df -Pk / | awk 'NR==2 {print int($4/1024)}')
+    total_mb=$(LC_ALL=C df -Pk / | awk 'NR==2 {print int($2/1024)}')
+    existing_mb=0
+    if [ -f /swapfile ] && [ ! -L /swapfile ]; then
+        existing_mb=$(( $(LC_ALL=C wc -c < /swapfile) / 1024 / 1024 ))
+    fi
+    avail_mb=$((avail_mb + existing_mb))
     if [ "$mem_mb" -le 1024 ]; then
         target=1024
     elif [ "$mem_mb" -le 2048 ]; then
         target=$mem_mb
     else
         target=2048
+    fi
+    cap=$((total_mb / 10))
+    if [ "$cap" -lt "$target" ]; then
+        target=$cap
     fi
     cap=$((avail_mb - 512))
     if [ "$cap" -lt "$target" ]; then
