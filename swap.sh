@@ -250,6 +250,54 @@ ensure_swapfile(){
   show_mem_swap
 }
 
+# 推荐 swap 大小（MB），输出到 stdout：
+# 内存 ≤1G 取 1G，≤2G 取等同内存，其余取 2G；再不超过根目录总容量的 10%，
+# 以及根目录可用空间（已有的 /swapfile 会被替换，计入可用）减 512 MB。
+# 低于 256 MB 输出 0 表示跳过。
+calc_swap_mb(){
+    local mem_mb avail_mb total_mb existing_mb target cap
+    mem_mb=$(LC_ALL=C free -m | awk '/^Mem:/ {print $2+0}')
+    avail_mb=$(LC_ALL=C df -Pk / | awk 'NR==2 {print int($4/1024)}')
+    total_mb=$(LC_ALL=C df -Pk / | awk 'NR==2 {print int($2/1024)}')
+    existing_mb=0
+    if [ -f "$SWAPFILE" ] && [ ! -L "$SWAPFILE" ]; then
+        existing_mb=$(( $(LC_ALL=C wc -c < "$SWAPFILE") / 1024 / 1024 ))
+    fi
+    avail_mb=$((avail_mb + existing_mb))
+    if [ "$mem_mb" -le 1024 ]; then
+        target=1024
+    elif [ "$mem_mb" -le 2048 ]; then
+        target=$mem_mb
+    else
+        target=2048
+    fi
+    cap=$((total_mb / 10))
+    if [ "$cap" -lt "$target" ]; then
+        target=$cap
+    fi
+    cap=$((avail_mb - 512))
+    if [ "$cap" -lt "$target" ]; then
+        target=$cap
+    fi
+    if [ "$target" -lt 256 ]; then
+        echo 0
+    else
+        echo "$target"
+    fi
+}
+
+# 按推荐值创建 /swapfile；推荐值为 0 时只提示，不做任何改动
+ensure_recommended_swapfile(){
+  local recommended
+  recommended=$(calc_swap_mb)
+  if [ "$recommended" -le 0 ]; then
+      echo -e "${Yellow}[WARN]${Font} 可用磁盘空间不足（需保留 512 MB），跳过推荐的虚拟内存设置"
+      return 0
+  fi
+  echo -e "${Green}[INFO]${Font} 推荐虚拟内存大小: ${Green}${recommended}${Font} MB"
+  ensure_swapfile "$recommended"
+}
+
 # 主菜单
 main(){
     root_need
@@ -260,19 +308,38 @@ main(){
     fi
 
     if [ -n "${1:-}" ]; then
-        echo -e "${Green}[INFO]${Font} 检测到自动创建参数: ${Green}$1${Font} MB"
-        ensure_swapfile "$1"
+        if [ "$1" = "auto" ]; then
+            echo -e "${Green}[INFO]${Font} 检测到自动推荐参数: auto"
+            ensure_recommended_swapfile
+        else
+            echo -e "${Green}[INFO]${Font} 检测到自动创建参数: ${Green}$1${Font} MB"
+            ensure_swapfile "$1"
+        fi
         return
     fi
 
     show_mem_swap
+    echo -e "1. 自动推荐大小（按内存和磁盘计算，清理所有 swap 后重建 /swapfile）"
+    echo -e "2. 手动输入大小（清理所有 swap 后重建 /swapfile）"
+    echo -e "0. 退出"
     if [ -r /dev/tty ]; then
-        read -r -p "是否清理所有 swap 并重新定义 /swapfile?(Y/N): " choice < /dev/tty
+        read -r -p "请选择(0/1/2): " choice < /dev/tty
     else
-        read -r -p "是否清理所有 swap 并重新定义 /swapfile?(Y/N): " choice
+        read -r -p "请选择(0/1/2): " choice
     fi
     case "$choice" in
-        [Yy])
+        1)
+            local recommended
+            recommended=$(calc_swap_mb)
+            if [ "$recommended" -le 0 ]; then
+                echo -e "${Yellow}[WARN]${Font} 可用磁盘空间不足（需保留 512 MB），未做任何改动"
+                return 0
+            fi
+            echo -e "${Green}[INFO]${Font} 推荐虚拟内存大小: ${Green}${recommended}${Font} MB"
+            clear_all_swap
+            ensure_swapfile "$recommended"
+            ;;
+        2)
             clear_all_swap
             if [ -r /dev/tty ]; then
                 read -r -p "请输入新的虚拟内存大小(MB): " new_swap < /dev/tty
@@ -281,11 +348,8 @@ main(){
             fi
             ensure_swapfile "$new_swap"
             ;;
-        [Nn])
-            echo "已取消"
-            ;;
         *)
-            echo "无效选择。"
+            echo "已取消"
             ;;
     esac
 }

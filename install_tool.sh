@@ -720,11 +720,6 @@ install_acme() {
   remote_execute "acme/acme.sh" ~/ag/conf/default/acme.conf
 }
 
-# 安装docker容器自动更新
-install_docker_auto_update() {
-  remote_execute "docker/docker_auto_update.sh" ~/ag
-}
-
 # 安装 UFW、Fail2ban 和 ipSet
 install_ufw() {
   remote_execute "system/install_ufw.sh"
@@ -737,7 +732,7 @@ install_supervisor() {
 # 菜单项注册表：编号、菜单文字和执行函数分别维护。
 declare -a MENU_IDS=(
     "0" "1" "2" "3" "4" "5" "6" "7" "8" "9"
-    "10" "100" "110" "120" "666"
+    "10" "100" "110" "666"
 )
 
 declare -A MENU_LABELS=(
@@ -754,8 +749,7 @@ declare -A MENU_LABELS=(
     ["10"]="移除云厂商软件"
     ["100"]="虚拟内存设置"
     ["110"]="安装acme命令动态配置域名证书"
-    ["120"]="安装docker容器自动更新"
-    ["666"]="一键 100、1、2、3、4、5、6、8、9"
+    ["666"]="一键 9、100、1、2、3、4、5、6、8"
 )
 
 declare -A MENU_ACTIONS=(
@@ -772,59 +766,17 @@ declare -A MENU_ACTIONS=(
     ["10"]="remove_cloud_pkg"
     ["100"]="update_swap"
     ["110"]="install_acme"
-    ["120"]="install_docker_auto_update"
     ["666"]="run_all"
 )
 
 exit_menu() {
     exit 0
 }
-
-# swap 目标值（MB）：按内存取 1G/等同内存/2G，再不超过根目录总容量的 10%，
-# 以及根目录可用空间（已有的 /swapfile 会被替换，计入可用）减 512 MB；低于 256 MB 返回 0 表示跳过
-calc_swap_mb() {
-    local mem_mb avail_mb total_mb existing_mb target cap
-    mem_mb=$(LC_ALL=C free -m | awk '/^Mem:/ {print $2+0}')
-    avail_mb=$(LC_ALL=C df -Pk / | awk 'NR==2 {print int($4/1024)}')
-    total_mb=$(LC_ALL=C df -Pk / | awk 'NR==2 {print int($2/1024)}')
-    existing_mb=0
-    if [ -f /swapfile ] && [ ! -L /swapfile ]; then
-        existing_mb=$(( $(LC_ALL=C wc -c < /swapfile) / 1024 / 1024 ))
-    fi
-    avail_mb=$((avail_mb + existing_mb))
-    if [ "$mem_mb" -le 1024 ]; then
-        target=1024
-    elif [ "$mem_mb" -le 2048 ]; then
-        target=$mem_mb
-    else
-        target=2048
-    fi
-    cap=$((total_mb / 10))
-    if [ "$cap" -lt "$target" ]; then
-        target=$cap
-    fi
-    cap=$((avail_mb - 512))
-    if [ "$cap" -lt "$target" ]; then
-        target=$cap
-    fi
-    if [ "$target" -lt 256 ]; then
-        echo 0
-    else
-        echo "$target"
-    fi
-}
-
 run_all() {
-    local swap_mb
-    swap_mb=$(calc_swap_mb)
-
     echo_info "🚀 开始全自动化安装与优化..."
     echo_info "将依次运行以下步骤:"
-    if [ "$swap_mb" -gt 0 ]; then
-        echo "  100. 虚拟内存设置（${swap_mb}M）"
-    else
-        echo "  100. 虚拟内存设置（跳过：可用空间不足）"
-    fi
+    echo "  9. 清理系统垃圾"
+    echo "  100. 虚拟内存设置（自动推荐）"
     echo "  1. 系统优化"
     echo "  2. 安装 系统基础"
     echo "  3. 安装 ufw、fail2ban"
@@ -832,15 +784,12 @@ run_all() {
     echo "  5. 安装 on-my-zsh"
     echo "  6. 更新 motd"
     echo "  8. 部署 supervisor"
-    echo "  9. 清理系统垃圾"
 
+    # 先清理，给后续安装和 swap 文件腾出空间，避免小硬盘上中途因空间不足失败
+    run_step clean_system_rubbish || { echo_error "666 流程在 clean_system_rubbish 处失败，已停止"; return 1; }
     # swap 不是后续步骤的前置条件，失败或跳过只警告，不中断整个流程
-    if [ "$swap_mb" -gt 0 ]; then
-        run_step update_swap "$swap_mb" || echo_warn "虚拟内存设置失败，已跳过，继续后续步骤"
-    else
-        echo_warn "可用磁盘空间不足（需保留 512 MB），跳过虚拟内存设置，继续后续步骤"
-    fi
-    for cmd in optimizing_system install_base install_ufw install_docker install_on_my_zsh update_motd install_supervisor clean_system_rubbish; do
+    run_step update_swap auto || echo_warn "虚拟内存设置失败，已跳过，继续后续步骤"
+    for cmd in optimizing_system install_base install_ufw install_docker install_on_my_zsh update_motd install_supervisor; do
         run_step "$cmd" || { echo_error "666 流程在 $cmd 处失败，已停止"; return 1; }
     done
     echo_ok "✅ 所有任务已完成！"
