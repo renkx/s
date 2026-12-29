@@ -47,8 +47,8 @@ VERIFY_INTERVAL=300
 SSH_PORT=22
 # 默认本地密钥路径，--once 下缺失时会自动生成
 KEY_FILE="$HOME/.ssh/id_ed25519"
-# ssh 连接复用: 同一远程的多次 ssh/scp 共用一条连接，减少握手开销；连接空闲 120 秒后自动关闭
-CM_OPTS=(-o ControlMaster=auto -o ControlPersist=120 -o "ControlPath=/tmp/file_sync-%C")
+# ssh 连接复用: 同一远程的多次 ssh/scp 共用一条连接，减少握手开销；连接空闲 600 秒后自动关闭，ServerAliveInterval 保持长连接存活
+CM_OPTS=(-o ControlMaster=auto -o ControlPersist=600 -o ServerAliveInterval=30 -o "ControlPath=/tmp/file_sync-%C")
 
 # 远程分组数据: G_* 为远程，S_* 为同步项（S_GROUP 指向所属远程），C_* 为后置命令（C_GROUP 指向所属远程）
 G_HOST=()
@@ -61,6 +61,8 @@ S_MODE=()
 S_STATE=()
 S_NEW=()
 S_ERR=()
+S_FP=()
+S_FP_NEW=()
 C_GROUP=()
 C_CMD=()
 # 当前所在远程的下标，sync_path/after_sync 据此归组；-1 表示还没有 remote
@@ -103,24 +105,37 @@ source "$CONF"
 [ "${#G_HOST[@]}" -gt 0 ] || { log "❌ 配置中没有 remote"; exit 1; }
 
 
-# 读取标准输入并输出 sha256 哈希值（优先 sha256sum，macOS 上使用 shasum）
+# 选择 sha256 工具（优先 sha256sum，macOS 上使用 shasum -a 256），启动时确定一次
+if command -v sha256sum >/dev/null 2>&1; then SHA_BIN=(sha256sum); else SHA_BIN=(shasum -a 256); fi
+# stat 参数: GNU 使用 -c，BSD/macOS 使用 -f；字段为 名称 mtime ctime 大小 inode
+if stat -c %s / >/dev/null 2>&1; then STAT_ARGS=(-c '%n %Y %Z %s %i'); else STAT_ARGS=(-f '%N %m %c %z %i'); fi
+# 读取标准输入并输出 sha256 哈希值
 sha_stdin() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | cut -d' ' -f1
-  else
-    shasum -a 256 | cut -d' ' -f1
-  fi
+  "${SHA_BIN[@]}" | cut -d' ' -f1
 }
 
-# 本地状态: 文件为内容哈希；目录为其中每个文件的 相对路径+哈希 再求哈希
+# 目录清单: 目录内每个文件一行 "哈希  ./相对路径"，按路径排序；一次 find 调用批量求哈希，只起少量进程
+dir_manifest() {
+  (cd "$1" && find . -type f -exec "${SHA_BIN[@]}" {} + | LC_ALL=C sort)
+}
+
+# 本地状态: 文件为内容哈希；目录为 dir_manifest 清单再求哈希
 local_state() {
   local src="$1"
   if [ -d "$src" ]; then
-    (cd "$src" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do
-      printf '%s  %s\n' "$(sha_stdin < "$f")" "$f"
-    done) | sha_stdin
+    dir_manifest "$src" | sha_stdin
   else
     sha_stdin < "$src"
+  fi
+}
+
+# 本地快速指纹（路径+mtime+ctime+大小+inode），不读取文件内容；守护模式据此跳过未变化的项
+quick_fp() {
+  local src="$1"
+  if [ -d "$src" ]; then
+    (cd "$src" && find . -type f -exec stat "${STAT_ARGS[@]}" {} + | LC_ALL=C sort) | sha_stdin
+  else
+    stat "${STAT_ARGS[@]}" "$src" | sha_stdin
   fi
 }
 
@@ -141,6 +156,12 @@ q() { printf '%q' "$1"; }
 rssh() {
   local g=$1; shift
   ssh -n -p "$(port_of "$g")" -o BatchMode=yes -o ConnectTimeout=10 "${CM_OPTS[@]}" "${SSH_ID[@]}" "${G_HOST[$g]}" "$@"
+}
+
+# 同 rssh，但保留 stdin（用于通过 stdin 传输清单或 tar 流）
+rssh_in() {
+  local g=$1; shift
+  ssh -p "$(port_of "$g")" -o BatchMode=yes -o ConnectTimeout=10 "${CM_OPTS[@]}" "${SSH_ID[@]}" "${G_HOST[$g]}" "$@"
 }
 
 # 免密登录检测；失败时输出 ssh 的具体错误。同一错误只输出一次，避免守护模式刷屏
@@ -206,17 +227,15 @@ verify_item() {
     return
   fi
   [ -d "$src" ] || return 1
-  manifest=$(cd "$src" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do printf '%s %s\n' "$(sha_stdin < "$f")" "$f"; done) || return 1
+  manifest=$(dir_manifest "$src") || return 1
   [ -n "$manifest" ] || return 0
-  out=$(printf '%s\n' "$manifest" | ssh -p "$(port_of "$g")" -o BatchMode=yes -o ConnectTimeout=10 "${CM_OPTS[@]}" "${SSH_ID[@]}" "${G_HOST[$g]}" "bash -c $(q "$VERIFY_SCRIPT") _ $(q "${S_DST[$k]}") $(q "$mode")") || return 1
+  out=$(printf '%s\n' "$manifest" | rssh_in "$g" "bash -c $(q "$VERIFY_SCRIPT") _ $(q "${S_DST[$k]}") $(q "$mode")") || return 1
   [ -z "$out" ]
 }
 
 # 文件: 先传到 .tmp 再 mv，避免远程服务读到写了一半的文件；目录: tar 流式覆盖解压
 sync_item() {
-  local k=$1 src="${S_SRC[$1]}" g="${S_GROUP[$1]}" mode="${S_MODE[$1]}" host port dst tmp dir remote_cmd
-  host="${G_HOST[$g]}"
-  port=$(port_of "$g")
+  local k=$1 src="${S_SRC[$1]}" g="${S_GROUP[$1]}" mode="${S_MODE[$1]}" dst tmp dir remote_cmd
   dst=$(q "${S_DST[$k]}")
   if [ -d "$src" ]; then
     # 目录: 一次 ssh 完成建目录、解压覆盖，并按需设置权限
@@ -224,7 +243,7 @@ sync_item() {
     if [ -n "$mode" ]; then
       remote_cmd+=" && find $dst -type f -exec chmod $mode {} +"
     fi
-    tar -C "$src" -cf - . | ssh -p "$port" -o BatchMode=yes -o ConnectTimeout=10 "${CM_OPTS[@]}" "${SSH_ID[@]}" "$host" "$remote_cmd"
+    tar -C "$src" -cf - . | rssh_in "$g" "$remote_cmd"
   else
     # 文件: 一次 ssh 通过 stdin 写入 .tmp，再设置权限并 mv 覆盖，避免远程读到写了一半的文件
     tmp=$(q "${S_DST[$k]}.tmp")
@@ -234,7 +253,7 @@ sync_item() {
       remote_cmd+=" && chmod $mode $tmp"
     fi
     remote_cmd+=" && mv -f $tmp $dst"
-    ssh -p "$port" -o BatchMode=yes -o ConnectTimeout=10 "${CM_OPTS[@]}" "${SSH_ID[@]}" "$host" "$remote_cmd" < "$src"
+    rssh_in "$g" "$remote_cmd" < "$src"
   fi
 }
 
@@ -255,7 +274,7 @@ run_after() {
 # 有失败项时返回 1（失败项守护模式下下个周期自动重试）
 sync_group() {
   # 局部变量: g 远程下标；k 同步项下标；todo 本批待处理的同步项；ok/failed 本批成功/失败计数
-  local g=$1 k src host="${G_HOST[$1]}" state out ok=0 failed=0 todo=()
+  local g=$1 k src host="${G_HOST[$1]}" state fp out ok=0 failed=0 todo=()
   if [ "$ONCE" -eq 1 ]; then
     for k in "${!S_SRC[@]}"; do
       [ "${S_GROUP[$k]}" = "$g" ] && todo+=("$k")
@@ -271,6 +290,11 @@ sync_group() {
         S_ERR[k]=missing
         continue
       fi
+      # 快速指纹（路径+mtime+大小+inode，不读内容）与上次已同步时一致，则跳过哈希，大目录尤其省时
+      fp=$(quick_fp "$src" 2>/dev/null) || fp=""
+      if [ -n "$fp" ] && [ -n "${S_STATE[$k]}" ] && [ "$fp" = "${S_FP[$k]:-}" ]; then
+        continue
+      fi
       if ! state=$(local_state "$src" 2>&1); then
         if [ "$state" != "${S_ERR[$k]:-}" ]; then
           log "❌ 无法读取本地 $src: $state"
@@ -280,7 +304,10 @@ sync_group() {
       fi
       if [ "$state" != "${S_STATE[$k]}" ]; then
         S_NEW[k]=$state
+        S_FP_NEW[k]=$fp
         todo+=("$k")
+      else
+        S_FP[k]=$fp
       fi
     done
     [ "${#todo[@]}" -gt 0 ] || return 0
@@ -302,13 +329,17 @@ sync_group() {
       # 启动后的首次处理及定期校验（状态为空）: 先比对远程，一致则只记录状态，避免无谓重传和重载服务
       if [ -z "${S_STATE[$k]:-}" ] && verify_item "$k"; then
         S_STATE[k]="${S_NEW[k]}"
+        S_FP[k]="${S_FP_NEW[k]}"
         log "✅ $host:${S_DST[$k]} 与 $src 一致，跳过"
         continue
       fi
       log "👉 $src 有变化，同步到 $host:${S_DST[$k]}"
     fi
     if out=$(sync_item "$k" 2>&1); then
-      [ "$ONCE" -eq 1 ] || S_STATE[k]="${S_NEW[k]}"
+      if [ "$ONCE" -eq 0 ]; then
+        S_STATE[k]="${S_NEW[k]}"
+        S_FP[k]="${S_FP_NEW[k]}"
+      fi
       S_ERR[k]=""
       ok=$((ok + 1))
       log "✅ 已同步: $src -> $host:${S_DST[$k]}"
