@@ -2,6 +2,10 @@
 # 用法: bash cf_ddns.sh API令牌 一级域名 完整记录名 [TTL] [IPv4] [IPv6]
 # 环境变量模式: 设置 CF_DDNS_TOKEN、CF_DDNS_ZONE 和 CF_DDNS_RECORD 后可直接执行 bash cf_ddns.sh
 # 示例: bash cf_ddns.sh cf-api-token example.com www.example.com 120 203.0.113.8 2001:db8::8
+# 可选 CF_DDNS_PROXY: HTTP 代理地址（如 http://127.0.0.1:10801）。国内服务器直连
+#   api.cloudflare.com 可能不通，设置后先短超时直连探测、失败自动改走代理请求 Cloudflare API。
+#   获取公网 IP 的探测服务刻意不走代理（否则取到的是代理出口 IP，会写错 DNS 记录）。
+#   代理也不可达时本轮正常报错，由调用方重试。
 # 依赖 curl、jq 和 flock。
 
 PATH="/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:$HOME/bin"
@@ -32,6 +36,8 @@ manual_ip4="${CF_DDNS_IPV4:-${5:-}}"     # 可选手动 IPv4：优先读取环�
 manual_ip6="${CF_DDNS_IPV6:-${6:-}}"     # 可选手动 IPv6：优先读取环境变量，其次读取第 6 位参数；设为 none 时跳过 AAAA。
 notify_command="${CF_DDNS_NOTIFY_COMMAND:-}" # 可选通知程序；收到“标题”和“内容”两个参数。
 check_interval="${CF_DDNS_INTERVAL:-}"   # 持续模式下每轮检查间隔；未设置时执行一次后退出。
+cf_proxy="${CF_DDNS_PROXY:-}"            # 可选 HTTP 代理；直连 api.cloudflare.com 失败时改走该代理。
+cf_via_proxy=""                          # 每轮探测结果缓存：0=直连可达，1=需走代理，空=未探测。
 
 LOG="/var/log/cf_ddns_${record_name}.log" # 运行日志路径。
 LOGROTATE_CONF="/etc/logrotate.d/cf_ddns_${record_name}" # 日志轮转配置路径。
@@ -278,11 +284,31 @@ get_ipv6() {
 # --- Cloudflare API 请求 ---
 # 用法: cf_request 方法 URL [JSON数据] 响应正文变量名 HTTP状态码变量名。
 # 通过 printf -v 写回调用方变量，不依赖全局 response/http_status。
+
+# 每轮首次调用时探测直连是否可达（短超时，避免整体耗时翻倍）：
+# 直连失败且配置了 CF_DDNS_PROXY 时，本轮后续请求全部改走代理；结果缓存在 cf_via_proxy。
+# 探测的是 TCP+TLS 建连（任意 HTTP 响应都算可达），不发送凭据。
+cf_detect_route() {
+    [ -n "$cf_via_proxy" ] && return 0
+    if [ -z "$cf_proxy" ]; then
+        cf_via_proxy=0
+        return 0
+    fi
+    if curl -s -o /dev/null -m 4 --connect-timeout 2 https://api.cloudflare.com/client/v4 2>/dev/null; then
+        cf_via_proxy=0
+    else
+        cf_via_proxy=1
+        log "提示: 直连 api.cloudflare.com 失败，本轮 Cloudflare 请求改走代理 ${cf_proxy}。"
+    fi
+}
+
 cf_request() {
     local method=$1 url=$2 data=$3 body_var=$4 status_var=$5
     local output code
     local -a curl_args=(-sS -m 20 --connect-timeout 5 --retry 2 --retry-delay 1 -w '\n%{http_code}' -X "$method" -H "Authorization: Bearer ${auth_key}" -H "Content-Type: application/json")
     [ -n "$data" ] && curl_args+=(--data "$data")
+    cf_detect_route
+    (( cf_via_proxy )) && curl_args+=(-x "$cf_proxy")
     if ! output=$(curl "${curl_args[@]}" "$url"); then
         printf -v "$body_var" '%s' ""
         printf -v "$status_var" '%s' "000"
@@ -400,6 +426,7 @@ run_once() {
     local ip4="" ip6="" input_error=0 exit_status=0
     record_outcome=()
     record_changed=0
+    cf_via_proxy=""  # 每轮重新探测直连可达性，网络恢复后自动回到直连
 
     # 优先使用手动指定地址；手动地址无效时直接报错，不能静默当作成功。
     if [ -n "$manual_ip4" ]; then
