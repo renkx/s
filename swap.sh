@@ -40,11 +40,18 @@ ovz_no(){
 # 显示内存和 swap
 show_mem_swap(){
   echo -e "\n${Green}=== 当前内存和 swap 状态 ===${Font}"
-  mem_info=$(free -b | awk 'NR==2 && $2>0 {printf "%.2f/%.2f MB (%.2f%%)", $3/1024/1024, $2/1024/1024, $3*100/$2}')
+  # 直接读 /proc/meminfo，不依赖 procps 的 free（裸系统常未安装 procps）
+  mem_info=$(LC_ALL=C awk '
+      /^MemTotal:/{t=$2} /^MemFree:/{f=$2} /^Buffers:/{b=$2}
+      /^Cached:/{c=$2} /^SReclaimable:/{s=$2}
+      END{ if(t>0){u=t-f-b-c-s; printf "%.2f/%.2f MB (%.2f%%)", u/1024, t/1024, u*100/t} }
+  ' /proc/meminfo)
   echo -e "当前物理内存: ${Green}$mem_info${Font}"
 
-  swap_total=$(LC_ALL=C free -m | awk '/^Swap:/ {print $2+0}')
-  swap_used=$(LC_ALL=C free -m | awk '/^Swap:/ {print $3+0}')
+  swap_total=$(LC_ALL=C awk '/^SwapTotal:/{print int($2/1024)}' /proc/meminfo)
+  swap_used=$(LC_ALL=C awk '/^SwapTotal:/{t=$2} /^SwapFree:/{print int((t-$2)/1024)}' /proc/meminfo)
+  swap_total=${swap_total:-0}
+  swap_used=${swap_used:-0}
   swap_percentage=$(( swap_total==0 ? 0 : swap_used * 100 / swap_total ))
 
   echo -e "当前 swap 状态:"
@@ -122,10 +129,14 @@ remove_alpine_swap_start(){
 # 清理所有当前启用的 swap，并从启动配置中移除
 clear_all_swap(){
   echo -e "${Red}正在关闭并清理所有 swap...${Font}"
-  local active
+  local active=()
   mapfile -t active < <(LC_ALL=C awk 'NR>1 {print $1}' /proc/swaps)
+  # bash<4.4 下空数组 + set -u 会触发 unbound variable，先判空返回
+  if [ "${#active[@]}" -eq 0 ]; then
+      echo -e "${Yellow}当前没有已启用的 swap${Font}"
+  fi
   local swap
-  for swap in "${active[@]}"; do
+  for swap in ${active[@]+"${active[@]}"}; do
       echo -e "正在关闭 ${swap}"
       swapoff "$swap" || die "关闭 swap $swap 失败"
   done
@@ -162,6 +173,12 @@ validate_swap_mb(){
       die "单次创建不能超过 1048576 MB（1 TB）"
   fi
   REPLY_SWAP_MB=$value
+}
+
+# 判断 swap 目标所在文件系统是否为 btrfs。btrfs 的写时复制(CoW)会让 swap 文件产生
+# 空洞，内核拒绝挂载(报 Invalid argument)，必须先 chattr +C 关闭 CoW 再写入真实数据。
+is_btrfs(){
+    [ "$(LC_ALL=C stat -f -c %T "$(dirname "$SWAPFILE")" 2>/dev/null)" = "btrfs" ]
 }
 
 # 创建或调整 /swapfile；重复执行相同大小不会重建
@@ -220,7 +237,12 @@ ensure_swapfile(){
   rm -f "$temp_swap"
 
   echo -e "正在创建 $SWAPFILE (${Green}${new_swap}${Font} MB)..."
-  if command -v fallocate >/dev/null 2>&1; then
+  # btrfs: 先 touch 再 chattr +C 关闭 CoW，然后必须用 dd 写真实数据(fallocate 不产生数据块)
+  if is_btrfs; then
+      : > "$temp_swap" || die "无法创建 $SWAPFILE 临时文件"
+      chattr +C "$temp_swap" 2>/dev/null || echo -e "${Yellow}[WARN]${Font} chattr +C 失败，btrfs 上 swap 可能无法启用"
+      dd if=/dev/zero of="$temp_swap" bs=1M count="$new_swap" conv=fsync status=none || die "创建 swap 临时文件失败"
+  elif command -v fallocate >/dev/null 2>&1; then
       if ! fallocate -l "${new_swap}M" "$temp_swap"; then
           rm -f "$temp_swap"
           dd if=/dev/zero of="$temp_swap" bs=1M count="$new_swap" || die "创建 swap 临时文件失败"
@@ -256,7 +278,7 @@ ensure_swapfile(){
 # 低于 256 MB 输出 0 表示跳过。
 calc_swap_mb(){
     local mem_mb avail_mb total_mb existing_mb target cap
-    mem_mb=$(LC_ALL=C free -m | awk '/^Mem:/ {print $2+0}')
+    mem_mb=$(LC_ALL=C awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
     avail_mb=$(LC_ALL=C df -Pk / | awk 'NR==2 {print int($4/1024)}')
     total_mb=$(LC_ALL=C df -Pk / | awk 'NR==2 {print int($2/1024)}')
     existing_mb=0
