@@ -16,8 +16,24 @@ FORCE_RENEW=0
 # 证书剩余有效天数小于或等于 25 天时更新
 RENEW_BEFORE_DAYS=25
 
-# 加锁，保证唯一执行
-LOCK_FILE="/run/lock/acme_install_cert.lock"
+# root 权限校验（写 /etc/logrotate.d、/var/log 与操作 root crontab 均需 root）
+if [ "$(id -u)" -ne 0 ]; then
+    echo "❌ 请使用 root 权限运行本脚本"
+    exit 1
+fi
+
+# 依赖预检：flock 缺失时下面加锁会直接 command not found 崩溃（util-linux）
+for dep in curl openssl flock; do
+    if ! command -v "$dep" >/dev/null 2>&1; then
+        echo "❌ 缺少依赖命令: $dep，请先安装（apt-get install -y curl openssl util-linux）"
+        exit 1
+    fi
+done
+
+# 加锁，保证唯一执行（/run/lock 在精简系统上可能不存在，降级到 /tmp）
+LOCK_DIR="/run/lock"
+mkdir -p "$LOCK_DIR" 2>/dev/null || LOCK_DIR="/tmp"
+LOCK_FILE="$LOCK_DIR/acme_install_cert.lock"
 exec 200>"$LOCK_FILE"
 if ! flock -n 200; then
     echo "❌ 脚本已经在运行中，退出"
@@ -26,10 +42,12 @@ fi
 # 退出时关闭 fd 200 释放锁。不删除锁文件：删除后其他进程可能在新 inode 上同时拿到锁
 INSTALL_TMP=""
 GIT_TMP=""
+LR_TMP=""
 cleanup() {
   exec 200>&-
   if [ -n "$INSTALL_TMP" ]; then rm -f "$INSTALL_TMP"; fi
   if [ -n "$GIT_TMP" ]; then rm -rf -- "$GIT_TMP"; fi
+  if [ -n "$LR_TMP" ] && [ -f "$LR_TMP" ]; then rm -f -- "$LR_TMP"; fi
   return 0
 }
 trap cleanup EXIT
@@ -49,6 +67,11 @@ RUNNER="$HOME_DIR/acme.sh"
 
 # 变量存在性校验
 : "${CERT_ITEMS:?CERT_ITEMS 未定义}"
+# POST_HOOK_COMMANDS 为可选数组：配置未定义时归一化为空数组，
+# 否则 set -u 下 ${#ARR[@]} 会直接报 unbound 崩溃（证书已签发成功之后炸掉整个脚本）
+if [ -z "${POST_HOOK_COMMANDS+x}" ]; then
+  POST_HOOK_COMMANDS=()
+fi
 # 可选：申请证书所用邮箱，可在配置文件中覆盖
 ACME_EMAIL="${ACME_EMAIL:-m@renkx.com}"
 
@@ -57,7 +80,10 @@ LOG="/var/log/acme_install_cert.log"
 LOGROTATE_CONF="/etc/logrotate.d/acme_install_cert"
 
 # ===== 写入 logrotate 配置（每次运行覆盖，保证与脚本一致）=====
-cat > "$LOGROTATE_CONF" <<EOF
+# 先写临时文件再原子替换，避免中断留下半截配置导致 logrotate 解析报错
+if [ -d /etc/logrotate.d ]; then
+  LR_TMP=$(mktemp /etc/logrotate.d/.acme_install_cert.XXXXXX)
+  cat > "$LR_TMP" <<EOF
 $LOG {
     # 超过 10MB 才轮转
     size 10M
@@ -75,6 +101,11 @@ $LOG {
     copytruncate
 }
 EOF
+  chmod 0644 "$LR_TMP"
+  mv -f "$LR_TMP" "$LOGROTATE_CONF"
+else
+  echo "⚠️ /etc/logrotate.d 不存在，跳过 logrotate 配置写入"
+fi
 
 # 终端可见 + 写日志 + 重定向 stdout
 log() {
@@ -124,10 +155,18 @@ disable_acme_builtin_cron() {
   log "正在禁用 acme.sh 内置 cron..."
   if "$ACME_INS" --uninstall-cronjob; then
       log "✅ acme.sh 内置 cron 已禁用，当前脚本为唯一续期入口"
-  else
-      log "❌ 禁用 acme.sh 内置 cron 失败，停止执行以避免重复续期"
+      return 0
+  fi
+  # 命令失败可能只是老版本不支持 --uninstall-cronjob，不代表内置 cron 仍在。
+  # 仅当确实残留 acme 内置续期条目时才判定为风险，避免误伤整个续期链路。
+  # pipefail 下 grep -q 走管道有 SIGPIPE 竞态，先全量捕获再匹配
+  local existing_cron
+  existing_cron="$(crontab -l 2>/dev/null || true)"
+  if [ -n "$existing_cron" ] && grep -qF -- "--cron --home" <<< "$existing_cron"; then
+      log "❌ 禁用 acme.sh 内置 cron 失败且检测到残留条目，停止执行以避免重复续期"
       exit 1
   fi
+  log "⚠️ acme.sh 未提供 --uninstall-cronjob（可能为老版本），未检测到内置 cron 残留，继续执行"
 }
 
 # 检测证书过期时间
@@ -142,21 +181,27 @@ check_cert_expiry() {
   fi
 
   # 2. 获取证书的生效日期和到期日期字符串
+  # openssl 对损坏/非证书文件会返回非 0 并向 stderr 打印错误；这里显式吞掉错误码与
+  # stderr，交由下方空值判断走"重新申请"分支，避免 set -e 直接崩溃
   local raw_start_date raw_end_date
-  raw_start_date=$(openssl x509 -in "$cert_path" -noout -startdate | cut -d= -f2)
-  raw_end_date=$(openssl x509 -in "$cert_path" -noout -enddate | cut -d= -f2)
+  raw_start_date=$(openssl x509 -in "$cert_path" -noout -startdate 2>/dev/null | cut -d= -f2) || raw_start_date=""
+  raw_end_date=$(openssl x509 -in "$cert_path" -noout -enddate 2>/dev/null | cut -d= -f2) || raw_end_date=""
 
   # 3. 转换为 Unix 时间戳 (处理生效日期)
-  local start_timestamp
-  start_timestamp=$(TZ=UTC date -d "$raw_start_date" +%s 2>/dev/null)
+  # 注意：GNU date 对空串会返回"今天 0 点"的有效时间戳而非报错，故必须先判空
+  local start_timestamp="" expire_timestamp=""
+  if [ -n "$raw_start_date" ]; then
+    start_timestamp=$(TZ=UTC date -d "$raw_start_date" +%s 2>/dev/null) || start_timestamp=""
+  fi
 
   # 4. 转换为 Unix 时间戳 (处理到期日期)
-  local expire_timestamp
-  expire_timestamp=$(TZ=UTC date -d "$raw_end_date" +%s 2>/dev/null)
+  if [ -n "$raw_end_date" ]; then
+    expire_timestamp=$(TZ=UTC date -d "$raw_end_date" +%s 2>/dev/null) || expire_timestamp=""
+  fi
 
-  # 5. 如果任意一个解析失败，安全起见返回 0 (申请新证书)
+  # 5. 如果任意一个解析失败（含证书损坏、openssl/date 无法解析），安全起见返回 0 (申请新证书)
   if [ -z "$start_timestamp" ] || [ -z "$expire_timestamp" ]; then
-    log "⚠️ 无法解析证书日期格式，将重新申请"
+    log "⚠️ 无法解析证书日期格式（文件可能损坏），将重新申请"
     return 0
   fi
 
@@ -182,6 +227,12 @@ gen_install_cert() {
   local any_failure=0
   # 从配置文件读取 RENEW_BEFORE_DAYS，若无则默认为 25
   local renew_limit="${RENEW_BEFORE_DAYS:-25}"
+
+  # 快照配置里的全局 DNS 凭据（可能未定义，用 :- 兜底防 set -u）。
+  # 每轮循环用局部 dns_env 组装本域名凭据，绝不 export，避免跨域名串号。
+  local G_CF_Token="${CF_Token:-}" G_CF_Account_ID="${CF_Account_ID:-}" G_CF_Zone_ID="${CF_Zone_ID:-}"
+  local G_Ali_Key="${Ali_Key:-}" G_Ali_Secret="${Ali_Secret:-}"
+  local dns_env=()
 
   for item in "${CERT_ITEMS[@]}"; do
     IFS='|' read -r domain provider key_file fullchain_file VALUE1 VALUE2 VALUE3 <<< "$item"
@@ -227,30 +278,34 @@ gen_install_cert() {
             mkdir -p "$cert_dir"
         fi
 
+        # 每个域名独立解析凭据：不使用 export，避免上一域名的凭据泄漏给下一域名
+        # （串号会让 VALUE 为空的域名静默复用前一个域名的 token，签错账号）
+        dns_env=()
         case "$provider" in
           cf)
-            local TOKEN="${VALUE1:-$CF_Token}"
-            local ACCOUNT_ID="${VALUE2:-$CF_Account_ID}"
-            local ZONE_ID="${VALUE3:-$CF_Zone_ID}"
+            # ${VAR:-} 兜底：配置未定义全局 CF_* 时不触发 set -u 崩溃，交由"参数不完整"跳过
+            local TOKEN="${VALUE1:-$G_CF_Token}"
+            local ACCOUNT_ID="${VALUE2:-$G_CF_Account_ID}"
+            local ZONE_ID="${VALUE3:-$G_CF_Zone_ID}"
 
             if [ -z "$TOKEN" ] || [ -z "$ACCOUNT_ID" ] || [ -z "$ZONE_ID" ]; then
               log "⚠️ 跳过 ${domain}：CF 参数不完整"
               any_failure=1
               continue
             fi
-            export CF_Token="$TOKEN" CF_Account_ID="$ACCOUNT_ID" CF_Zone_ID="$ZONE_ID"
+            dns_env=(CF_Token="$TOKEN" CF_Account_ID="$ACCOUNT_ID" CF_Zone_ID="$ZONE_ID")
             dns_type="dns_cf"
             ;;
           ali)
-            local KEY="${VALUE1:-$Ali_Key}"
-            local SECRET="${VALUE2:-$Ali_Secret}"
+            local KEY="${VALUE1:-$G_Ali_Key}"
+            local SECRET="${VALUE2:-$G_Ali_Secret}"
 
             if [ -z "$KEY" ] || [ -z "$SECRET" ]; then
               log "⚠️ 跳过 ${domain}：Aliyun 参数不完整"
               any_failure=1
               continue
             fi
-            export Ali_Key="$KEY" Ali_Secret="$SECRET"
+            dns_env=(Ali_Key="$KEY" Ali_Secret="$SECRET")
             dns_type="dns_ali"
             ;;
           *)
@@ -260,8 +315,8 @@ gen_install_cert() {
             ;;
         esac
 
-        # 申请并安装
-        if "$ACME_INS" --issue --dns "$dns_type" --keylength ec-256 --force -d "$domain"; then
+        # 申请并安装（凭据仅通过 env 注入本次调用，不污染后续域名）
+        if env ${dns_env[@]+"${dns_env[@]}"} "$ACME_INS" --issue --dns "$dns_type" --keylength ec-256 --force -d "$domain"; then
             log "✅ 证书申请成功: $domain"
             if "$ACME_INS" --install-cert --ecc -d "$domain" --key-file "$key_file" --fullchain-file "$fullchain_file"; then
                 log "✅ 证书安装成功: $domain"
@@ -280,9 +335,10 @@ gen_install_cert() {
   done
 
   # 只要本轮有证书安装成功就执行后置命令，否则已续期的证书不会被服务加载
+  # ${arr[@]+"${arr[@]}"} 写法兼容 bash<4.4 空数组 + set -u
   if [ "$any_success" -eq 1 ] && [ "${#POST_HOOK_COMMANDS[@]}" -gt 0 ]; then
     log "👉 执行证书后置命令"
-    for cmd in "${POST_HOOK_COMMANDS[@]}"; do
+    for cmd in ${POST_HOOK_COMMANDS[@]+"${POST_HOOK_COMMANDS[@]}"}; do
       log "➡️ $cmd"
       if ! bash -c "$cmd"; then
         log "⚠️ 后置命令执行失败: $cmd"
@@ -296,9 +352,14 @@ gen_install_cert() {
 
 # 设置 crontab 任务
 set_cronjob() {
+  # 无 crontab 命令（未装 cron）时只告警跳过，不能让 set -e 连带中断后续证书续期
+  if ! command -v crontab >/dev/null 2>&1; then
+    log "⚠️ crontab 命令不存在（可能未安装 cron），跳过定时任务设置；证书续期仍可手动执行"
+    return 0
+  fi
   [ -f "$RUNNER" ] || {
     log "❌ runner 不存在，跳过 cron 设置"
-    return 1
+    return 0
   }
 
   # 结合主机名和路径生成固定随机时间 (0-59 min, 0-5 hour)
@@ -325,14 +386,18 @@ set_cronjob() {
     found=1
   fi
 
+  # shellcheck disable=SC2016  # awk 程序体里的 $0 等由 awk 自身解析，勿让 shell 展开
   new_cron=$(
-    export NEW_ENTRY="$full_entry" RUNNER="$RUNNER" CONF_FILE="$CONF_FILE"
+    # 通过 env 为 awk 注入变量（值经 awk ENVIRON 读取，避免 -v 的反斜杠转义问题），
+    # 不在子 shell 中 export，防止污染外层同名变量
     printf '%s\n' "$current_cron" |
-      awk '
+      env NEW_ENTRY="$full_entry" RUNNER="$RUNNER" CONF_FILE="$CONF_FILE" \
+        awk '
         {
           line=$0
+          # 行尾补一个空格，让无引号旧格式必须整体匹配（防止 /path/conf.sh 误匹配 /path/conf.shx）
           is_ours=(index(line, "bash \"" ENVIRON["RUNNER"] "\" \"" ENVIRON["CONF_FILE"] "\"") > 0 ||
-                   index(line, "bash " ENVIRON["RUNNER"] " " ENVIRON["CONF_FILE"]) > 0)
+                   index(line " ", "bash " ENVIRON["RUNNER"] " " ENVIRON["CONF_FILE"] " ") > 0)
           if (is_ours) {
             if (!found) {
               print ENVIRON["NEW_ENTRY"]
@@ -359,8 +424,17 @@ set_cronjob() {
     log "✅ 任务 [$CONF_FILE] 已新增至末尾"
   fi
 
-  # 5. 回写并过滤空行
-  echo "$new_cron" | grep -v '^$' | crontab -
+  # 5. 回写并过滤空行（grep 无匹配行时返回 1，不能让 pipefail 连带崩溃）
+  local filtered
+  filtered=$(printf '%s\n' "$new_cron" | grep -v '^$' || true)
+  if [ -z "$filtered" ]; then
+    log "⚠️ 过滤后 crontab 内容为空，跳过回写"
+    return 0
+  fi
+  if ! printf '%s\n' "$filtered" | crontab -; then
+    log "❌ 回写 crontab 失败"
+    return 0
+  fi
 }
 
 # 生成本地可执行脚本
@@ -521,7 +595,9 @@ fi
 
 # 使用letsencrypt为默认服务 zerossl的网络有时候不通
 # ${ACME_INS} --register-account -m m@renkx.com --server zerossl && ${ACME_INS} --set-default-ca --server zerossl
-"$ACME_INS" --set-default-ca --server letsencrypt
+if ! "$ACME_INS" --set-default-ca --server letsencrypt; then
+  log "⚠️ 设置默认 CA 为 letsencrypt 失败，继续使用当前配置"
+fi
 disable_acme_builtin_cron
 
 generate_acme
