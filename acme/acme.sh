@@ -75,9 +75,42 @@ fi
 # POST_HOOK_COMMANDS 为可选数组：本轮有证书更新成功时，在全部域名处理完后统一执行。
 # 配置未定义时归一化为空数组，否则 set -u 下 ${#ARR[@]} 会直接报 unbound 崩溃
 # （证书已签发成功之后炸掉整个脚本）
-if [ -z "${POST_HOOK_COMMANDS+x}" ]; then
+# shellcheck disable=SC2198  # +x 守卫形式合法（同 CERT_ITEMS 处说明）
+# 注意必须用 [@]+x 而非 +x：后者只查 0 号元素，误声明为关联数组时会漏进未定义分支被静默清空
+if [ -z "${POST_HOOK_COMMANDS[@]+x}" ]; then
+  unset POST_HOOK_COMMANDS
   POST_HOOK_COMMANDS=()
+elif [[ "$(declare -p POST_HOOK_COMMANDS 2>/dev/null)" == "declare -A"* ]]; then
+  echo "❌ POST_HOOK_COMMANDS 必须为普通数组: POST_HOOK_COMMANDS=(\"命令1\" \"命令2\")"
+  exit 1
 fi
+# POST_HOOK_EXCLUDE_DOMAINS 为可选数组：排除名单内的域名即使证书更新成功，
+# 也不触发全局 POST_HOOK_COMMANDS（用于某些域名不需要服务重载的场景）。
+# 只要本轮有任一"非排除"域名更新成功，全局钩子照常执行。配置示例：
+#   POST_HOOK_EXCLUDE_DOMAINS=("ahk.20300808.xyz")
+# 支持精确域名；条目含 * 时按通配匹配（如 "*.example.com"）。
+# 注意：不影响 DOMAIN_HOOKS 单域名专属命令，两者独立
+# shellcheck disable=SC2198  # +x 守卫形式合法（同 CERT_ITEMS 处说明）
+if [ -z "${POST_HOOK_EXCLUDE_DOMAINS[@]+x}" ]; then
+  # 先 unset：配置里若误声明为关联数组，直接赋值索引数组会报 cannot convert
+  unset POST_HOOK_EXCLUDE_DOMAINS
+  POST_HOOK_EXCLUDE_DOMAINS=()
+elif [[ "$(declare -p POST_HOOK_EXCLUDE_DOMAINS 2>/dev/null)" == "declare -A"* ]]; then
+  echo "❌ POST_HOOK_EXCLUDE_DOMAINS 必须为普通数组: POST_HOOK_EXCLUDE_DOMAINS=(\"域名1\" \"*.example.com\")"
+  exit 1
+fi
+
+# 判断域名是否在 POST_HOOK 排除名单中（0=在名单内）
+is_post_hook_excluded() {
+  local d="$1" pat
+  for pat in ${POST_HOOK_EXCLUDE_DOMAINS[@]+"${POST_HOOK_EXCLUDE_DOMAINS[@]}"}; do
+    # shellcheck disable=SC2254  # 有意让 $pat 作为通配模式参与匹配
+    case "$d" in
+      $pat) return 0 ;;
+    esac
+  done
+  return 1
+}
 # DOMAIN_HOOKS 为可选关联数组：某个域名证书更新成功后立即单独执行该域名的命令，
 # 与 POST_HOOK_COMMANDS 相互独立，两者都可省略。配置示例：
 #   declare -A DOMAIN_HOOKS=(
@@ -248,6 +281,7 @@ check_cert_expiry() {
 # 生成并安装证书
 gen_install_cert() {
   local any_success=0
+  local any_excluded_success=0
   local any_failure=0
   # 从配置文件读取 RENEW_BEFORE_DAYS，若无则默认为 25
   local renew_limit="${RENEW_BEFORE_DAYS:-25}"
@@ -347,7 +381,14 @@ gen_install_cert() {
                 log "✅ 证书安装成功: $domain"
                 # 私钥仅 root 可读
                 chmod 600 "$key_file" || log "⚠️ 无法设置私钥权限: $key_file"
-                any_success=1  # 只有这里真正成功了，才会把状态置为 1
+                # 排除名单内的域名成功只记入 any_excluded_success，
+                # 不会单独触发全局 POST_HOOK_COMMANDS
+                if is_post_hook_excluded "$domain"; then
+                    log "🚫 [$domain] 在 POST_HOOK 排除名单中，其成功不触发全局后置命令"
+                    any_excluded_success=1
+                else
+                    any_success=1  # 只有这里真正成功了，才会把状态置为 1
+                fi
                 # 该域名专属钩子：证书更新成功后立即执行（未配置则跳过）
                 # ${ARR[key]:-} 形式在 set -u 下对缺失键安全
                 domain_hook="${DOMAIN_HOOKS[$domain]:-}"
@@ -368,7 +409,7 @@ gen_install_cert() {
     fi
   done
 
-  # 只要本轮有证书安装成功就执行后置命令，否则已续期的证书不会被服务加载
+  # 只要本轮有"非排除"证书安装成功就执行后置命令，否则已续期的证书不会被服务加载
   # ${arr[@]+"${arr[@]}"} 写法兼容 bash<4.4 空数组 + set -u
   if [ "$any_success" -eq 1 ] && [ "${#POST_HOOK_COMMANDS[@]}" -gt 0 ]; then
     log "👉 执行证书后置命令"
@@ -378,6 +419,8 @@ gen_install_cert() {
         log "⚠️ 后置命令执行失败: $cmd"
       fi
     done
+  elif [ "$any_success" -eq 0 ] && [ "$any_excluded_success" -eq 1 ] && [ "${#POST_HOOK_COMMANDS[@]}" -gt 0 ]; then
+    log "ℹ️ 本轮仅排除名单内域名更新成功，跳过全局后置命令"
   fi
   if [ "$any_failure" -eq 1 ]; then
     log "⚠️ 本轮有证书更新失败（已成功的证书仍会执行后置命令）"
