@@ -50,6 +50,65 @@ ensure_motd_runtime() {
   install -d -m 0755 /run/update-motd
 }
 
+# 探测 motd 运行时依赖的命令。此前完全没检查：例如裸镜像无 curl 时公网 IP 永远显示
+# "未获取到"，用户会误以为是网络问题而非缺命令。必需命令缺失直接报错，可选命令缺失只提示降级。
+check_dependencies() {
+  local missing=() optional_missing=() cmd
+  for cmd in dpkg awk sed grep sort; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  done
+  for cmd in curl ip tc uptime who; do
+    command -v "$cmd" >/dev/null 2>&1 || optional_missing+=("$cmd")
+  done
+
+  if [ ${#missing[@]} -gt 0 ]; then
+    echo -e "${Error} ${RedBG} 缺少 motd 必需命令: ${missing[*]} ${Font}" >&2
+    exit 1
+  fi
+  if [ ${#optional_missing[@]} -gt 0 ]; then
+    echo -e "${OK} ${GreenBG} 提示：缺少 ${optional_missing[*]}，对应信息项将降级或留空（uptime 缺失会自动回退 /proc/uptime）${Font}"
+  fi
+  return 0
+}
+
+# 目标文件若是 dpkg 维护的 conffile，覆盖后 apt 升级该包会提示冲突或还原定制。
+# 仅提醒，不阻断（Debian 上 00-header/90-footer 通常不存在，不会触发；Ubuntu 上属 base-files）。
+warn_if_conffile() {
+  local target=$1 pkg=""
+  command -v dpkg >/dev/null 2>&1 || return 0
+  [ -e "$target" ] || return 0
+  pkg=$(dpkg -S "$target" 2>/dev/null | sed 's/:.*//') || pkg=""
+  [ -n "$pkg" ] || return 0
+  # 避免 grep -q 在 pipefail 管道中的 SIGPIPE 竞态。Conffiles 每行格式为 " 路径 哈希"，
+  # 用 awk 提取第一列路径后按整行精确匹配，避免 /etc/motd 误配 /etc/motd.d 之类前缀
+  local conffile_paths=""
+  conffile_paths=$(dpkg-query -W -f='${Conffiles}\n' "$pkg" 2>/dev/null | awk 'NF {print $1}') || conffile_paths=""
+  case $'\n'"$conffile_paths"$'\n' in
+    *$'\n'"$target"$'\n'*)
+      echo -e "${OK} ${GreenBG} 注意：$target 是 $pkg 的 conffile，覆盖后 apt 升级该包可能提示冲突${Font}"
+      ;;
+  esac
+  return 0
+}
+
+# 禁用发行版自带的冗余 motd 脚本：去掉可执行位即可让 run-parts 跳过，不删除文件、便于恢复。
+# keep_var 指定的环境变量设为 1 时保留该脚本。
+disable_distro_script() {
+  local script=$1 keep_var=$2
+  local path="/etc/update-motd.d/$script"
+  [ -f "$path" ] || return 0
+  if [ "${!keep_var:-0}" = "1" ]; then
+    echo -e "${OK} ${GreenBG} 按 $keep_var=1 保留 $path${Font}"
+    return 0
+  fi
+  if [ -x "$path" ] && ! chmod -x "$path" 2>/dev/null; then
+    echo -e "${Error} ${RedBG} 无法禁用 $path${Font}" >&2
+    return 1
+  fi
+  echo -e "${OK} ${GreenBG} 已禁用冗余脚本 $path（设 $keep_var=1 可恢复）${Font}"
+  return 0
+}
+
 # 检查当前用户是否为 root 用户
 if [ "$EUID" -ne 0 ]; then
   echo -e "${Error} ${RedBG} 请使用 root 用户身份运行此脚本 ${Font}" >&2
@@ -58,10 +117,18 @@ fi
 
 # 更新motd
 update_motd() {
+  check_dependencies
   ensure_motd_runtime
   # 只替换本脚本管理的文件，保留 Debian 自带的其他 MOTD 脚本
   mkdir -p /etc/update-motd.d/
   rm -f /run/motd.dynamic
+  # 目标若是 dpkg conffile，覆盖前提示升级冲突风险
+  warn_if_conffile /etc/update-motd.d/00-header
+  warn_if_conffile /etc/update-motd.d/90-footer
+  # Debian base-files 自带的 10-uname 与本脚本 00-header 的 OS/内核行重复，默认禁用
+  disable_distro_script 10-uname KEEP_UNAME
+  # Ubuntu 的 50-motd-news 会拉取 Canonical 广告，默认禁用
+  disable_distro_script 50-motd-news KEEP_NEWS
 
     write_with_diff /etc/update-motd.d/00-header 0755 <<'EOF'
 #!/bin/sh
@@ -89,8 +156,8 @@ ARCH=$(uname -m)
 
 # ---------- 输出系统信息 ----------
 printf "\n"
-printf "${GREEN}Welcome to %s${RESET}\n" "$DISTRIB_DESCRIPTION"
-printf "${CYAN}OS: %s %s (%s)${RESET}\n" "$OS_NAME" "$KERNEL_VERSION" "$ARCH"
+printf "%bWelcome to %s%b\n" "$GREEN" "$DISTRIB_DESCRIPTION" "$RESET"
+printf "%bOS: %s %s (%s)%b\n" "$CYAN" "$OS_NAME" "$KERNEL_VERSION" "$ARCH" "$RESET"
 printf "\n"
 EOF
 
@@ -111,7 +178,7 @@ RESET="\033[0m"
 # ---------- 1. 系统负载 ----------
 core_count=$(nproc 2>/dev/null || echo 1)
 core_count=$(awk -v c="$core_count" 'BEGIN { print (c ~ /^[0-9]+$/ && c > 0) ? c : 1 }')
-read load1 load5 load15 _ < /proc/loadavg 2>/dev/null || load1=0 load5=0 load15=0
+read -r load1 load5 load15 _ < /proc/loadavg 2>/dev/null || load1=0 load5=0 load15=0
 # 转换为百分比整数
 load_percent=$(awk -v l="$load1" -v c="$core_count" 'BEGIN { printf "%d", (l/c)*100 }')
 
@@ -145,7 +212,30 @@ session_count=$(printf '%s\n' "$who_term_filtered" | awk 'NF {
 echo -e "==============================================================="
 echo -e "                   系统状态概览"
 echo -e "==============================================================="
-echo -e " > 系统已运行: $(uptime -p | sed 's/^up //')"
+# uptime 属 procps，裸系统可能未安装；命令替换若不重定向 stderr，"command not found"
+# 会继承 sshd 的 stderr 写进 journal/auth 日志。优先用 uptime -p，缺失时回退读 /proc/uptime。
+format_uptime() {
+    if command -v uptime >/dev/null 2>&1; then
+        local up
+        up=$(uptime -p 2>/dev/null | sed 's/^up //') || up=""
+        [ -n "$up" ] && { printf '%s' "$up"; return; }
+    fi
+    # 回退：/proc/uptime 首字段是开机秒数，无需任何外部包
+    local secs
+    secs=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null) || secs=""
+    if [ -n "$secs" ]; then
+        local d h m
+        d=$((secs / 86400)); h=$(((secs % 86400) / 3600)); m=$(((secs % 3600) / 60))
+        local out=""
+        [ "$d" -gt 0 ] && out="${out}${d} days, "
+        [ "$h" -gt 0 ] && out="${out}${h} hours, "
+        out="${out}${m} minutes"
+        printf '%s' "${out%, }"
+    else
+        printf '未知'
+    fi
+}
+echo -e " > 系统已运行: $(format_uptime)"
 echo -e " > 系统负载: ${load_color}${load1} ${load5} ${load15} (1/5/15 min, ${load_percent}% CPU负载)${RESET} (基于 $core_count 核心 CPU)"
 echo -e " > 登录情况: ${CYAN}${total_login}${RESET} (总登录记录数), ${CYAN}${unique_user}${RESET} (不同用户名), ${CYAN}${session_count}${RESET} (真实会话数: 用户名+终端+远程IP)"
 
@@ -193,6 +283,12 @@ if [ -n "$kernel_pattern" ]; then
     elif [ -n "$latest_kernel" ]; then
         echo -e " > 内核状态: ${GREEN}已运行最新 ${kernel_flavor} 内核${RESET} (${running_kernel})"
     elif [ -f /var/run/reboot-required ]; then
+        echo -e " > 内核状态: ${RED}需要重启${RESET}，当前运行: ${running_kernel}"
+    fi
+else
+    # 非 amd64/arm64 或无法确定内核包时，此前整段跳过，连 /var/run/reboot-required
+    # 这个通用重启提示也一并丢失。这里补上，确保任何架构都能提示需要重启。
+    if [ -f /var/run/reboot-required ]; then
         echo -e " > 内核状态: ${RED}需要重启${RESET}，当前运行: ${running_kernel}"
     fi
 fi
