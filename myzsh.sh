@@ -20,15 +20,13 @@ fi
 
 OS_TYPE=$(uname -s)
 
-cd "$(
-    cd "$(dirname "$0")" || exit
-    pwd
-)" || exit
+# 脚本不依赖自身所在目录查找任何文件，无需先 cd 到脚本目录（curl | bash 场景下 $0 也不可靠）。
 
 Green=$'\033[32m'
 Red=$'\033[31m'
 GreenBG=$'\033[42;37m'
 RedBG=$'\033[41;37m'
+YellowBG=$'\033[43;30m'
 Font=$'\033[0m'
 
 echo_info() {
@@ -55,6 +53,16 @@ echo_error() {
   fi
 }
 
+Yellow=$'\033[33m'
+
+echo_warn() {
+  if [[ -t 2 ]]; then
+    printf '%s[警告]%s %s %s\n' "$Yellow" "$YellowBG" "$*" "$Font" >&2
+  else
+    printf '[警告] %s\n' "$*" >&2
+  fi
+}
+
 if [[ "$OS_TYPE" == "Linux" && -r /etc/os-release ]]; then
   # shellcheck source=/dev/null
   . /etc/os-release
@@ -64,6 +72,29 @@ OS_ID=${ID:-}
 OS_ID_LIKE=${ID_LIKE:-}
 zshrc_file="$HOME/.zshrc"
 ZSH="$HOME/.oh-my-zsh"
+
+# 目标用户必须与安装路径同源：oh-my-zsh 与 .zshrc 都写在 $HOME 下，所以"改谁的登录
+# shell"也只能由 $HOME 的属主决定。此前 set_default_shell 用 SUDO_USER 判定，而安装
+# 路径用 $HOME，两者在 sudo -H 下不一致，导致 shell 改成了 alice、配置却装进 /root。
+resolve_target_user() {
+  local owner=""
+
+  if command_exists stat; then
+    # 优先取 $HOME 实际属主：sudo -H 时是 root，普通 sudo(sudo -E) 时仍是原用户
+    owner=$(stat -c '%U' "$HOME" 2>/dev/null) || owner=""
+    if [[ -z "$owner" ]]; then
+      owner=$(stat -f '%Su' "$HOME" 2>/dev/null) || owner=""
+    fi
+  fi
+
+  if [[ -z "$owner" ]] && command_exists id; then
+    owner=$(id -un)
+  fi
+
+  printf '%s\n' "${owner:-${USER:-}}"
+}
+
+TARGET_USER=$(resolve_target_user)
 TEMP_ZSHRC=""
 TEMP_ZSHRC_RESULT=""
 TEMP_CLONE_DIR=""
@@ -377,6 +408,20 @@ EOF
         return 1
       fi
       echo_info "已备份旧的 .zshrc"
+      # 只保留最近 3 份备份，避免长期反复运行堆积几十个 .zshrc.bak.* 文件。
+      # 用 shell glob 而非 find：备份文件就在 $HOME 下，且 find 不属于本脚本的必选命令
+      local -a backup_files=()
+      shopt -s nullglob
+      backup_files=("$zshrc_file".bak.*)
+      shopt -u nullglob
+      if (( ${#backup_files[@]} > 3 )); then
+        # 文件名含秒级时间戳，字典序即时间序；倒序排列后删除第 3 份以外的旧备份
+        local sorted_backup
+        while IFS= read -r sorted_backup; do
+          rm -f -- "$sorted_backup" || true
+        done < <(printf '%s\n' "${backup_files[@]}" | sort -r | tail -n +4)
+        echo_info "已清理较早的备份，仅保留最近 3 份"
+      fi
     fi
     # 已有文件原地覆盖以保留原权限；新文件使用 0600，因为其中可能包含代理等配置
     if [[ -f "$zshrc_file" ]]; then
@@ -389,6 +434,19 @@ EOF
       return 1
     fi
     echo_ok "已写入 .zshrc 托管区块"
+  fi
+
+  # 托管区块之后的赋值会覆盖脚本设置的值（zsh 按顺序执行）。此前静默处理，
+  # 用户会困惑于"跑了脚本主题却没变"，这里显式提示。
+  local tail_conflicts
+  tail_conflicts=$(awk -v end="$ZSHRC_END_MARKER" '
+    !found && $0 == end { found = 1; next }
+    found && /^[[:space:]]*(export[[:space:]]+)?(ZSH_THEME|plugins)[[:space:]]*=/ { print $0 }
+  ' "$zshrc_file") || tail_conflicts=""
+  if [[ -n "$tail_conflicts" ]]; then
+    echo_warn "托管区块结束后存在自定义设置，会覆盖脚本配置（zsh 按顺序执行）："
+    printf '%s\n' "$tail_conflicts" | sed 's/^/    /' >&2
+    echo_warn "  如需使用脚本推荐的设置，请把上述行移到区块标记之前或删除。"
   fi
 
   if ! rm -f "$TEMP_ZSHRC" "$TEMP_ZSHRC_RESULT"; then
@@ -430,11 +488,15 @@ install_zsh() {
         return 1
       fi
       echo_info "使用 apt-get 安装 zsh"
-      if ! run_privileged apt-get update; then
+      # DPkg::Lock::Timeout 让 apt 自行等待 unattended-upgrades 等进程释放的 dpkg 锁
+      # （apt >= 1.9.11，Debian 13 / Ubuntu 20.04+ 均支持），避免直接报
+      # "Could not get lock" 失败；与其他安装脚本的锁等待策略保持一致
+      local apt_lock_timeout="${APT_LOCK_WAIT_TIMEOUT:-600}"
+      if ! run_privileged apt-get -o "DPkg::Lock::Timeout=$apt_lock_timeout" update; then
         echo_error "apt-get update 失败"
         return 1
       fi
-      if ! run_privileged env DEBIAN_FRONTEND=noninteractive apt-get -y install zsh; then
+      if ! run_privileged env DEBIAN_FRONTEND=noninteractive apt-get -o "DPkg::Lock::Timeout=$apt_lock_timeout" -y install zsh; then
         echo_error "安装 zsh 失败"
         return 1
       fi
@@ -530,17 +592,15 @@ reinstall_git_repo() {
 
 set_default_shell() {
   local zsh_path target_user current_shell changed_shell
-  zsh_path=$(command -v zsh)
 
-  if (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" ]]; then
-    target_user=$SUDO_USER
-  elif (( EUID == 0 )) && [[ -z "${SUDO_USER:-}" ]]; then
-    target_user=root
-  elif command_exists id; then
-    target_user=$(id -un)
-  else
-    target_user=${USER:-}
+  if ! zsh_path=$(command -v zsh) || [[ -z "$zsh_path" ]]; then
+    echo_error "未找到 zsh 可执行文件，无法更改默认 shell"
+    return 1
   fi
+
+  # 与安装路径同源：配置装在 $HOME，就改 $HOME 属主的登录 shell，
+  # 避免 sudo -H 场景把 shell 改给 alice 而配置装进 /root
+  target_user=$TARGET_USER
 
   if [[ -z "$target_user" ]]; then
     echo_error "无法确定要修改 shell 的目标用户"
@@ -586,7 +646,10 @@ set_default_shell() {
     if [[ -r /etc/shells ]] && ! grep -Fxq "$zsh_path" /etc/shells; then
       if command_exists tee; then
         echo_info "将 $zsh_path 添加到 /etc/shells"
-        printf '%s\n' "$zsh_path" | run_privileged tee -a /etc/shells >/dev/null || true
+        # 写入失败会导致 chsh 因 shell 不在 /etc/shells 中而拒绝执行，不能静默吞掉
+        if ! printf '%s\n' "$zsh_path" | run_privileged tee -a /etc/shells >/dev/null; then
+          echo_warn "无法写入 /etc/shells，chsh 可能失败；可手动执行: echo $zsh_path >> /etc/shells"
+        fi
       fi
     fi
 
@@ -626,6 +689,38 @@ if ! command_exists git; then
   exit 1
 fi
 
+# root 代装到他人 $HOME（如 sudo -E 保留了原用户 HOME）时，克隆产物属主会是 root，
+# 目标用户之后无法自行更新插件，这里统一 chown 回目标用户。
+fix_ownership() {
+  if (( EUID == 0 )) && [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" ]]; then
+    if ! run_privileged chown -R "$TARGET_USER:" "$ZSH" "$zshrc_file" 2>/dev/null; then
+      echo_warn "无法将配置产物属主改为 $TARGET_USER，请手动执行: chown -R $TARGET_USER \"$ZSH\""
+      return 0
+    fi
+    echo_ok "已将配置产物属主设为 $TARGET_USER"
+  fi
+  return 0
+}
+
+# 仓库已存在且远程地址一致时跳过重复克隆：脚本此前每次运行都全量重克隆 4 个仓库，
+# 断网或镜像源抖动时会让本已完好的安装以非零码退出。设 FORCE_REINSTALL=1 强制重装。
+should_skip_clone() {
+  local repo=$1 url=$2 origin
+
+  if [[ "${FORCE_REINSTALL:-0}" == "1" ]]; then
+    return 1
+  fi
+  [[ -d "$repo/.git" ]] || return 1
+
+  origin=$(git -C "$repo" remote get-url origin 2>/dev/null) || return 1
+  if [[ "$origin" != "$url" ]]; then
+    echo_info "远程地址已变化 ($origin -> $url)，重新克隆: $repo"
+    return 1
+  fi
+  echo_ok "已安装且来源一致，跳过克隆: $repo"
+  return 0
+}
+
 if ! command_exists zsh; then
   install_zsh
 fi
@@ -634,13 +729,22 @@ echo_info "系统: $OS_TYPE${OS_ID:+ ($OS_ID)}"
 echo_info "配置目录: $ZSH"
 check_network_env
 
-reinstall_git_repo "$ZSH" "$OHMYZSH_REPO" 1 1
-reinstall_git_repo "$ZSH/custom/plugins/zsh-autosuggestions" "$PLUGIN_REPO_PREFIX/zsh-autosuggestions.git" 1
-reinstall_git_repo "$ZSH/custom/plugins/zsh-syntax-highlighting" "$PLUGIN_REPO_PREFIX/zsh-syntax-highlighting.git" 1
-reinstall_git_repo "$ZSH/custom/plugins/zsh-history-substring-search" "$PLUGIN_REPO_PREFIX/zsh-history-substring-search.git" 1
+clone_or_skip() {
+  local repo=$1 url=$2 depth=$3 keep_custom=${4:-0}
+  if should_skip_clone "$repo" "$url"; then
+    return 0
+  fi
+  reinstall_git_repo "$repo" "$url" "$depth" "$keep_custom"
+}
+
+clone_or_skip "$ZSH" "$OHMYZSH_REPO" 1 1
+clone_or_skip "$ZSH/custom/plugins/zsh-autosuggestions" "$PLUGIN_REPO_PREFIX/zsh-autosuggestions.git" 1
+clone_or_skip "$ZSH/custom/plugins/zsh-syntax-highlighting" "$PLUGIN_REPO_PREFIX/zsh-syntax-highlighting.git" 1
+clone_or_skip "$ZSH/custom/plugins/zsh-history-substring-search" "$PLUGIN_REPO_PREFIX/zsh-history-substring-search.git" 1
 
 edit_zshrc
 set_default_shell
+fix_ownership
 
 echo_ok "安装流程完成"
 if [[ -e "$zshrc_file" ]]; then
