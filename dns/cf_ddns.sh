@@ -6,7 +6,19 @@
 #   api.cloudflare.com 可能不通，设置后先短超时直连探测、失败自动改走代理请求 Cloudflare API。
 #   获取公网 IP 的探测服务刻意不走代理（否则取到的是代理出口 IP，会写错 DNS 记录）。
 #   代理也不可达时本轮正常报错，由调用方重试。
-# 依赖 curl、jq 和 flock。
+#
+# 只读查询（CF_DDNS_ACTION，默认 update）：Cloudflare 的查询逻辑只在本脚本实现一份，
+#   调用方不必各自再写 curl + Zone ID 换取 + 代理降级。
+#   update  获取公网 IP 并按需更新 A/AAAA（历史行为，需 curl、jq、flock）。
+#   query   只读，输出记录当前值：CF_DDNS_QUERY status=ok type=A content=1.2.3.4 proxied=false id=xxx
+#           可用 CF_DDNS_QUERY_TYPE 指定 A 或 AAAA（默认 A）。
+#   zone    只读，输出 Zone ID：CF_DDNS_ZONE_ID status=ok id=xxx
+#   只读动作不获取公网 IP、不加写锁、不写运行日志也不创建 logrotate 配置，
+#   因此与正在进行的更新互不阻塞，也不会因高频查询攒出无限增长的日志。
+#   注意：旧版本脚本不认识 CF_DDNS_ACTION，设置后会被忽略并照常执行 update（会改解析）。
+#   调用方必须校验输出里出现的是 CF_DDNS_QUERY / CF_DDNS_ZONE_ID 结果行，
+#   看到 CF_DDNS_RESULT 就说明拿到的是不支持只读查询的旧脚本，应直接按失败处理。
+# 依赖 curl、jq 和 flock（只读动作 query/zone 只需 curl、jq）。
 
 PATH="/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:$HOME/bin"
 export PATH
@@ -38,6 +50,23 @@ notify_command="${CF_DDNS_NOTIFY_COMMAND:-}" # 可选通知程序；收到“标
 check_interval="${CF_DDNS_INTERVAL:-}"   # 持续模式下每轮检查间隔；未设置时执行一次后退出。
 cf_proxy="${CF_DDNS_PROXY:-}"            # 可选 HTTP 代理；直连 api.cloudflare.com 失败时改走该代理。
 cf_via_proxy=""                          # 每轮探测结果缓存：0=直连可达，1=需走代理，空=未探测。
+
+# --- 动作分发 ---
+# Cloudflare 的查询逻辑只在本脚本实现一份：调用方（DNS 主控、其它运维脚本、人工排障）
+# 用 action=query / action=zone 取现成结果，不必各自再写一遍 curl + Zone ID 换取 + 代理降级。
+#   update（默认）：获取公网 IP 并按需更新 A / AAAA 记录，行为与历史版本完全一致。
+#   query ：只读，输出记录当前值（CF_DDNS_QUERY 结果行），不取公网 IP、不加写锁。
+#   zone  ：只读，输出 Zone ID（CF_DDNS_ZONE_ID 结果行），只需一级域名。
+action="${CF_DDNS_ACTION:-update}"
+read_only=0
+case "$action" in
+    update) ;;
+    query|zone) read_only=1 ;;
+    *)
+        printf '错误: CF_DDNS_ACTION 只能是 update、query 或 zone，当前为 %s。\n' "$action" >&2
+        exit 1
+        ;;
+esac
 
 LOG="/var/log/cf_ddns_${record_name}.log" # 运行日志路径。
 LOGROTATE_CONF="/etc/logrotate.d/cf_ddns_${record_name}" # 日志轮转配置路径。
@@ -83,7 +112,11 @@ if [ -n "$check_interval" ]; then
     check_interval=$((10#$check_interval))
 fi
 
-for dependency in curl jq flock; do
+# 只读查询用不到 flock（它只服务于写路径的互斥）：某些精简环境只有 curl+jq，
+# 若仍强制要求 flock，这套查询接口就白白用不了。
+required_deps=(curl jq)
+[ "$read_only" -eq 0 ] && required_deps+=(flock)
+for dependency in "${required_deps[@]}"; do
     if ! command -v "$dependency" >/dev/null 2>&1; then
         echo "错误: 缺少依赖 ${dependency}，请先安装。" >&2
         exit 1
@@ -111,7 +144,10 @@ EOF
         fi
     fi
 }
-ensure_logrotate_config
+# 只读动作不写日志文件，也就不需要创建 logrotate 配置，避免查询顺带改 /etc。
+if [ "$read_only" -eq 0 ]; then
+    ensure_logrotate_config
+fi
 
 # --- 日志函数 ---
 log() {
@@ -119,6 +155,12 @@ log() {
     ts=$(date '+%Y-%m-%d %H:%M:%S')
     msg="[$ts] - $1" # msg：带时间戳的日志内容。
     echo "$msg"
+    # 只读查询不落运行日志：主控每轮判定都会查询，若照常写文件却不建 logrotate
+    # 配置（见上文只读分支），该日志会无限增长直到占满磁盘。查询结果本身走
+    # stdout 的 CF_DDNS_* 结果行，无需日志文件留痕。
+    if [ "$read_only" -eq 1 ]; then
+        return 0
+    fi
     if [ -w "$(dirname "$LOG")" ] 2>/dev/null || [ "$(id -u)" = "0" ]; then
         echo "$msg" >> "$LOG" 2>/dev/null || echo "警告: 无法写入日志 ${LOG}。" >&2
     else
@@ -179,18 +221,22 @@ emit_result() {
 
 # --- 并发锁 ---
 # 使用 flock 防止同一记录并发运行；锁文件不能是符号链接。
-if [ -L "$lock_file" ]; then
-    echo "错误: 锁文件 ${lock_file} 是符号链接，已拒绝使用。" >&2
-    exit 1
-fi
-if ! (umask 077; : >> "$lock_file") || ! exec 9>>"$lock_file"; then
-    echo "错误: 无法打开锁文件 ${lock_file}。" >&2
-    exit 1
-fi
-if ! flock -n 9; then
-    echo "错误: 同一记录的 Cloudflare DDNS 任务正在运行。" >&2
-    emit_result 6
-    exit 6
+# 只读动作（query/zone）不修改任何记录，不参与互斥：主控每轮判定承接实例都要查询，
+# 若与更新流程抢同一把锁，切换进行中就会拿到 exit 6、这一轮判定直接失败。
+if [ "$read_only" -eq 0 ]; then
+    if [ -L "$lock_file" ]; then
+        echo "错误: 锁文件 ${lock_file} 是符号链接，已拒绝使用。" >&2
+        exit 1
+    fi
+    if ! (umask 077; : >> "$lock_file") || ! exec 9>>"$lock_file"; then
+        echo "错误: 无法打开锁文件 ${lock_file}。" >&2
+        exit 1
+    fi
+    if ! flock -n 9; then
+        echo "错误: 同一记录的 Cloudflare DDNS 任务正在运行。" >&2
+        emit_result 6
+        exit 6
+    fi
 fi
 
 # --- IP 校验 ---
@@ -354,6 +400,57 @@ resolve_zone_id() {
     return 0
 }
 
+# --- 只读查询（供 DNS 主控及其它脚本复用）---
+# 输出一行 key=value 形式的机器可读结果，字段值均为 IP / 十六进制 ID / 布尔，不含空格，
+# 因此无需引号；调用方按行首前缀取值即可，不必解析其余输出。
+# 注意：这里只保证不修改 Cloudflare 记录；resolve_zone_id 命中不到缓存时仍会写本地
+# id_file（Zone ID 缓存），这是既有行为，与 update 路径共用。
+
+# 查询某条记录的当前值：CF_DDNS_QUERY status=ok type=A content=1.2.3.4 proxied=false id=xxx
+# 退出码：0 命中；4 Zone 查询失败；5 记录查询失败或记录不存在。
+query_record() {
+    local record_type=${1:-A}
+    local record_url record_body record_code record_line record_identifier content proxied
+
+    if ! resolve_zone_id; then
+        printf 'CF_DDNS_QUERY status=failed reason=zone\n'
+        return 4
+    fi
+    record_url="https://api.cloudflare.com/client/v4/zones/${zone_identifier}/dns_records"
+    if ! cf_request GET "${record_url}?name=$(url_encode "$record_name")&type=$(url_encode "$record_type")" "" record_body record_code; then
+        log "[query] 错误: 查询记录失败，HTTP ${record_code}，响应: $record_body"
+        # 与 update_record 一致：4xx 说明缓存的 Zone ID 或 Token 权限已失效，删缓存让下次重查。
+        if [[ "$record_code" =~ ^4 ]]; then
+            rm -f "$id_file"
+        fi
+        printf 'CF_DDNS_QUERY status=failed reason=http code=%s\n' "$record_code"
+        return 5
+    fi
+    record_line=$(printf '%s' "$record_body" | jq -r \
+        --arg name "$record_name" --arg type "$record_type" '
+        select(.success == true) | [.result[]? | select((.name | ascii_downcase) == ($name | ascii_downcase) and .type == $type)]
+        | select(length == 1) | .[0] | [.id, .content, ((.proxied // false) | tostring)] | @tsv') || record_line=""
+    if [ -z "$record_line" ]; then
+        log "[query] 找不到唯一匹配的 ${record_type} 记录: ${record_name}"
+        printf 'CF_DDNS_QUERY status=failed reason=no_record\n'
+        return 5
+    fi
+    IFS=$'\t' read -r record_identifier content proxied <<< "$record_line"
+    printf 'CF_DDNS_QUERY status=ok type=%s content=%s proxied=%s id=%s\n' \
+        "$record_type" "${content:-}" "${proxied:-false}" "${record_identifier:-}"
+    return 0
+}
+
+# 只换取 Zone ID：CF_DDNS_ZONE_ID status=ok id=xxx
+query_zone_id() {
+    if resolve_zone_id; then
+        printf 'CF_DDNS_ZONE_ID status=ok id=%s\n' "$zone_identifier"
+        return 0
+    fi
+    printf 'CF_DDNS_ZONE_ID status=failed\n'
+    return 4
+}
+
 # --- 更新单条 A 或 AAAA 记录 ---
 update_record() {
     local record_type=$1 # record_type：A 或 AAAA。
@@ -486,6 +583,15 @@ run_once() {
     emit_result 0
     return 0
 }
+
+# --- 只读动作在此分派，不进入更新流程（不取公网 IP、不加写锁）---
+if [ "$read_only" -eq 1 ]; then
+    case "$action" in
+        zone) query_zone_id ;;
+        query) query_record "${CF_DDNS_QUERY_TYPE:-A}" ;;
+    esac
+    exit $?
+fi
 
 # 未设置 CF_DDNS_INTERVAL 时保持原有的一次执行行为。
 if [ -z "$check_interval" ]; then
