@@ -56,7 +56,9 @@ cf_via_proxy=""                          # 每轮探测结果缓存：0=直连�
 # 用 action=query / action=zone 取现成结果，不必各自再写一遍 curl + Zone ID 换取 + 代理降级。
 #   update（默认）：获取公网 IP 并按需更新 A / AAAA 记录，行为与历史版本完全一致。
 #   query ：只读，输出记录当前值（CF_DDNS_QUERY 结果行），不取公网 IP、不加写锁。
-#   zone  ：只读，输出 Zone ID（CF_DDNS_ZONE_ID 结果行），只需一级域名。
+#   zone  ：只读，输出 Zone ID（CF_DDNS_ZONE_ID 结果行）。注意仍与其它动作一样要通过
+#           顶层参数校验，即 CF_DDNS_TOKEN、CF_DDNS_ZONE、CF_DDNS_RECORD 都得给
+#           （记录名只用于日志与状态文件名，zone 查询本身不使用它）。
 action="${CF_DDNS_ACTION:-update}"
 read_only=0
 case "$action" in
