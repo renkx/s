@@ -65,12 +65,36 @@ source "$CONF_FILE"
 # 最终生成的本地脚本文件
 RUNNER="$HOME_DIR/acme.sh"
 
-# 变量存在性校验
-: "${CERT_ITEMS:?CERT_ITEMS 未定义}"
-# POST_HOOK_COMMANDS 为可选数组：配置未定义时归一化为空数组，
-# 否则 set -u 下 ${#ARR[@]} 会直接报 unbound 崩溃（证书已签发成功之后炸掉整个脚本）
+# 变量存在性校验（${ARR[@]+x} 守卫：未定义与空数组在 bash 中不可区分，统一提示；
+# 直接 ${#ARR[@]} 在 set -u 下遇到未定义会崩，必须用守卫形式）
+# shellcheck disable=SC2198  # +x 守卫形式合法，展开为标量"x"或空串，非数组操作数误用
+if [ -z "${CERT_ITEMS[@]+x}" ]; then
+    echo "❌ CERT_ITEMS 未定义或为空，请在配置文件中声明域名列表"
+    exit 1
+fi
+# POST_HOOK_COMMANDS 为可选数组：本轮有证书更新成功时，在全部域名处理完后统一执行。
+# 配置未定义时归一化为空数组，否则 set -u 下 ${#ARR[@]} 会直接报 unbound 崩溃
+# （证书已签发成功之后炸掉整个脚本）
 if [ -z "${POST_HOOK_COMMANDS+x}" ]; then
   POST_HOOK_COMMANDS=()
+fi
+# DOMAIN_HOOKS 为可选关联数组：某个域名证书更新成功后立即单独执行该域名的命令，
+# 与 POST_HOOK_COMMANDS 相互独立，两者都可省略。配置示例：
+#   declare -A DOMAIN_HOOKS=(
+#     ["api.example.com"]="systemctl reload nginx"
+#     ["blog.example.com"]="bash /opt/hooks/blog.sh"
+#   )
+# 注意：key 必须与 CERT_ITEMS 中的域名完全一致（关联数组按键精确匹配，不支持通配符）
+# 未定义时归一化为空关联数组；若误用普通索引数组，按键取值会进入算术上下文导致
+# 语义错乱，显式拒绝并给出正确写法
+# shellcheck disable=SC2198  # +x 守卫形式合法（同 CERT_ITEMS 处说明）
+if [ -z "${DOMAIN_HOOKS[@]+x}" ]; then
+  # 先 unset：配置里若定义过空的普通索引数组，直接 declare -A 会报 cannot convert
+  unset DOMAIN_HOOKS
+  declare -gA DOMAIN_HOOKS=()
+elif [[ "$(declare -p DOMAIN_HOOKS 2>/dev/null)" != "declare -A"* ]]; then
+  echo "❌ DOMAIN_HOOKS 必须声明为关联数组: declare -A DOMAIN_HOOKS=([\"域名\"]=\"命令\")"
+  exit 1
 fi
 # 可选：申请证书所用邮箱，可在配置文件中覆盖
 ACME_EMAIL="${ACME_EMAIL:-m@renkx.com}"
@@ -233,6 +257,7 @@ gen_install_cert() {
   local G_CF_Token="${CF_Token:-}" G_CF_Account_ID="${CF_Account_ID:-}" G_CF_Zone_ID="${CF_Zone_ID:-}"
   local G_Ali_Key="${Ali_Key:-}" G_Ali_Secret="${Ali_Secret:-}"
   local dns_env=()
+  local domain_hook=""
 
   for item in "${CERT_ITEMS[@]}"; do
     IFS='|' read -r domain provider key_file fullchain_file VALUE1 VALUE2 VALUE3 <<< "$item"
@@ -323,6 +348,15 @@ gen_install_cert() {
                 # 私钥仅 root 可读
                 chmod 600 "$key_file" || log "⚠️ 无法设置私钥权限: $key_file"
                 any_success=1  # 只有这里真正成功了，才会把状态置为 1
+                # 该域名专属钩子：证书更新成功后立即执行（未配置则跳过）
+                # ${ARR[key]:-} 形式在 set -u 下对缺失键安全
+                domain_hook="${DOMAIN_HOOKS[$domain]:-}"
+                if [ -n "$domain_hook" ]; then
+                    log "👉 执行 [$domain] 专属命令"
+                    if ! bash -c "$domain_hook"; then
+                        log "⚠️ [$domain] 专属命令执行失败: $domain_hook"
+                    fi
+                fi
             else
                 log "❌ 证书安装失败: $domain"
                 any_failure=1
@@ -367,8 +401,8 @@ set_cronjob() {
   local seed
   seed=$(echo "$(hostname)$CONF_FILE" | cksum | cut -d' ' -f1)
   local rand_min=$(( seed % 60 ))
-  # 比如限制在凌晨 0-5 点之间随机
-  local rand_hour=$(( seed % 6 ))
+  # 限制在凌晨 0-5 点之间随机；用右移取不同数位，避免与 rand_min 相关（60 是 6 的倍数）
+  local rand_hour=$(( (seed >> 8) % 6 ))
 
   local cmd_part="bash \"$RUNNER\" \"$CONF_FILE\""
   local legacy_cmd_part="bash $RUNNER $CONF_FILE"
@@ -542,6 +576,7 @@ EOF
   } > "$runner_tmp"
 
   install -m 0755 "$runner_tmp" "$RUNNER"
+  rm -f "$runner_tmp"
 
   log "✅ 已生成 cron 脚本: $RUNNER"
 }
