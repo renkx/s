@@ -11,7 +11,34 @@ echo_warn() { echo -e "\033[33m[WARN]\033[0m $1"; }
 # 检查紧邻的上一条命令状态；调用时应紧跟在需要检查的命令之后。
 # apt 等安装命令的输出写入此日志，失败时便于排查。
 LOG_FILE=/var/log/ufw-install.log
-judge() { if [ $? -eq 0 ]; then echo_ok "$1 成功"; else echo "[ERROR] $1 失败，详见 $LOG_FILE"; exit 1; fi }
+
+# 脚本要执行 apt/ufw/systemctl 等特权命令，独立运行时必须提前确认 root，
+# 否则会一路到 apt purge 才失败，报错信息不友好。
+root_need() {
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "[ERROR] 请以 root 权限运行此脚本" >&2
+    exit 1
+  fi
+}
+
+# systemd 是否作为 PID 1 运行。容器/CI 等非 systemd 环境下配置文件仍会写入并在
+# 重启后生效，但跳过 systemctl 运行时命令，避免 set -e 让脚本中途崩溃。
+systemd_running() {
+  [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
+}
+
+# 执行命令并把其输出写入日志，成功打印 OK、失败打印日志位置后退出。
+# 用 if 包裹命令使其豁免 set -e，从而保证失败分支可达（此前 judge 的失败提示是死代码）。
+check_run() {
+  local desc=$1
+  shift
+  if "$@" >>"$LOG_FILE" 2>&1; then
+    echo_ok "$desc 成功"
+  else
+    echo "[ERROR] $desc 失败，详见 $LOG_FILE" >&2
+    exit 1
+  fi
+}
 
 # 等待常见 APT/DPKG 锁释放；不主动终止占锁进程，超时可用环境变量调整。
 wait_for_apt_lock() {
@@ -185,8 +212,12 @@ RandomizedDelaySec=20m
 EOF
 
   if [ "$LOGROTATE_CHANGED" -eq 1 ]; then
-      systemctl daemon-reload
-      systemctl restart logrotate.timer
+      if systemd_running; then
+          systemctl daemon-reload || echo_warn "systemctl daemon-reload 失败，配置将在重启后生效"
+          systemctl restart logrotate.timer || echo_warn "logrotate.timer 重启失败，请检查: systemctl status logrotate.timer"
+      else
+          echo_warn "非 systemd 运行环境，logrotate 配置已写入，重启后生效"
+      fi
       echo_ok "已将 logrotate.timer 检查频率提升至每小时 (带 20min 随机延迟)"
   else
       echo_ok "logrotate.timer 配置未变化"
@@ -254,13 +285,15 @@ flock -w 60 9 || { echo "[ERROR] 等待 UFW 同步锁超时" >&2; exit 1; }
 
 ssh_ports=$(get_current_ssh_ports)
 
-# 合并 SSH 端口与其他监听端口（过滤 127.0.0.1 和 ::1），排序去重后用于和现有规则比较。
+# 合并 SSH 端口与其他监听端口（过滤整个回环段 127.0.0.0/8 和 ::1），排序去重后用于和现有规则比较。
+# 注意必须匹配整个 127. 段而非仅 127.0.0.1：systemd-resolved 监听 127.0.0.53、
+# Debian 的 hostname 解析常用 127.0.1.1，这些只应本机使用，放行到公网会暴露 DNS 等服务。
 desired_ports=$( {
   while IFS= read -r port; do
     [ -n "$port" ] && echo "$port/tcp"
   done < <(tr ',' '\n' <<< "$ssh_ports")
   ss -tunlpH 2>/dev/null |
-    awk '$1 ~ /^(tcp|udp)$/ && $5 !~ /127\.0\.0\.1/ && $5 !~ /::1/ {print $1 "\t" $5}' |
+    awk '$1 ~ /^(tcp|udp)$/ && $5 !~ /^127\./ && $5 !~ /^\[?::1\]?/ {print $1 "\t" $5}' |
     while read -r proto addr; do
       port=$(printf '%s' "$addr" | grep -oE '[0-9]+$') || port=""
       [ -n "$port" ] && echo "$port/$proto"
@@ -409,15 +442,21 @@ Unit=ufw-port-sync.service
 WantedBy=timers.target
 EOF
 
-  if [ "$PORT_SERVICE_CHANGED" -eq 1 ] || [ "$PORT_TIMER_CHANGED" -eq 1 ]; then
-      systemctl daemon-reload
+  if ! systemd_running; then
+      echo_warn "非 systemd 运行环境，ufw-port-sync unit 已写入，重启后生效"
+      return 0
   fi
 
-  if [ "$PORT_TIMER_CHANGED" -eq 1 ]; then
-      systemctl enable ufw-port-sync.timer
-      systemctl restart ufw-port-sync.timer
+  if [ "$PORT_SERVICE_CHANGED" -eq 1 ] || [ "$PORT_TIMER_CHANGED" -eq 1 ]; then
+      systemctl daemon-reload || echo_warn "systemctl daemon-reload 失败，unit 将在重启后加载"
+  fi
+
+  # helper 脚本本身变化时，也需重启 timer 触发一次同步，让新脚本立即生效
+  if [ "$PORT_TIMER_CHANGED" -eq 1 ] || [ "$PORT_HELPER_CHANGED" -eq 1 ]; then
+      systemctl enable ufw-port-sync.timer || echo_warn "ufw-port-sync.timer 启用失败"
+      systemctl restart ufw-port-sync.timer || echo_warn "ufw-port-sync.timer 重启失败"
   else
-      systemctl enable --now ufw-port-sync.timer
+      systemctl enable --now ufw-port-sync.timer || echo_warn "ufw-port-sync.timer 启用失败"
   fi
 }
 
@@ -446,8 +485,7 @@ sync_all() {
   done
   if [ -n "$old_pkgs" ]; then
     echo_info "检测到旧的防火墙工具 ($old_pkgs), 正在卸载并迁移至 UFW..."
-    apt_run apt purge -y iptables-persistent netfilter-persistent >>"$LOG_FILE" 2>&1
-    judge "旧防火墙工具卸载"
+    check_run "旧防火墙工具卸载" apt_run apt purge -y iptables-persistent netfilter-persistent
     rm -f /etc/iptables/rules.v4 /etc/iptables/rules.v6
   fi
 
@@ -462,8 +500,10 @@ sync_all() {
 
   if [ ${#missing[@]} -gt 0 ]; then
     echo_info "正在安装缺失组件: ${missing[*]}..."
-    apt_run apt update >>"$LOG_FILE" 2>&1 && apt_run apt install -y "${missing[@]}" >>"$LOG_FILE" 2>&1
-    judge "核心组件安装"
+    # 拆成两次调用：此前 update && install 在同一 AND-list 里，update 失败会让整条 list
+    # 非零返回、被 set -e 直接终止，install 根本没跑却无从得知；分开后各自有明确成败
+    check_run "软件源更新" apt_run apt update
+    check_run "核心组件安装" apt_run apt install -y "${missing[@]}"
   fi
 
   # 不执行 reset，避免重复运行时清空自定义规则或中断现有连接
@@ -485,7 +525,9 @@ sync_all() {
   echo_info "正在应用 UFW 默认策略并启用..."
   ufw --force default deny incoming > /dev/null
   ufw --force default allow outgoing > /dev/null
-  # 本机需要转发（IP_FORWARD_ENABLED=1），放行 routed 流量
+  # 代理节点需要转发客户端与上游之间的流量，放行 routed（转发）流量。
+  # 这与 optimizing_system.sh 里 IP_FORWARD_ENABLED=1 开启内核转发相配套：内核允许转发后，
+  # UFW 默认策略也需放行 routed，否则转发连接会被 DROP。
   ufw --force default allow routed > /dev/null
   ufw --force enable > /dev/null
   # 重新加载以应用可能变更的 IPv6 设置
@@ -498,8 +540,9 @@ sync_all() {
       echo_info "初始化 Fail2ban 日志文件..."
       touch /var/log/fail2ban.log
       chmod 640 /var/log/fail2ban.log
-      # 确保属组正确（在 Debian/Ubuntu 下通常是 adm 组有权查看日志）
-      chown root:adm /var/log/fail2ban.log 2>/dev/null
+      # 确保属组正确（在 Debian/Ubuntu 下通常是 adm 组有权查看日志）；adm 组不存在时
+      # chown 会失败，加 || true 避免 set -e 中断后续 fail2ban 配置写入
+      chown root:adm /var/log/fail2ban.log 2>/dev/null || true
   fi
 
   # 幂等修复本机 Hostname 解析，防止 Fail2ban 启动时报“无法解析主机”。
@@ -617,9 +660,12 @@ findtime = 10m
 maxretry = 100
 EOF
 
+  # 确保开机自启：脚本此前只 restart 从不 enable，服务器重启后 fail2ban 不会拉起，
+  # SSH 爆破防护随之失效。enable 幂等，重复执行无副作用。
+  systemctl enable fail2ban >/dev/null 2>&1 || echo_warn "fail2ban 设置开机自启失败，请手动 systemctl enable fail2ban"
   # 仅在 Fail2ban 配置文件发生变化时重启服务，避免无意义的中断。
   if [ "$FAIL2BAN_CHANGED" -eq 1 ]; then
-      systemctl restart fail2ban >/dev/null 2>&1
+      systemctl restart fail2ban >/dev/null 2>&1 || echo_warn "fail2ban 重启失败，请检查: journalctl -u fail2ban"
       echo_ok "Fail2ban 配置已变化并完成重载"
   else
       echo_ok "Fail2ban 配置未变化，无需重启"
@@ -633,4 +679,5 @@ EOF
 }
 
 # --- 执行入口 ---
+root_need
 sync_all
