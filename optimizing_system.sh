@@ -79,6 +79,8 @@ write_with_diff() {
   local temp
   temp=$(mktemp)
   cat > "$temp"
+  # 目标目录可能不存在（如裸系统未装 udev 时的 /etc/udev/rules.d），先补建再 install
+  mkdir -p "$(dirname "$target")"
 
   if [ -f "$target" ] && cmp -s "$target" "$temp"; then
       echo_info "$target 内容未变化"
@@ -93,6 +95,12 @@ write_with_diff() {
       printf -v "$changed_var" 1
   fi
   rm -f "$temp"
+}
+
+# systemd 是否作为 PID 1 运行。容器/CI 等非 systemd 环境下，配置文件仍会写入并
+# 在重启后生效，但跳过 systemctl/daemon-reload 等运行时命令，避免脚本因命令缺失崩溃。
+systemd_running() {
+    [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
 }
 
 # 是否需要加载 nf_conntrack：有 Docker 或已有防火墙规则时才有意义；LOAD_CONNTRACK=0/1 可强制指定
@@ -135,8 +143,8 @@ if [ "$IP_FORWARD_ENABLED" != "0" ] && [ "$IP_FORWARD_ENABLED" != "1" ]; then
     exit 1
 fi
 
-# 获取总物理内存 (MB)，精确匹配 Mem 行，不包含 Swap
-MEM_MB=$(free -m | awk '/^Mem:/{print $2}')
+# 获取总物理内存 (MB)，直接读 /proc/meminfo，不依赖 procps 的 free 命令
+MEM_MB=$(awk '/^MemTotal:/{print int($2 / 1024)}' /proc/meminfo)
 
 if [ "$MEM_MB" -le 600 ]; then
     # 针对 512MB 左右的小内存大带宽 VPS 优化
@@ -209,7 +217,14 @@ optimizing_system() {
   apt_run apt update
 
   # 安装必要组件
-  # psmisc 提供 fuser，用于 APT 锁检测；缺失时锁检测会被跳过
+  # kmod/procps 提供 modprobe、sysctl 等核心命令，缺失时后续步骤无法执行，必须安装成功
+  if ! command -v modprobe >/dev/null 2>&1 || ! command -v sysctl >/dev/null 2>&1; then
+      apt_run apt -y install kmod procps || {
+          echo_err "kmod/procps 安装失败，sysctl/modprobe 不可用，无法继续优化"
+          exit 1
+      }
+  fi
+  # iproute2 提供 tc（qdisc 调优）；psmisc 提供 fuser，用于 APT 锁检测；缺失时降级跳过
   if ! command -v tc >/dev/null 2>&1 || ! command -v fuser >/dev/null 2>&1; then
       apt_run apt -y install iproute2 psmisc
   fi
@@ -484,11 +499,14 @@ ACTION=="add", SUBSYSTEM=="module", KERNEL=="nf_conntrack", RUN+="/usr/local/sbi
 EOF
 
   if [ "$UDEV_CHANGED" -eq 1 ] && command -v udevadm >/dev/null 2>&1; then
-      udevadm control --reload-rules
-      echo_ok "udev 规则已重载"
-      if [ -d /sys/module/nf_conntrack ]; then
-          udevadm trigger --action=add --subsystem-match=module /sys/module/nf_conntrack
-          echo_ok "已触发 nf_conntrack 模块规则重新应用"
+      if udevadm control --reload-rules 2>/dev/null; then
+          echo_ok "udev 规则已重载"
+          if [ -d /sys/module/nf_conntrack ]; then
+              udevadm trigger --action=add --subsystem-match=module /sys/module/nf_conntrack 2>/dev/null || true
+              echo_ok "已触发 nf_conntrack 模块规则重新应用"
+          fi
+      else
+          echo_err "udev daemon 未运行，规则重载失败；配置文件已写入，重启后生效"
       fi
   elif [ "$UDEV_CHANGED" -eq 1 ]; then
       echo_err "未找到 udevadm，udev 规则将在下次重启后生效"
@@ -613,19 +631,23 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
 
-  if [ "$NETWORK_SERVICE_CHANGED" -eq 1 ] || [ "$DOCKER_DROPIN_CHANGED" -eq 1 ]; then
-      systemctl daemon-reload
-  fi
-  systemctl enable vpn-network-tuning.service || echo_err "vpn-network-tuning.service 启用失败"
-  # 网卡或脚本变化时重启；服务未运行时也启动。失败只告警，不中断整体优化
-  if [ "$NETWORK_SCRIPT_CHANGED" -eq 1 ] || [ "$NETWORK_SERVICE_CHANGED" -eq 1 ] || ! systemctl is-active --quiet vpn-network-tuning.service; then
-      if systemctl restart vpn-network-tuning.service; then
-          echo_ok "网络调优服务已应用"
-      else
-          echo_err "网络调优服务启动失败，已跳过（查看: journalctl -u vpn-network-tuning.service）"
-      fi
+  if ! systemd_running; then
+      echo_err "非 systemd 运行环境（容器/CI），跳过网络调优服务的启用与启动；unit 文件已写入，重启进入 systemd 后生效"
   else
-      echo_ok "网络调优服务未变化，保持运行"
+      if [ "$NETWORK_SERVICE_CHANGED" -eq 1 ] || [ "$DOCKER_DROPIN_CHANGED" -eq 1 ]; then
+          systemctl daemon-reload || echo_err "systemctl daemon-reload 失败（稍后重启仍会加载 unit 文件）"
+      fi
+      systemctl enable vpn-network-tuning.service || echo_err "vpn-network-tuning.service 启用失败"
+      # 网卡或脚本变化时重启；服务未运行时也启动。失败只告警，不中断整体优化
+      if [ "$NETWORK_SCRIPT_CHANGED" -eq 1 ] || [ "$NETWORK_SERVICE_CHANGED" -eq 1 ] || ! systemctl is-active --quiet vpn-network-tuning.service; then
+          if systemctl restart vpn-network-tuning.service; then
+              echo_ok "网络调优服务已应用"
+          else
+              echo_err "网络调优服务启动失败，已跳过（查看: journalctl -u vpn-network-tuning.service）"
+          fi
+      else
+          echo_ok "网络调优服务未变化，保持运行"
+      fi
   fi
 
   echo_info "配置 Systemd 资源限制..."
@@ -673,7 +695,11 @@ RuntimeMaxFileSize=5M
 ForwardToSyslog=no
 EOF
   if [ "$JOURNALD_CHANGED" -eq 1 ]; then
-      systemctl restart systemd-journald
+      if systemd_running; then
+          systemctl restart systemd-journald || echo_err "systemd-journald 重启失败，配置将在下次重启后生效"
+      else
+          echo_err "非 systemd 运行环境，Journald 配置已写入，重启后生效"
+      fi
   else
       echo_ok "Journald 配置未变化，无需重启"
   fi
@@ -691,11 +717,15 @@ EOF
   fi
 
   # system.conf.d 的 DefaultLimit* 需要 daemon-reexec 才能生效，daemon-reload 不够
-  if [ "$SYSTEMD_CONF_CHANGED" -eq 1 ]; then
-      systemctl daemon-reexec
-      echo_ok "systemd 已重新执行，资源限制已生效"
+  if systemd_running; then
+      if [ "$SYSTEMD_CONF_CHANGED" -eq 1 ]; then
+          systemctl daemon-reexec || echo_err "systemctl daemon-reexec 失败，资源限制将在下次重启后生效"
+          echo_ok "systemd 已重新执行，资源限制已生效"
+      fi
+      systemctl daemon-reload || echo_err "systemctl daemon-reload 失败（配置已写入，重启后生效）"
+  else
+      echo_err "非 systemd 运行环境，Systemd 资源限制与 unit 已写入，重启进入 systemd 后生效"
   fi
-  systemctl daemon-reload
   echo_ok "系统深度优化已全部应用完成！"
   echo_info "【重要】为了使所有修改（尤其是 Hashsize 和 Systemd 限制）彻底生效，请务必执行：reboot"
 }

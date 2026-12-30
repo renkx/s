@@ -197,6 +197,18 @@ ensure_fuser() {
 
 ensure_fuser || echo_error "psmisc 安装失败，APT 锁等待功能不可用，将继续执行"
 
+# remote_execute 下载与网络探测都依赖 curl；裸 Debian/Ubuntu 镜像不预装，需提前安装
+# ca-certificates 保证 HTTPS 校验可用（--proto '=https' 场景）
+ensure_curl() {
+  command -v curl >/dev/null 2>&1 && command -v update-ca-certificates >/dev/null 2>&1 && return 0
+  echo_info "正在安装 curl 与 ca-certificates（远程脚本下载与网络探测依赖）..."
+  if ! apt-get install -y curl ca-certificates; then
+      apt-get update >/dev/null 2>&1 && apt-get install -y curl ca-certificates
+  fi
+}
+
+ensure_curl || echo_error "curl 安装失败，远程脚本下载功能不可用，将继续执行"
+
 # 检测网络
 check_network_env() {
   [ -n "${IsGlobal:-}" ] && return
@@ -819,8 +831,9 @@ action_logic() {
             echo_info "耗时: $((SECONDS - start_seconds)) 秒"
             return 0
         else
-            local status
-            status=$?
+            # 必须写成 local status=$?：若拆成 "local status" 再 "status=$?"，$? 会被
+            # local 自身的返回值 0 覆盖，导致失败码被吞掉、恒返回成功
+            local status=$?
             echo_error "$action 执行失败"
             echo_info "耗时: $((SECONDS - start_seconds)) 秒"
             return "$status"
