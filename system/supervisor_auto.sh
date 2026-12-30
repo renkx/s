@@ -16,14 +16,27 @@ SOURCE_CONF="/root/ag/conf/default/supervisor.conf"
 TARGET_LINK="/etc/supervisor/conf.d/supervisor.conf"
 SERVICE_NAME="supervisor-auto"
 MONITOR_INTERVAL="${MONITOR_INTERVAL:-10}"
+REMOTE_CHECK_INTERVAL="${REMOTE_CHECK_INTERVAL:-3600}"
 TEMP_FILES=()
 
+# 经 trap EXIT 间接调用，shellcheck 无法静态追踪（SC2329 为误报）
+# shellcheck disable=SC2329
 cleanup() {
-  for temp in "${TEMP_FILES[@]:-}"; do
+  # 用 ${arr[@]+...} 安全展开，避免空数组时 rm -f "" 处理到空参数
+  for temp in ${TEMP_FILES[@]+"${TEMP_FILES[@]}"}; do
     rm -f -- "$temp"
   done
 }
 trap cleanup EXIT
+
+# 校验正整数环境变量，非法则回退默认值并告警，避免 sleep 拿到非数字立即返回造成忙循环
+validate_positive_int() {
+  local name=$1 default=$2 value=${!1:-}
+  if ! [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
+    echo "⚠️ $name='$value' 非法（需正整数），回退默认 $default" >&2
+    printf -v "$name" '%s' "$default"
+  fi
+}
 
 require_root() {
   if [[ $EUID -ne 0 ]]; then
@@ -94,7 +107,6 @@ check_network_env() {
 
 LAST_HASH=""
 LAST_REMOTE_CHECK=0
-REMOTE_CHECK_INTERVAL="${REMOTE_CHECK_INTERVAL:-3600}"
 APT_BACKOFF=""
 
 # 返回 0: 无更新；返回 2: 远程脚本已变化；其他: 检查失败，忽略
@@ -134,7 +146,12 @@ check_remote_update_due() {
 ensure_supervisor_installed() {
   command -v supervisorctl >/dev/null 2>&1 && return 0
   echo "📦 正在安装 Supervisor..."
-  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq supervisor
+  # 加 DPkg::Lock::Timeout 让 apt 自行等待 unattended-upgrades 等进程释放的 dpkg 锁，
+  # 与 install_docker/install_ufw 等脚本的锁等待策略保持一致，避免直接报 "Could not get lock"
+  local apt_lock_timeout="${APT_LOCK_WAIT_TIMEOUT:-600}"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -o "DPkg::Lock::Timeout=$apt_lock_timeout" update -qq &&
+    apt-get -o "DPkg::Lock::Timeout=$apt_lock_timeout" install -y -qq supervisor
 }
 
 ensure_link() {
@@ -164,11 +181,14 @@ sync_config() {
   local current_hash
   current_hash=$(sha256sum "$SOURCE_CONF" | awk '{print $1}') || return 1
   [ "$current_hash" = "$LAST_HASH" ] && return 0
+  # 此前首轮（LAST_HASH 为空）只记录哈希、跳过 reread/update，会漏掉"旧进程退出到
+  # 新进程启动"窗口内发生的配置变更。实测 supervisorctl reread && update 幂等
+  # （配置未变时连续执行不会重启进程），因此首轮也直接同步，避免漏更新。
   if [ -z "$LAST_HASH" ]; then
-    LAST_HASH=$current_hash
-    return 0
+    echo "⚡ 首次同步配置，执行 supervisorctl update..."
+  else
+    echo "⚡ 检测到配置变更，执行 supervisorctl update..."
   fi
-  echo "⚡ 检测到配置变更，执行 supervisorctl update..."
   if supervisorctl reread && supervisorctl update; then
     LAST_HASH=$current_hash
   else
@@ -229,11 +249,30 @@ export REMOTE_URL
 download_script() {
   local url=\$1
   echo "🔄 [\$(date)] 正在同步远程逻辑: \$url"
-  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --retry 3 --retry-delay 2 --max-time 120 "\$url" -o "\$TEMP_SCRIPT"
-  bash -n "\$TEMP_SCRIPT"
-  if [ -n "\$REMOTE_SHA256" ]; then
-    printf '%s  %s\n' "\$REMOTE_SHA256" "\$TEMP_SCRIPT" | sha256sum -c -
+  # 本函数在 "if ! download_script" 条件中被调用，set -e 在条件上下文内会被挂起，
+  # 因此不能依赖 set -e 传播错误，必须对每一步显式判断并 return 1，否则 curl 失败后
+  # 后续命令会把空文件当成功，导致备用源永不触发、run 逻辑从未启动却静默返回 0。
+  if ! curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --retry 3 --retry-delay 2 --max-time 120 "\$url" -o "\$TEMP_SCRIPT"; then
+    return 1
   fi
+  # curl 可能返回 0 却写出空文件（空响应/重定向），必须校验非空
+  if [ ! -s "\$TEMP_SCRIPT" ]; then
+    echo "⚠️ 下载内容为空: \$url" >&2
+    return 1
+  fi
+  if ! bash -n "\$TEMP_SCRIPT"; then
+    echo "⚠️ 远程脚本语法检查失败: \$url" >&2
+    return 1
+  fi
+  # 注意：SUPERVISOR_AUTO_SHA256 为空时不校验完整性，即完全信任所选源。
+  # 若源可被篡改则存在远程代码执行风险，生产环境建议部署时固定该值。
+  if [ -n "\$REMOTE_SHA256" ]; then
+    if ! printf '%s  %s\n' "\$REMOTE_SHA256" "\$TEMP_SCRIPT" | sha256sum -c -; then
+      echo "⚠️ 远程脚本校验和不匹配: \$url" >&2
+      return 1
+    fi
+  fi
+  return 0
 }
 
 if ! download_script "\$REMOTE_URL"; then
@@ -243,7 +282,16 @@ if ! download_script "\$REMOTE_URL"; then
   else
     FALLBACK_URL="\$GITHUB_URL"
   fi
-  download_script "\$FALLBACK_URL"
+  if ! download_script "\$FALLBACK_URL"; then
+    echo "❌ 首选与备用源均下载失败，本次启动中止，交由 systemd 稍后重启重试" >&2
+    exit 1
+  fi
+fi
+
+# 双重保险：即便上游判断被绕过，空文件也绝不静默交给 bash 执行
+if [ ! -s "\$TEMP_SCRIPT" ]; then
+  echo "❌ 待执行脚本为空，中止启动" >&2
+  exit 1
 fi
 
 bash "\$TEMP_SCRIPT" run
@@ -290,6 +338,10 @@ fi
 # --- 模式 2: 运行模式 (由引导脚本调用) ---
 if [[ "${1:-}" == "run" ]]; then
     require_root
+
+    # 非法间隔会让 sleep 立即返回、循环空转打满 CPU，这里正式校验并告警
+    validate_positive_int MONITOR_INTERVAL 10
+    validate_positive_int REMOTE_CHECK_INTERVAL 3600
 
     if command -v flock >/dev/null 2>&1; then
         mkdir -p /run/lock
