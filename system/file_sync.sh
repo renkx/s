@@ -49,7 +49,15 @@ check_int() {
 # 配置文件路径（第一个参数）
 case "${1:-}" in
   -h|--help)
-    sed -n '2,31p' "$0"
+    # supervisor 经进程替换(bash <(curl ...))启动时 $0 是 /dev/fd/63，读取会消耗脚本流，
+    # 必须用 -f 判定为真实文件才打印文档，否则降级为精简用法
+    if [ -f "$0" ] && [ -r "$0" ] && sed -n '2,31p' "$0"; then
+      :
+    else
+      echo "用法: file_sync.sh <sync.conf> [--once]"
+      echo "  配置项: INTERVAL / VERIFY_INTERVAL / SSH_PORT / KEY_FILE"
+      echo "  指令: remote <user@host> [port] / sync_path <本地> [远程] [权限] / after_sync <命令>"
+    fi
     exit 0
     ;;
 esac
@@ -71,6 +79,13 @@ VERIFY_INTERVAL=300
 # 默认 SSH 端口，远程未单独指定端口时使用
 SSH_PORT=22
 # 默认本地密钥路径，--once 下缺失时会自动生成
+# systemd/supervisor 环境可能没有 HOME（set -u 下裸 $HOME 会直接崩，配置文件里
+# 引用 $HOME 同样会崩），这里回退 passwd 数据库并导出，保证脚本与配置都能使用
+if [ -z "${HOME:-}" ]; then
+  HOME=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6) || HOME=""
+  [ -n "$HOME" ] || HOME="/root"
+  export HOME
+fi
 KEY_FILE="$HOME/.ssh/id_ed25519"
 # ssh 连接复用: 同一远程的多次 ssh/scp 共用一条连接，减少握手开销；连接空闲 600 秒后自动关闭，ServerAliveInterval 保持长连接存活
 CM_OPTS=(-o ControlMaster=auto -o ControlPersist=600 -o ServerAliveInterval=30 -o "ControlPath=/tmp/file_sync-%C")
