@@ -132,18 +132,21 @@ flock -n 9 || { echo "[ERROR] 另一个 dnat 服务正在运行" >&2; exit 1; }
 log() { echo "[$(date '+%F %T')] $*" >&2; }
 
 warn_log_interval="${DNAT_WARN_LOG_INTERVAL:-300}"
-case "$warn_log_interval" in ''|*[!0-9]*|0) warn_log_interval=300 ;; esac
+[[ $warn_log_interval =~ ^[1-9][0-9]{0,5}$ ]] || warn_log_interval=300
 dns_concurrency="${DNAT_DNS_CONCURRENCY:-8}"
-case "$dns_concurrency" in ''|*[!0-9]*|0) dns_concurrency=8 ;; esac
-(( dns_concurrency > 32 )) && dns_concurrency=32
+if [[ ! $dns_concurrency =~ ^[1-9][0-9]?$ ]] || (( dns_concurrency > 32 )); then
+    dns_concurrency=8
+fi
 declare -A dns_warn_last=()
 declare -A dig_mem_cache=()
 declare -A dig_mem_rc=()
+declare -A snat_cache=()
 
 log_throttled() {
     local key=$1
     local now=${SECONDS:-0}
     local last=${dns_warn_last[$key]:-}
+    shift
     if [[ -z $last ]] || (( now - last >= warn_log_interval )); then
         dns_warn_last[$key]=$now
         log "$@"
@@ -214,7 +217,7 @@ read_config() {
 # 结果通过全局变量返回：0 有地址，1 无该地址族记录，2 暂时失败且无缓存。
 resolve() {
     local host=$1 family=$2 port=$3 type output status addresses cached_host cached_ip
-    local cache_key dig_rc prefetch_out prefetch_rc
+    local cache_key dig_rc prefetch_out prefetch_rc file_key
     result=
     if [[ $host == *:* ]]; then
         [[ $family == 6 ]] && result=$host
@@ -235,14 +238,20 @@ resolve() {
     fi
     # 同一轮中相同 host+family 只查询一次 DNS；优先使用预取结果，未预取时现场查询
     cache_key="$host|$family"
-    prefetch_out="$work/dig${family}_${host}.out"
-    prefetch_rc="$work/dig${family}_${host}.rc"
+    if (( ${#host} <= 200 )); then
+        file_key=$host
+    else
+        file_key=$(printf '%s' "$host" | md5sum | awk '{print $1}')
+    fi
+    prefetch_out="$work/dig${family}_${file_key}.out"
+    prefetch_rc="$work/dig${family}_${file_key}.rc"
     if [[ -n ${dig_mem_cache[$cache_key]+x} ]]; then
         output=${dig_mem_cache[$cache_key]}
         dig_rc=${dig_mem_rc[$cache_key]:-0}
     elif [[ -n ${work:-} && -f $prefetch_out && -f $prefetch_rc ]]; then
         output=$(<"$prefetch_out")
         dig_rc=$(<"$prefetch_rc")
+        [[ $dig_rc =~ ^[0-9]+$ ]] || dig_rc=1
         dig_mem_cache[$cache_key]=$output
         dig_mem_rc[$cache_key]=$dig_rc
     else
@@ -262,7 +271,7 @@ resolve() {
                 fi
                 return 0
             fi
-            return 1
+            # NOERROR 但暂时没有记录（DDNS 切换/记录传播中）继续走缓存回退，避免直接摘除转发
         fi
     fi
     if [[ -n $cached_ip ]]; then
@@ -276,7 +285,8 @@ resolve() {
 
 # 并行预取当前配置中所有域名的 DNS 结果（限制并发数），结果写入 work 目录供 resolve 读取
 prefetch_family_dns() {
-    local family=$1 type host lport rport out_file rc_file batch=0
+    local family=$1 limit=${2:-$dns_concurrency}
+    local type host lport rport out_file rc_file batch=0 file_key
     local -a hosts=()
     local -A seen_hosts=()
     type=A
@@ -292,8 +302,14 @@ prefetch_family_dns() {
     done < "$work/config"
     (( ${#hosts[@]} > 0 )) || return 0
     for host in "${hosts[@]}"; do
-        out_file="$work/dig${family}_${host}.out"
-        rc_file="$work/dig${family}_${host}.rc"
+        # 目录文件名上限 255 字节，超长主机名用固定长度哈希避免创建失败
+        if (( ${#host} <= 200 )); then
+            file_key=$host
+        else
+            file_key=$(printf '%s' "$host" | md5sum | awk '{print $1}')
+        fi
+        out_file="$work/dig${family}_${file_key}.out"
+        rc_file="$work/dig${family}_${file_key}.rc"
         (
             if output=$(dig +time=1 +tries=1 +noall +comments +answer "$host" "$type" 2>&1); then
                 rc=0
@@ -304,7 +320,7 @@ prefetch_family_dns() {
             printf '%s\n' "$output" > "$out_file"
         ) &
         batch=$((batch + 1))
-        if (( batch >= dns_concurrency )); then
+        if (( batch >= limit )); then
             wait
             batch=0
         fi
@@ -352,19 +368,29 @@ enable_forwarding() {
     fi
 }
 
-# 可选静态源地址映射：DNAT_USE_SNAT=1 时按目标路由的 src 生成 SNAT 源，用于固定单出口节点减少
-# MASQUERADE 每连接查表开销；多出口/动态 IP 或路由找不到源地址时自动回退 MASQUERADE。
+# 可选静态源地址映射：DNAT_USE_SNAT 默认 1（固定单出口静态 IP 节点），按目标路由的 src 生成 SNAT 源；
+# 多出口/动态 IP 可设 DNAT_USE_SNAT=0 回退 MASQUERADE；路由找不到有效源地址时也自动回退。
 generate_snat_map() {
-    local family=$1 lport host address rport src
+    local family=$1 lport host address rport src addr_key
     : > "$work/snat$family"
-    [[ "${DNAT_USE_SNAT:-0}" == "1" ]] || return 0
+    [[ "${DNAT_USE_SNAT:-1}" == "1" ]] || return 0
     while read -r lport host address rport; do
-        src=$(ip -"$family" route get "$address" 2>/dev/null |
-            awk '{for (i=1; i<=NF; i++) if ($i == "src") {print $(i+1); exit}}')
-        if [[ $family == 4 ]]; then
-            valid_ipv4 "$src" || src=""
+        addr_key="$family|$address"
+        if [[ -n ${snat_cache[$addr_key]+x} ]] && (( sync_cycle % drift_interval != 0 )); then
+            src=${snat_cache[$addr_key]}
         else
-            valid_ipv6 "$src" || src=""
+            src=$(ip -"$family" route get "$address" 2>/dev/null |
+                awk '{for (i=1; i<=NF; i++) if ($i == "src") {print $(i+1); exit}}')
+            if [[ $family == 4 ]]; then
+                valid_ipv4 "$src" || src=""
+            else
+                valid_ipv6 "$src" || src=""
+            fi
+            if [[ -n $src ]]; then
+                snat_cache[$addr_key]=$src
+            else
+                unset 'snat_cache[$addr_key]'
+            fi
         fi
         printf '%s %s\n' "$address" "$src" >> "$work/snat$family"
     done < "$work/entries$family"
@@ -375,7 +401,7 @@ build_rules() {
     local filter=$work/filter$family nat=$work/nat$family
     local -A snat_map=()
     local saddr ssrc
-    if [[ "${DNAT_USE_SNAT:-0}" == "1" && -f "$work/snat$family" ]]; then
+    if [[ "${DNAT_USE_SNAT:-1}" == "1" && -f "$work/snat$family" ]]; then
         while read -r saddr ssrc; do
             [ -n "$saddr" ] && snat_map[$saddr]=$ssrc
         done < "$work/snat$family"
@@ -564,6 +590,7 @@ sync_family() {
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
     set_live=$(set_fingerprint "$active") || { log "[ERROR] 无法读取 ipset $active"; return 1; }
     if [[ $desired == "$old_digest" && $live == "$old_live" && $set_live == "$old_set" ]]; then
+        ensure_mss_clamp "$cmd" "$family"
         save_cache "$family"
         return $?
     fi
@@ -627,9 +654,9 @@ trap 'exit 0' INT TERM
 
 last_desired4='' last_desired6='' last_live4='' last_live6='' last_set4='' last_set6=''
 drift_interval="${DNAT_DRIFT_INTERVAL:-10}"
-case "$drift_interval" in ''|*[!0-9]*|0) drift_interval=10 ;; esac
+[[ $drift_interval =~ ^[1-9][0-9]{0,3}$ ]] || drift_interval=10
 sync_interval="${DNAT_SYNC_INTERVAL:-60}"
-case "$sync_interval" in ''|*[!0-9]*|0) sync_interval=60 ;; esac
+[[ $sync_interval =~ ^[1-9][0-9]{0,5}$ ]] || sync_interval=60
 sync_cycle=0
 while :; do
     sync_cycle=$((sync_cycle + 1))
@@ -637,8 +664,15 @@ while :; do
     dig_mem_rc=()
     work=$(mktemp -d "$base/.dnat.XXXXXX") || { log "[ERROR] 无法创建临时目录"; exit 1; }
     if load_config_path && read_config; then
-        prefetch_family_dns 4
-        prefetch_family_dns 6
+        # IPv4/IPv6 同时并行预取，单族并发数平分总并发上限，减少双栈等待时间
+        per_family_concurrency=$(( (dns_concurrency + 1) / 2 ))
+        (( per_family_concurrency < 1 )) && per_family_concurrency=1
+        ( trap - EXIT; prefetch_family_dns 4 "$per_family_concurrency" ) &
+        pf4=$!
+        ( trap - EXIT; prefetch_family_dns 6 "$per_family_concurrency" ) &
+        pf6=$!
+        wait "$pf4" 2>/dev/null || true
+        wait "$pf6" 2>/dev/null || true
         if prepare_family 4; then sync_family 4 || true; fi
         if prepare_family 6; then sync_family 6 || true; fi
     fi
@@ -684,7 +718,7 @@ write_config() {
     [ -f "$target" ] || return 1
     backup_file_once "$target"
     tmp=$(mktemp "${target}.XXXXXX") || return 1
-    if ! cp -p "$target" "$tmp" || ! sed -i "/^$port>.*/d" "$tmp"; then
+    if ! cp -p "$target" "$tmp" || ! sed -i -E "/^[[:space:]]*$port>.*/d" "$tmp"; then
         rm -f "$tmp"
         return 1
     fi
