@@ -133,6 +133,9 @@ log() { echo "[$(date '+%F %T')] $*" >&2; }
 
 warn_log_interval="${DNAT_WARN_LOG_INTERVAL:-300}"
 case "$warn_log_interval" in ''|*[!0-9]*|0) warn_log_interval=300 ;; esac
+dns_concurrency="${DNAT_DNS_CONCURRENCY:-8}"
+case "$dns_concurrency" in ''|*[!0-9]*|0) dns_concurrency=8 ;; esac
+(( dns_concurrency > 32 )) && dns_concurrency=32
 declare -A dns_warn_last=()
 declare -A dig_mem_cache=()
 declare -A dig_mem_rc=()
@@ -211,7 +214,7 @@ read_config() {
 # 结果通过全局变量返回：0 有地址，1 无该地址族记录，2 暂时失败且无缓存。
 resolve() {
     local host=$1 family=$2 port=$3 type output status addresses cached_host cached_ip
-    local cache_key dig_rc
+    local cache_key dig_rc prefetch_out prefetch_rc
     result=
     if [[ $host == *:* ]]; then
         [[ $family == 6 ]] && result=$host
@@ -230,11 +233,18 @@ resolve() {
         read -r cached_host cached_ip < "$base/$port.v$family"
         [[ $cached_host == "$host" ]] || cached_ip=
     fi
-    # 同一轮中相同 host+family 只查询一次 DNS
+    # 同一轮中相同 host+family 只查询一次 DNS；优先使用预取结果，未预取时现场查询
     cache_key="$host|$family"
+    prefetch_out="$work/dig${family}_${host}.out"
+    prefetch_rc="$work/dig${family}_${host}.rc"
     if [[ -n ${dig_mem_cache[$cache_key]+x} ]]; then
         output=${dig_mem_cache[$cache_key]}
         dig_rc=${dig_mem_rc[$cache_key]:-0}
+    elif [[ -n ${work:-} && -f $prefetch_out && -f $prefetch_rc ]]; then
+        output=$(<"$prefetch_out")
+        dig_rc=$(<"$prefetch_rc")
+        dig_mem_cache[$cache_key]=$output
+        dig_mem_rc[$cache_key]=$dig_rc
     else
         output=$(dig +time=1 +tries=1 +noall +comments +answer "$host" "$type" 2>&1) && dig_rc=0 || dig_rc=$?
         dig_mem_cache[$cache_key]=$output
@@ -262,6 +272,45 @@ resolve() {
     fi
     log_throttled "$host|$family|fail" "[WARN] $host 的 $type 解析失败且没有匹配的缓存，暂停该目标的 IPv$family 转发"
     return 2
+}
+
+# 并行预取当前配置中所有域名的 DNS 结果（限制并发数），结果写入 work 目录供 resolve 读取
+prefetch_family_dns() {
+    local family=$1 type host lport rport out_file rc_file batch=0
+    local -a hosts=()
+    local -A seen_hosts=()
+    type=A
+    [[ $family == 6 ]] && type=AAAA
+    while read -r lport host rport; do
+        [[ -z $host ]] && continue
+        if [[ $host == *:* ]] || valid_ipv4 "$host"; then
+            continue
+        fi
+        [[ -n ${seen_hosts[$host]+x} ]] && continue
+        seen_hosts[$host]=1
+        hosts+=("$host")
+    done < "$work/config"
+    (( ${#hosts[@]} > 0 )) || return 0
+    for host in "${hosts[@]}"; do
+        out_file="$work/dig${family}_${host}.out"
+        rc_file="$work/dig${family}_${host}.rc"
+        (
+            if output=$(dig +time=1 +tries=1 +noall +comments +answer "$host" "$type" 2>&1); then
+                rc=0
+            else
+                rc=$?
+            fi
+            printf '%s\n' "$rc" > "$rc_file"
+            printf '%s\n' "$output" > "$out_file"
+        ) &
+        batch=$((batch + 1))
+        if (( batch >= dns_concurrency )); then
+            wait
+            batch=0
+        fi
+    done
+    wait
+    return 0
 }
 
 prepare_family() {
@@ -500,18 +549,18 @@ sync_family() {
         old_digest=$last_desired6; old_live=$last_live6
         active=dnatcfg6; stage=dnatcfg6_stg; set_family=inet6; old_set=$last_set6
     fi
+    generate_snat_map "$family"
+    desired=$(cat "$work/entries$family" "$work/snat$family" | md5sum | awk '{print $1}')
+    # 配置与 DNS 结果未变化时，非漂移检查周期直接跳过 ipset/iptables-save 指纹计算
+    if [[ $desired == "$old_digest" ]] && (( sync_cycle % drift_interval != 0 )); then
+        save_cache "$family"
+        return $?
+    fi
     if ! ensure_set "$active" "$set_family" || ! ensure_set "$stage" "$set_family"; then
         log "[ERROR] IPv$family ipset 初始化失败，保留旧规则"
         return 1
     fi
     check_active_references "$active" "$save" || return 1
-    generate_snat_map "$family"
-    desired=$(cat "$work/entries$family" "$work/snat$family" | md5sum | awk '{print $1}')
-    # 配置与 DNS 结果未变化时，非漂移检查周期直接跳过 iptables-save/ipset save 指纹计算
-    if [[ $desired == "$old_digest" ]] && (( sync_cycle % drift_interval != 0 )); then
-        save_cache "$family"
-        return $?
-    fi
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
     set_live=$(set_fingerprint "$active") || { log "[ERROR] 无法读取 ipset $active"; return 1; }
     if [[ $desired == "$old_digest" && $live == "$old_live" && $set_live == "$old_set" ]]; then
@@ -566,6 +615,7 @@ sync_family() {
 
 cleanup() {
     [[ -n ${work:-} && -d $work ]] || return 0
+    rm -f "$work"/dig4_*.out "$work"/dig4_*.rc "$work"/dig6_*.out "$work"/dig6_*.rc
     rm -f "$work/config" "$work/entries4" "$work/entries6" "$work/filter4" "$work/filter6" \
         "$work/nat4" "$work/nat6" "$work/rollback4" "$work/rollback6" "$work/cache4" "$work/cache6" \
         "$work/set4" "$work/set6" "$work/snat4" "$work/snat6"
@@ -587,6 +637,8 @@ while :; do
     dig_mem_rc=()
     work=$(mktemp -d "$base/.dnat.XXXXXX") || { log "[ERROR] 无法创建临时目录"; exit 1; }
     if load_config_path && read_config; then
+        prefetch_family_dns 4
+        prefetch_family_dns 6
         if prepare_family 4; then sync_family 4 || true; fi
         if prepare_family 6; then sync_family 6 || true; fi
     fi
