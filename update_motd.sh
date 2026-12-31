@@ -506,6 +506,9 @@ if [ ! -d "$PUBIP_DIR" ]; then
         pubip_dir_ok=0
     fi
 fi
+if [ "$pubip_dir_ok" -eq 1 ] && [ ! -w "$PUBIP_DIR" ]; then
+    pubip_dir_ok=0
+fi
 
 is_valid_ipv4() {
     local ip=$1
@@ -605,12 +608,26 @@ fetch_pubip() {
     rmdir "$PUBIP_LOCK" 2>/dev/null || true
 }
 
+pubip_cache_valid() {
+    local cached token
+    [ -f "$PUBIP_FILE" ] || return 1
+    cached=$(cat "$PUBIP_FILE" 2>/dev/null || true)
+    [ "$cached" = "未获取到" ] && return 0
+    [ -n "$cached" ] || return 1
+    for token in $cached; do
+        if ! is_valid_ipv4 "$token" && ! is_valid_ipv6 "$token"; then
+            return 1
+        fi
+    done
+    return 0
+}
+
 fetch_pubip_locked() {
     local pubip
     pubip=$(get_pubip_from_net)
 
-    # 抓取失败时保留上一次的有效结果；若从未成功过，则显示“未获取到”
-    if [ -n "$pubip" ] || [ ! -f "$PUBIP_FILE" ]; then
+    # 抓取失败时保留上一次的有效结果；若从未成功过或旧缓存非法，则写入“未获取到”
+    if [ -n "$pubip" ] || ! pubip_cache_valid; then
         [ -n "$pubip" ] || pubip="未获取到"
         write_cache_file "$PUBIP_FILE" "$pubip"
         write_cache_file "$PUBIP_TIME_FILE" "$(date '+%Y-%m-%d %H:%M:%S')"
@@ -620,12 +637,18 @@ fetch_pubip_locked() {
     write_cache_file "$PUBIP_TIMESTAMP_FILE" "$(date +%s)"
 }
 
-get_cached_pubip() { cat "$PUBIP_FILE" 2>/dev/null || echo "获取中..."; }
+get_cached_pubip() {
+    if pubip_cache_valid; then
+        cat "$PUBIP_FILE" 2>/dev/null || true
+    else
+        echo "获取中..."
+    fi
+}
 get_cached_pubip_time() { cat "$PUBIP_TIME_FILE" 2>/dev/null || echo "未知时间"; }
 
 # 后台进程必须脱离 MOTD 的输出管道，否则 SSH 登录或 update-motd 会一直等待它结束
 if [ "$pubip_dir_ok" -eq 1 ]; then
-    if [ ! -f "$PUBIP_FILE" ]; then
+    if ! pubip_cache_valid; then
         fetch_pubip </dev/null >/dev/null 2>&1 &
     else
         (
