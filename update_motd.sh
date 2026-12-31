@@ -1,4 +1,7 @@
 #!/bin/bash
+# 可选环境变量：
+#   KEEP_UNAME=1   保留发行版自带的 /etc/update-motd.d/10-uname
+#   KEEP_NEWS=1    保留发行版自带的 /etc/update-motd.d/50-motd-news
 set -Eeuo pipefail
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:"${HOME:-/root}/bin"
@@ -15,35 +18,77 @@ Font="\033[0m"
 OK="${Green}[OK]${Font}"
 Error="${Red}[错误]${Font}"
 
-WRITE_TMP=""
-cleanup_write_tmp() {
-  if [ -n "$WRITE_TMP" ]; then
-    rm -f "$WRITE_TMP"
-  fi
+declare -a TEMP_FILES=()
+cleanup_temp_files() {
+  local f
+  for f in "${TEMP_FILES[@]}"; do
+    [ -n "$f" ] && rm -f -- "$f"
+  done
 }
-trap cleanup_write_tmp EXIT
+trap cleanup_temp_files EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# 首次覆盖已有 MOTD 文件时保存一份原始副本，便于回滚
+BACKUP_DIR="/var/backups/renkx"
+
+backup_file_once() {
+  local target=$1
+  local backup="$BACKUP_DIR/${target#/}"
+  [ -f "$target" ] || return 0
+  [ -e "$backup" ] && return 0
+  if mkdir -p "$(dirname "$backup")" && cp -a -- "$target" "$backup"; then
+      echo -e "${OK} ${GreenBG} 已备份原文件到: $backup ${Font}"
+  else
+      echo -e "${Error} ${RedBG} 备份原文件失败: $target ${Font}" >&2
+  fi
+  return 0
+}
 
 write_with_diff() {
   local target=$1
   local mode=$2
-  local temp
-  temp=$(mktemp)
-  WRITE_TMP=$temp
-  cat > "$temp"
+  local target_dir temp
+  target_dir=$(dirname "$target")
+  if ! mkdir -p "$target_dir"; then
+      echo -e "${Error} ${RedBG} 创建目录失败: $target_dir ${Font}" >&2
+      return 1
+  fi
+  # 临时文件放在目标同目录，写好后 chmod + mv 原子替换，避免中断留下半截脚本
+  temp=$(mktemp "$target_dir/.renkx-write.XXXXXX") || {
+      echo -e "${Error} ${RedBG} 无法创建临时文件: $target_dir ${Font}" >&2
+      return 1
+  }
+  TEMP_FILES+=("$temp")
+  if ! cat > "$temp"; then
+      rm -f -- "$temp"
+      echo -e "${Error} ${RedBG} 写入临时文件失败: $target ${Font}" >&2
+      return 1
+  fi
 
   if [ -f "$target" ] && cmp -s "$target" "$temp"; then
       echo -e "${OK} ${GreenBG} $target 内容未变化 ${Font}"
-  else
-      if [ -f "$target" ]; then
-          echo -e "${OK} ${GreenBG} $target 将发生变化 ${Font}"
-          diff -u "$target" "$temp" || true
-      else
-          echo -e "${OK} ${GreenBG} 新建 $target ${Font}"
-      fi
-      install -m "$mode" "$temp" "$target"
+      rm -f -- "$temp"
+      return 0
   fi
-  rm -f "$temp"
-  WRITE_TMP=""
+
+  if [ -f "$target" ]; then
+      echo -e "${OK} ${GreenBG} $target 将发生变化 ${Font}"
+      diff -u "$target" "$temp" || true
+      backup_file_once "$target"
+  else
+      echo -e "${OK} ${GreenBG} 新建 $target ${Font}"
+  fi
+  if ! chmod "$mode" "$temp"; then
+      echo -e "${Error} ${RedBG} 设置临时文件权限失败: $target ${Font}" >&2
+      rm -f -- "$temp"
+      return 1
+  fi
+  if ! mv -f -- "$temp" "$target"; then
+      echo -e "${Error} ${RedBG} 原子替换失败: $target ${Font}" >&2
+      rm -f -- "$temp"
+      return 1
+  fi
 }
 
 ensure_motd_runtime() {
@@ -54,10 +99,10 @@ ensure_motd_runtime() {
 # "未获取到"，用户会误以为是网络问题而非缺命令。必需命令缺失直接报错，可选命令缺失只提示降级。
 check_dependencies() {
   local missing=() optional_missing=() cmd
-  for cmd in dpkg awk sed grep sort; do
+  for cmd in dpkg awk sed grep sort df uname mktemp find date cat chmod mv rm; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
   done
-  for cmd in curl ip tc uptime who; do
+  for cmd in curl ip tc uptime who nproc lsb_release; do
     command -v "$cmd" >/dev/null 2>&1 || optional_missing+=("$cmd")
   done
 
@@ -96,12 +141,20 @@ warn_if_conffile() {
 disable_distro_script() {
   local script=$1 keep_var=$2
   local path="/etc/update-motd.d/$script"
-  [ -f "$path" ] || return 0
+  [ -e "$path" ] || [ -L "$path" ] || return 0
   if [ "${!keep_var:-0}" = "1" ]; then
     echo -e "${OK} ${GreenBG} 按 $keep_var=1 保留 $path${Font}"
     return 0
   fi
-  if [ -x "$path" ] && ! chmod -x "$path" 2>/dev/null; then
+  if [ -L "$path" ]; then
+    echo -e "${Error} ${RedBG} 跳过符号链接 $path（避免 chmod 修改链接目标）${Font}" >&2
+    return 0
+  fi
+  if [ ! -x "$path" ]; then
+    echo -e "${OK} ${GreenBG} 脚本 $path 已处于禁用状态${Font}"
+    return 0
+  fi
+  if ! chmod -x "$path" 2>/dev/null; then
     echo -e "${Error} ${RedBG} 无法禁用 $path${Font}" >&2
     return 1
   fi
@@ -244,6 +297,13 @@ running_kernel=$(uname -r)
 dpkg_arch=$(dpkg --print-architecture 2>/dev/null || true)
 kernel_flavor=""
 kernel_pattern=""
+running_kernel_managed=0
+kernel_reboot_needed=0
+latest_kernel=""
+reboot_required=0
+if [ -f /run/reboot-required ] || [ -f /var/run/reboot-required ]; then
+    reboot_required=1
+fi
 
 if [[ "$running_kernel" == *-cloud-amd64 ]]; then
     kernel_flavor="Debian cloud"
@@ -257,7 +317,16 @@ else
     esac
 fi
 
-if [ -n "$kernel_pattern" ]; then
+# 仅当运行内核本身是 Debian 内核包安装的，才比较“运行版本 vs 已安装最新版本”；
+# 自定义内核（Xanmod/第三方内核）跳过版本比较，避免误报“需要重启”。
+if command -v dpkg-query >/dev/null 2>&1; then
+    running_status=$(dpkg-query -W -f='${Status}' "linux-image-$running_kernel" 2>/dev/null || true)
+    if [ "$running_status" = "install ok installed" ]; then
+        running_kernel_managed=1
+    fi
+fi
+
+if [ "$running_kernel_managed" -eq 1 ] && [ -n "$kernel_pattern" ]; then
     installed_kernel_packages=$(dpkg -l "$kernel_pattern" 2>/dev/null |
         awk '$1 == "ii" {print $2}')
 
@@ -279,17 +348,20 @@ if [ -n "$kernel_pattern" ]; then
     latest_kernel_normalized=$(normalize_kernel_release "$latest_kernel")
 
     if [ -n "$latest_kernel" ] && [ "$running_kernel_normalized" != "$latest_kernel_normalized" ]; then
+        kernel_reboot_needed=1
         echo -e " > 内核状态: ${RED}需要重启${RESET}，当前运行: ${running_kernel}，已安装: ${latest_kernel}"
     elif [ -n "$latest_kernel" ]; then
         echo -e " > 内核状态: ${GREEN}已运行最新 ${kernel_flavor} 内核${RESET} (${running_kernel})"
-    elif [ -f /var/run/reboot-required ]; then
-        echo -e " > 内核状态: ${RED}需要重启${RESET}，当前运行: ${running_kernel}"
     fi
-else
-    # 非 amd64/arm64 或无法确定内核包时，此前整段跳过，连 /var/run/reboot-required
-    # 这个通用重启提示也一并丢失。这里补上，确保任何架构都能提示需要重启。
-    if [ -f /var/run/reboot-required ]; then
-        echo -e " > 内核状态: ${RED}需要重启${RESET}，当前运行: ${running_kernel}"
+fi
+
+if [ "$kernel_reboot_needed" -eq 0 ]; then
+    if [ "$reboot_required" -eq 1 ]; then
+        echo -e " > 内核状态: ${RED}需要重启${RESET}（系统存在 reboot-required 标记），当前运行: ${running_kernel}"
+    elif [ "$running_kernel_managed" -eq 0 ]; then
+        echo -e " > 内核状态: ${CYAN}当前运行: ${running_kernel}${RESET}（非 Debian 内核包，跳过版本比较）"
+    elif [ -z "$latest_kernel" ]; then
+        echo -e " > 内核状态: ${CYAN}当前运行: ${running_kernel}${RESET}（未找到已安装内核包版本）"
     fi
 fi
 
@@ -297,7 +369,7 @@ fi
 print_egress_status() {
     local family=$1
     local label=$2
-    local iface qdisc_type
+    local iface all_qdiscs qdisc_type qdisc_display qdisc_good mq_total mq_fq
 
     iface=$(ip "-$family" route show default 2>/dev/null |
         awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
@@ -307,16 +379,43 @@ print_egress_status() {
         return
     fi
 
-    qdisc_type=$(tc qdisc show dev "$iface" root 2>/dev/null |
-        awk 'NR == 1 { print $2 }')
+    all_qdiscs=$(tc qdisc show dev "$iface" 2>/dev/null || true)
+    qdisc_type=$(printf '%s\n' "$all_qdiscs" | awk 'NR == 1 { print $2 }')
     qdisc_type=${qdisc_type:-未知}
+    qdisc_display=$qdisc_type
+    qdisc_good=0
+
+    if [ "$qdisc_type" = "fq" ]; then
+        qdisc_good=1
+    elif [ "$qdisc_type" = "mq" ]; then
+        mq_total=$(printf '%s\n' "$all_qdiscs" | awk '
+            $1 == "qdisc" {
+                parent=""
+                for (i = 1; i < NF; i++) if ($i == "parent") parent = $(i + 1)
+                if (parent ~ /^(:|[0-9]+:)[0-9]+$/) total++
+            }
+            END { print total + 0 }')
+        mq_fq=$(printf '%s\n' "$all_qdiscs" | awk '
+            $1 == "qdisc" && $2 == "fq" {
+                parent=""
+                for (i = 1; i < NF; i++) if ($i == "parent") parent = $(i + 1)
+                if (parent ~ /^(:|[0-9]+:)[0-9]+$/) fq++
+            }
+            END { print fq + 0 }')
+        if [ "$mq_total" -gt 0 ] && [ "$mq_fq" -eq "$mq_total" ]; then
+            qdisc_display="mq (每队列 fq)"
+            qdisc_good=1
+        elif [ "$mq_total" -gt 0 ]; then
+            qdisc_display="mq (${mq_fq}/${mq_total} 队列为 fq)"
+        fi
+    fi
 
     if [ "$iface" = "lo" ] || [ ! -d "/sys/class/net/$iface/device" ]; then
-        echo -e " > ${label}出口: ${CYAN}${iface}${RESET} (虚拟/隧道接口, Qdisc: ${CYAN}${qdisc_type}${RESET})"
-    elif [ "$qdisc_type" = "fq" ]; then
-        echo -e " > ${label}出口: ${CYAN}${iface}${RESET} (物理网卡, Qdisc: ${GREEN}${qdisc_type}${RESET})"
+        echo -e " > ${label}出口: ${CYAN}${iface}${RESET} (虚拟/隧道接口, Qdisc: ${CYAN}${qdisc_display}${RESET})"
+    elif [ "$qdisc_good" -eq 1 ]; then
+        echo -e " > ${label}出口: ${CYAN}${iface}${RESET} (物理网卡, Qdisc: ${GREEN}${qdisc_display}${RESET})"
     else
-        echo -e " > ${label}出口: ${CYAN}${iface}${RESET} (物理网卡, Qdisc: ${YELLOW}${qdisc_type}${RESET})"
+        echo -e " > ${label}出口: ${CYAN}${iface}${RESET} (物理网卡, Qdisc: ${YELLOW}${qdisc_display}${RESET})"
     fi
 }
 
@@ -393,7 +492,7 @@ ip_list=$(ip -o addr show scope global 2>/dev/null | awk '{
     if (addr ~ /^10\./ || addr ~ /^172\.(1[6-9]|2[0-9]|3[0-1])\./ || addr ~ /^192\.168\./ || addr ~ /^f[cd][0-9a-f][0-9a-f]:/) printf "%s ", addr
 }') || ip_list=""
 ip_list=${ip_list% }
-echo -e " > 内网 IP: ${CYAN}${ip_list:-未获取到}${RESET}"
+printf ' > 内网 IP: %b%s%b\n' "$CYAN" "${ip_list:-未获取到}" "$RESET"
 
 # ---------- 5. 公网 IP (带缓存逻辑) ----------
 PUBIP_DIR="/run/update-motd"
@@ -401,27 +500,99 @@ PUBIP_FILE="$PUBIP_DIR/pubip"
 PUBIP_TIME_FILE="$PUBIP_DIR/pubip_time"
 PUBIP_TIMESTAMP_FILE="$PUBIP_DIR/pubip_timestamp"
 PUBIP_LOCK="$PUBIP_DIR/pubip.lock"
-install -d -m 0755 "$PUBIP_DIR" 2>/dev/null || true
+pubip_dir_ok=1
+if [ ! -d "$PUBIP_DIR" ]; then
+    if ! install -d -m 0755 "$PUBIP_DIR" 2>/dev/null; then
+        pubip_dir_ok=0
+    fi
+fi
+
+is_valid_ipv4() {
+    local ip=$1
+    local IFS=.
+    local octet
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    for octet in $ip; do
+        [ "$octet" -le 255 ] || return 1
+    done
+    return 0
+}
+
+is_valid_ipv6() {
+    local ip=$1
+    [[ "$ip" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+    [[ "$ip" =~ [0-9A-Fa-f] ]] || return 1
+    [ "${#ip}" -ge 2 ] && [ "${#ip}" -le 45 ] || return 1
+    [[ "$ip" == *:*:* ]] || return 1
+    [[ "$ip" != *:::* ]] || return 1
+    return 0
+}
+
+get_ipv4_from_net() {
+    local ip
+    ip=$(curl -4fsS --connect-timeout 2 --max-time 3 https://icanhazip.com 2>/dev/null | tr -d '[:space:]') || ip=""
+    if ! is_valid_ipv4 "$ip"; then
+        ip=$(curl -4fsS --connect-timeout 2 --max-time 3 https://api.ipify.org 2>/dev/null | tr -d '[:space:]') || ip=""
+    fi
+    if is_valid_ipv4 "$ip"; then printf '%s\n' "$ip"; fi
+}
+
+get_ipv6_from_net() {
+    local ip
+    ip=$(curl -6fsS --connect-timeout 2 --max-time 3 https://icanhazip.com 2>/dev/null | tr -d '[:space:]') || ip=""
+    if ! is_valid_ipv6 "$ip"; then
+        ip=$(curl -6fsS --connect-timeout 2 --max-time 3 https://api64.ipify.org 2>/dev/null | tr -d '[:space:]') || ip=""
+    fi
+    if is_valid_ipv6 "$ip"; then printf '%s\n' "$ip"; fi
+}
 
 get_pubip_from_net() {
-    local ipv4 ipv6 pubip
-    ipv4=$(curl -4fsS --connect-timeout 2 --max-time 3 https://icanhazip.com 2>/dev/null | tr -d '[:space:]') || ipv4=""
-    if [ -z "$ipv4" ]; then
-        ipv4=$(curl -4fsS --connect-timeout 2 --max-time 3 https://api.ipify.org 2>/dev/null | tr -d '[:space:]') || ipv4=""
+    local ipv4="" ipv6="" pubip="" tmp4="" tmp6="" p4="" p6=""
+    if [ "$pubip_dir_ok" -eq 1 ]; then
+        tmp4=$(mktemp "$PUBIP_DIR/.pubip_v4.XXXXXX") || tmp4=""
+        tmp6=$(mktemp "$PUBIP_DIR/.pubip_v6.XXXXXX") || tmp6=""
     fi
-
-    ipv6=$(curl -6fsS --connect-timeout 2 --max-time 3 https://icanhazip.com 2>/dev/null | tr -d '[:space:]') || ipv6=""
-    if [ -z "$ipv6" ]; then
-        ipv6=$(curl -6fsS --connect-timeout 2 --max-time 3 https://api64.ipify.org 2>/dev/null | tr -d '[:space:]') || ipv6=""
+    if [ -n "$tmp4" ] && [ -n "$tmp6" ]; then
+        ( get_ipv4_from_net > "$tmp4" ) &
+        p4=$!
+        ( get_ipv6_from_net > "$tmp6" ) &
+        p6=$!
+        wait "$p4" 2>/dev/null || true
+        wait "$p6" 2>/dev/null || true
+        ipv4=$(cat "$tmp4" 2>/dev/null || true)
+        ipv6=$(cat "$tmp6" 2>/dev/null || true)
+        rm -f -- "$tmp4" "$tmp6"
+    else
+        [ -n "$tmp4" ] && rm -f -- "$tmp4"
+        [ -n "$tmp6" ] && rm -f -- "$tmp6"
+        ipv4=$(get_ipv4_from_net)
+        ipv6=$(get_ipv6_from_net)
     fi
-
-    pubip=""
+    is_valid_ipv4 "$ipv4" || ipv4=""
+    is_valid_ipv6 "$ipv6" || ipv6=""
     [ -n "$ipv4" ] && pubip="$ipv4"
     [ -n "$ipv6" ] && pubip="${pubip:+$pubip }$ipv6"
-    echo "$pubip"
+    printf '%s\n' "$pubip"
+}
+
+write_cache_file() {
+    local target=$1 content=$2 temp
+    [ "$pubip_dir_ok" -eq 1 ] || return 0
+    temp=$(mktemp "$PUBIP_DIR/.${target##*/}.XXXXXX") || return 0
+    if ! printf '%s\n' "$content" > "$temp"; then
+        rm -f -- "$temp"
+        return 0
+    fi
+    chmod 0644 "$temp" 2>/dev/null || true
+    if ! mv -f -- "$temp" "$target"; then
+        rm -f -- "$temp"
+        return 0
+    fi
+    return 0
 }
 
 fetch_pubip() {
+    [ "$pubip_dir_ok" -eq 1 ] || return 0
     # 锁目录超过 2 分钟视为上次异常退出遗留的锁，予以清理
     if [ -d "$PUBIP_LOCK" ] && [ -n "$(find "$PUBIP_LOCK" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
         rmdir "$PUBIP_LOCK" 2>/dev/null || true
@@ -435,51 +606,45 @@ fetch_pubip() {
 }
 
 fetch_pubip_locked() {
-    local pubip temp
+    local pubip
     pubip=$(get_pubip_from_net)
 
     # 抓取失败时保留上一次的有效结果；若从未成功过，则显示“未获取到”
     if [ -n "$pubip" ] || [ ! -f "$PUBIP_FILE" ]; then
         [ -n "$pubip" ] || pubip="未获取到"
-        temp=$(mktemp "$PUBIP_DIR/.pubip.XXXXXX") || return 0
-        printf '%s\n' "$pubip" > "$temp"
-        chmod 0644 "$temp"
-        mv -f "$temp" "$PUBIP_FILE"
-
-        temp=$(mktemp "$PUBIP_DIR/.pubip_time.XXXXXX") || return 0
-        date '+%Y-%m-%d %H:%M:%S' > "$temp"
-        chmod 0644 "$temp"
-        mv -f "$temp" "$PUBIP_TIME_FILE"
+        write_cache_file "$PUBIP_FILE" "$pubip"
+        write_cache_file "$PUBIP_TIME_FILE" "$(date '+%Y-%m-%d %H:%M:%S')"
     fi
 
     # 时间戳始终更新，失败时也能按 300 秒间隔重试，避免每次登录都重新抓取
-    temp=$(mktemp "$PUBIP_DIR/.pubip_timestamp.XXXXXX") || return 0
-    date +%s > "$temp"
-    chmod 0644 "$temp"
-    mv -f "$temp" "$PUBIP_TIMESTAMP_FILE"
+    write_cache_file "$PUBIP_TIMESTAMP_FILE" "$(date +%s)"
 }
 
 get_cached_pubip() { cat "$PUBIP_FILE" 2>/dev/null || echo "获取中..."; }
 get_cached_pubip_time() { cat "$PUBIP_TIME_FILE" 2>/dev/null || echo "未知时间"; }
 
 # 后台进程必须脱离 MOTD 的输出管道，否则 SSH 登录或 update-motd 会一直等待它结束
-if [ ! -f "$PUBIP_FILE" ]; then
-    fetch_pubip </dev/null >/dev/null 2>&1 &
+if [ "$pubip_dir_ok" -eq 1 ]; then
+    if [ ! -f "$PUBIP_FILE" ]; then
+        fetch_pubip </dev/null >/dev/null 2>&1 &
+    else
+        (
+            now=$(date +%s)
+            last_ts=$(cat "$PUBIP_TIMESTAMP_FILE" 2>/dev/null || echo 0)
+            case "$last_ts" in (*[!0-9]*|"") last_ts=0 ;; esac
+            delta=$((now - last_ts))
+            if [ "$delta" -ge 300 ]; then
+                fetch_pubip
+            fi
+        ) </dev/null >/dev/null 2>&1 &
+    fi
+    pubip=$(get_cached_pubip)
+    pubip_time=$(get_cached_pubip_time)
 else
-    (
-        now=$(date +%s)
-        last_ts=$(cat "$PUBIP_TIMESTAMP_FILE" 2>/dev/null || echo 0)
-        case "$last_ts" in (*[!0-9]*|"") last_ts=0 ;; esac
-        delta=$((now - last_ts))
-        if [ "$delta" -ge 300 ]; then
-            fetch_pubip
-        fi
-    ) </dev/null >/dev/null 2>&1 &
+    pubip="缓存目录不可用"
+    pubip_time="未知时间"
 fi
-
-pubip=$(get_cached_pubip)
-pubip_time=$(get_cached_pubip_time)
-echo -e " > 公网 IP: ${CYAN}${pubip}${RESET} (${YELLOW}抓取时间: ${pubip_time}${RESET})"
+printf ' > 公网 IP: %b%s%b (%b抓取时间: %s%b)\n' "$CYAN" "$pubip" "$RESET" "$YELLOW" "$pubip_time" "$RESET"
 
 echo -e "==============================================================="
 EOF
