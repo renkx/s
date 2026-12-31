@@ -14,6 +14,7 @@
 # 可选环境变量：
 #   LOAD_CONNTRACK=auto|1    默认加载 nf_conntrack，保证 net.netfilter.* 参数本次运行即生效
 #   LOAD_CONNTRACK=0         跳过加载 nf_conntrack（net.netfilter.* 参数将无法生效）
+#   NF_TIMEOUT_ESTABLISHED   已建立连接的 conntrack 超时秒数，默认 43200（12 小时）
 # ==============================================================================
 
 set -euo pipefail
@@ -160,6 +161,7 @@ if [ "$MEM_MB" -le 600 ]; then
     VM_DIRTY_BACKGROUND_RATIO="5"
     TCP_BUFFER_MAX="16777216" # 16MB：小内存机器更保守，单连接在 200ms RTT 下仍可约 670Mbps
     VM_MIN_FREE="16384"       # 预留 16MB 紧急内存
+    UDP_MEM="8192 16384 32768" # 全局 UDP 内存阈值（页，4K 页约 32/64/128MB）
 elif [ "$MEM_MB" -le 2048 ]; then
     # 标准级 VPS (512MB - 2GB) - 通用模式
     # 策略：性能与稳定平衡，使用 64MB 缓冲上限
@@ -171,6 +173,7 @@ elif [ "$MEM_MB" -le 2048 ]; then
     VM_DIRTY_BACKGROUND_RATIO="10"
     TCP_BUFFER_MAX="67108864" # 64MB：适合中等内存和跨洲高 RTT 链路
     VM_MIN_FREE="32768"       # 预留 32MB
+    UDP_MEM="16384 32768 65536" # 全局 UDP 内存阈值（页，4K 页约 64/128/256MB）
 else
     # 高性能服务器 (> 2GB) - 极速模式
     # 策略：释放性能，尽量多用物理内存
@@ -182,10 +185,17 @@ else
     VM_DIRTY_BACKGROUND_RATIO="10"
     TCP_BUFFER_MAX="134217728" # 128MB：适合高带宽、长 RTT VPS，不预分配给每条连接
     VM_MIN_FREE="65536"       # 预留 64MB
+    UDP_MEM="32768 65536 131072" # 全局 UDP 内存阈值（页，4K 页约 128/256/512MB）
 fi
 
 # conntrack 超时（主 sysctl 文件与 udev 重应用脚本共用）
-NF_TIMEOUT_ESTABLISHED=86400
+# established 默认 12 小时，配合 vpn-conntrack-check.timer 监控表使用率，避免异常断开的客户端长期占用表项；
+# 长连接空闲回收过快时可调大该值（如 86400）并配合应用层 TCP keepalive
+NF_TIMEOUT_ESTABLISHED="${NF_TIMEOUT_ESTABLISHED:-43200}"
+if ! [[ "$NF_TIMEOUT_ESTABLISHED" =~ ^[0-9]+$ ]]; then
+    echo_err "NF_TIMEOUT_ESTABLISHED 必须是非负整数，当前值: $NF_TIMEOUT_ESTABLISHED"
+    exit 1
+fi
 NF_TIMEOUT_CLOSE_WAIT=60
 NF_TIMEOUT_FIN_WAIT=120
 NF_TIMEOUT_TIME_WAIT=120
@@ -202,6 +212,23 @@ prefer_ipv4_gai() {
   echo_ok "已设置 $gai 为 IPv4 优先（新启动的进程立即生效）"
 }
 
+# 回读验证关键内核参数，避免 sysctl -e 静默忽略后误以为已生效
+check_sysctl_value() {
+  local key=$1
+  local expected=$2
+  local actual
+  actual=$(sysctl -n "$key" 2>/dev/null || true)
+  if [ -z "$actual" ]; then
+      echo_warn "无法回读内核参数 ${key}（模块未加载或内核不支持，期望 ${expected}）"
+      return 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+      echo_warn "内核参数 ${key} 实际为 [${actual}]，期望 [${expected}]，可能被其它配置覆盖"
+      return 1
+  fi
+  return 0
+}
+
 optimizing_system() {
   echo_info "正在开始系统环境检查与组件安装..."
   # 所有 *_CHANGED 变量需预先初始化，避免未变更时 set -u 报错
@@ -211,6 +238,8 @@ optimizing_system() {
   NETFILTER_SCRIPT_CHANGED=0
   NETWORK_SCRIPT_CHANGED=0
   NETWORK_SERVICE_CHANGED=0
+  NETWORK_HOOK_CHANGED=0
+  CONNTRACK_CHECK_CHANGED=0
   DOCKER_DROPIN_CHANGED=0
   SYSTEMD_CONF_CHANGED=0
   LIMITS_CHANGED=0
@@ -243,6 +272,8 @@ optimizing_system() {
   echo_info "加载 TCP BBR 与 nf_conntrack 内核模块..."
   BBR_AVAILABLE=0
   modprobe tcp_bbr 2>/dev/null || true
+  # 提前加载 sch_fq，避免 default_qdisc=fq 在模块不可用时静默失败（BBR 可用但失去 fq pacing）
+  modprobe sch_fq 2>/dev/null || true
   # 不能以 modprobe 成功作为查询前提：BBR 编译进内核时 modprobe 会返回失败
   AVAILABLE_CC=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
   if grep -qw bbr <<< "$AVAILABLE_CC"; then
@@ -414,13 +445,17 @@ net.ipv4.udp_wmem_min=16384
 # UDP socket 上限沿用上方的 rmem_max/wmem_max，代理进程可按需设置 SO_RCVBUF/SO_SNDBUF
 net.core.rmem_default=262144
 net.core.wmem_default=262144
+# 提高单 socket 控制消息/辅助缓冲上限（旧内核默认约 20KB，新内核默认 128KB）
+net.core.optmem_max=262144
+# 全局 UDP 内存上限（单位页，按内存档位设置），避免大量 QUIC/Hysteria socket 缓冲分配失败
+net.ipv4.udp_mem=$UDP_MEM
 
 # =========================
 # 连接跟踪 (Conntrack) 调优
 # =========================
 # 提高最大连接跟踪数，防止在高并发下出现 "table full" 错误
 net.netfilter.nf_conntrack_max=${CONNTRACK_MAX:-1048576}
-# 建立连接超时：1 天。Xray 入站默认不做 TCP 保活，空闲超过该时长的连接会被回收
+# 建立连接超时：默认 12 小时；配合 vpn-conntrack-check.timer 监控表使用率，避免异常断开的条目长期占用
 net.netfilter.nf_conntrack_tcp_timeout_established=$NF_TIMEOUT_ESTABLISHED
 # 缩短这些中间状态的超时，加快条目回收
 net.netfilter.nf_conntrack_tcp_timeout_close_wait=$NF_TIMEOUT_CLOSE_WAIT
@@ -458,6 +493,25 @@ EOF
   # -e 忽略旧内核不存在的参数，失败时告警继续，不让单个参数中止后续优化
   if ! sysctl -e -p "$SYSCTL_CONF"; then
       echo_warn "部分 sysctl 参数未生效，请检查上方的报错信息"
+  fi
+
+  # 回读关键参数，确认没有被忽略或被其它配置覆盖
+  VERIFY_FAILED=0
+  if [ "$BBR_AVAILABLE" -eq 1 ]; then
+      check_sysctl_value net.ipv4.tcp_congestion_control bbr || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+      check_sysctl_value net.core.default_qdisc fq || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+  fi
+  if [ "$IP_FORWARD_ENABLED" -eq 1 ]; then
+      check_sysctl_value net.ipv4.ip_forward 1 || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+  fi
+  if [ -d /proc/sys/net/netfilter ]; then
+      check_sysctl_value net.netfilter.nf_conntrack_max "$CONNTRACK_MAX" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+      check_sysctl_value net.netfilter.nf_conntrack_tcp_timeout_established "$NF_TIMEOUT_ESTABLISHED" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+  fi
+  if [ "$VERIFY_FAILED" -eq 0 ]; then
+      echo_ok "关键内核参数回读验证通过"
+  else
+      echo_warn "有 ${VERIFY_FAILED} 项关键内核参数未按预期生效，请检查上方提示"
   fi
 
   # ========================================================
@@ -594,25 +648,108 @@ ExecStartPost=/usr/local/sbin/vpn-reapply-netfilter.sh
 EOF
   echo_ok "Docker 启动后 conntrack 重应用钩子已配置"
 
+  echo_info "配置 nf_conntrack 使用率定时监控..."
+  write_with_diff '/usr/local/sbin/vpn-conntrack-check.sh' 0755 CONNTRACK_CHECK_CHANGED <<'EOF'
+#!/usr/bin/env bash
+set -u
+
+COUNT_FILE=/proc/sys/net/netfilter/nf_conntrack_count
+MAX_FILE=/proc/sys/net/netfilter/nf_conntrack_max
+WARN_PERCENT="${CONNTRACK_WARN_PERCENT:-80}"
+
+[ -r "$COUNT_FILE" ] && [ -r "$MAX_FILE" ] || exit 0
+count=$(cat "$COUNT_FILE" 2>/dev/null || echo 0)
+max=$(cat "$MAX_FILE" 2>/dev/null || echo 0)
+case "$count" in ''|*[!0-9]*) exit 0 ;; esac
+case "$max" in ''|*[!0-9]*) exit 0 ;; esac
+[ "$max" -gt 0 ] || exit 0
+case "$WARN_PERCENT" in ''|*[!0-9]*) WARN_PERCENT=80 ;; esac
+
+percent=$((count * 100 / max))
+if [ "$percent" -ge "$WARN_PERCENT" ]; then
+    msg="nf_conntrack 使用率 ${percent}% (${count}/${max})，超过告警阈值 ${WARN_PERCENT}%，注意 table full 丢包风险"
+    echo "[WARN] $msg"
+    if command -v logger >/dev/null 2>&1; then
+        logger -t vpn-conntrack -p daemon.warning "$msg" 2>/dev/null || true
+    fi
+fi
+exit 0
+EOF
+  write_with_diff '/etc/systemd/system/vpn-conntrack-check.service' 0644 CONNTRACK_CHECK_CHANGED <<'EOF'
+[Unit]
+Description=Check nf_conntrack table usage
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vpn-conntrack-check.sh
+EOF
+  write_with_diff '/etc/systemd/system/vpn-conntrack-check.timer' 0644 CONNTRACK_CHECK_CHANGED <<'EOF'
+[Unit]
+Description=Periodically check nf_conntrack table usage
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+EOF
+  echo_ok "conntrack 使用率监控已配置（每 5 分钟检查，默认阈值 80%，journalctl -t vpn-conntrack 查看告警）"
+
   echo_info "配置物理网卡 fq qdisc 与 RPS..."
   write_with_diff '/usr/local/sbin/vpn-network-tuning.sh' 0755 NETWORK_SCRIPT_CHANGED <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
 # 与 rps_sock_flow_entries 保持一致，各队列 rps_flow_cnt 之和不超过该值
 SOCK_FLOW_ENTRIES=65536
 
+# 生成 RPS/XPS 的 CPU 掩码：CPU0 留给系统/中断处理，只置位 CPU1..N-1
+build_cpu_mask() {
+    local count=$1
+    local mask="" remaining top
+    if [ "$count" -le 1 ]; then
+        return 1
+    fi
+    if [ "$count" -ge 4 ]; then
+        # 低 4 位仅置位 CPU1-3（bit0 留空），即 0xe
+        mask="e"
+        remaining=$((count - 4))
+    elif [ "$count" -eq 2 ]; then
+        echo "2"
+        return 0
+    else
+        echo "6"
+        return 0
+    fi
+    while [ "$remaining" -gt 0 ]; do
+        if [ "$remaining" -ge 4 ]; then
+            mask="f${mask}"
+            remaining=$((remaining - 4))
+        else
+            case "$remaining" in
+                1) top="1" ;;
+                2) top="3" ;;
+                *) top="7" ;;
+            esac
+            mask="${top}${mask}"
+            remaining=0
+        fi
+    done
+    echo "$mask"
+    return 0
+}
+
 cpu_count=$(nproc)
 cpu_mask=""
-full_nibbles=$((cpu_count / 4))
-remainder=$((cpu_count % 4))
-
-if [ "$remainder" -gt 0 ]; then
-    printf -v cpu_mask '%x' "$(( (1 << remainder) - 1 ))"
+if [ "$cpu_count" -gt 1 ]; then
+    cpu_mask=$(build_cpu_mask "$cpu_count" 2>/dev/null || true)
 fi
-for ((i = 0; i < full_nibbles; i++)); do
-    cpu_mask="${cpu_mask}f"
-done
 
 is_physical_iface() {
     local iface=$1
@@ -623,16 +760,115 @@ default_iface() {
     ip "$1" route show default 2>/dev/null | awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
 }
 
-tune_iface() {
+# 解析默认出口对应的物理网卡：vlan/bond/bridge 等虚拟接口通过 lower_* 递归找到底层物理网卡
+resolve_physical_ifaces() {
     local iface=$1
-    local dir queue rx_count flow_cnt
-    local rx_dirs=() tx_dirs=()
+    local lower target
+
+    if is_physical_iface "$iface"; then
+        echo "$iface"
+        return 0
+    fi
+
+    for lower in "/sys/class/net/$iface"/lower_*; do
+        [ -e "$lower" ] || continue
+        target=$(readlink -f "$lower" 2>/dev/null || true)
+        target=${target##*/}
+        if [ -n "$target" ] && [ "$target" != "$iface" ]; then
+            resolve_physical_ifaces "$target"
+        fi
+    done
+}
+
+apply_fq_qdisc() {
+    local iface=$1
+    local tx_count=$2
+    local root_qdisc parent_prefix="" scanned=0 replaced=0 fq_count=0 parent_idx
+    local item action parent qdisc_items
+
+    root_qdisc=$(tc qdisc show dev "$iface" root 2>/dev/null | awk 'NR == 1 { print $2 }')
+
+    # 多队列网卡的根不是 mq（例如旧版脚本已替换为单个 root fq）时恢复 mq 根，
+    # 避免所有 TX 队列共享同一把 qdisc 锁
+    if [ "$tx_count" -gt 1 ] && [ "$root_qdisc" != "mq" ]; then
+        if tc qdisc replace dev "$iface" root handle 1: mq 2>/dev/null; then
+            root_qdisc="mq"
+            parent_prefix="1:"
+        else
+            echo "[WARN] $iface 恢复 mq 根失败，继续使用现有 qdisc" >&2
+        fi
+    fi
+
+    if [ "$root_qdisc" = "mq" ]; then
+        # 保留 mq 根，只把还不是 fq 的 TX 队列子 qdisc 切换为 fq（BBR + 每队列 fq），重复执行幂等
+        qdisc_items=$(tc qdisc show dev "$iface" 2>/dev/null | awk '
+            $1 == "qdisc" {
+                type = $2
+                parent = ""
+                for (i = 1; i < NF; i++) {
+                    if ($i == "parent") parent = $(i + 1)
+                }
+                if (parent ~ /^(:|[0-9]+:)[0-9]+$/) {
+                    print (type == "fq" ? "skip" : "replace") "|" parent
+                }
+            }
+        ')
+        for item in $qdisc_items; do
+            [ -n "$item" ] || continue
+            action=${item%%|*}
+            parent=${item#*|}
+            scanned=$((scanned + 1))
+            if [ "$action" = "skip" ]; then
+                fq_count=$((fq_count + 1))
+                continue
+            fi
+            if ! tc qdisc replace dev "$iface" parent "$parent" fq; then
+                echo "[WARN] $iface 队列 $parent 应用 fq 失败" >&2
+                return 1
+            fi
+            replaced=$((replaced + 1))
+        done
+
+        # 兜底：解析不到现有子队列 qdisc 时，按 TX 队列序号处理
+        if [ "$scanned" -eq 0 ]; then
+            if [ -z "$parent_prefix" ]; then
+                parent_prefix=":"
+            fi
+            for ((parent_idx = 1; parent_idx <= tx_count; parent_idx++)); do
+                scanned=$((scanned + 1))
+                if ! tc qdisc replace dev "$iface" parent "${parent_prefix}${parent_idx}" fq; then
+                    echo "[WARN] $iface 队列 ${parent_prefix}${parent_idx} 应用 fq 失败" >&2
+                    return 1
+                fi
+                replaced=$((replaced + 1))
+            done
+        fi
+
+        if [ "$scanned" -eq 0 ]; then
+            echo "[WARN] $iface 为 mq 根但没有可配置的 TX 队列" >&2
+            return 1
+        fi
+        echo "[OK] $iface 已保留 mq 根（${fq_count} 个队列已是 fq，本次切换 ${replaced} 个）"
+        return 0
+    fi
+
+    if [ "$root_qdisc" = "fq" ]; then
+        echo "[OK] $iface 已使用 root fq qdisc"
+        return 0
+    fi
 
     if ! tc qdisc replace dev "$iface" root fq; then
         echo "[WARN] $iface 应用 fq qdisc 失败" >&2
         return 1
     fi
-    echo "[OK] $iface 已应用 fq qdisc"
+    echo "[OK] $iface 已应用 root fq qdisc"
+    return 0
+}
+
+tune_iface() {
+    local iface=$1
+    local dir queue rx_count flow_cnt
+    local rx_dirs=() tx_dirs=()
 
     for dir in "/sys/class/net/$iface"/queues/rx-*; do
         if [ -d "$dir" ]; then rx_dirs+=("$dir"); fi
@@ -641,25 +877,44 @@ tune_iface() {
         if [ -d "$dir" ]; then tx_dirs+=("$dir"); fi
     done
 
+    if ! apply_fq_qdisc "$iface" "${#tx_dirs[@]}"; then
+        return 1
+    fi
+
     rx_count=${#rx_dirs[@]}
+    local rx_queue_count=$rx_count
     if [ "$rx_count" -eq 0 ]; then rx_count=1; fi
     flow_cnt=$((SOCK_FLOW_ENTRIES / rx_count))
 
-    for dir in "${rx_dirs[@]}"; do
-        queue=$(basename "$dir")
-        if ! { echo "$cpu_mask" > "$dir/rps_cpus"; } 2>/dev/null; then
-            echo "[WARN] $iface/$queue RPS CPU 配置不可写，已跳过" >&2
+    if [ -z "$cpu_mask" ]; then
+        echo "[OK] $iface 单核环境，跳过 RPS/XPS 配置"
+    else
+        # 仅当硬件 RX 队列少于 CPU 数时启用 RPS；否则硬件 RSS 已分发，RPS 只会增加软中断开销
+        if [ "$rx_queue_count" -gt 0 ] && [ "$rx_count" -lt "$cpu_count" ]; then
+            for dir in "${rx_dirs[@]}"; do
+                queue=$(basename "$dir")
+                if ! { echo "$cpu_mask" > "$dir/rps_cpus"; } 2>/dev/null; then
+                    echo "[WARN] $iface/$queue RPS CPU 配置不可写，已跳过" >&2
+                fi
+                if ! { echo "$flow_cnt" > "$dir/rps_flow_cnt"; } 2>/dev/null; then
+                    echo "[WARN] $iface/$queue RPS flow count 配置不可写，已跳过" >&2
+                fi
+            done
+            echo "[OK] $iface 已为 ${rx_queue_count} 个 RX 队列启用 RPS（CPU 掩码 ${cpu_mask}）"
+        elif [ "$rx_queue_count" -eq 0 ]; then
+            echo "[WARN] $iface 未找到 RX 队列，跳过 RPS" >&2
+        else
+            echo "[OK] $iface RX 队列数 ${rx_queue_count} >= CPU 数 ${cpu_count}，跳过 RPS（保留硬件 RSS）"
         fi
-        if ! { echo "$flow_cnt" > "$dir/rps_flow_cnt"; } 2>/dev/null; then
-            echo "[WARN] $iface/$queue RPS flow count 配置不可写，已跳过" >&2
-        fi
-    done
-    for dir in "${tx_dirs[@]}"; do
-        queue=$(basename "$dir")
-        if ! { echo "$cpu_mask" > "$dir/xps_cpus"; } 2>/dev/null; then
-            echo "[WARN] $iface/$queue XPS CPU 配置不可写，已跳过" >&2
-        fi
-    done
+
+        for dir in "${tx_dirs[@]}"; do
+            queue=$(basename "$dir")
+            if ! { echo "$cpu_mask" > "$dir/xps_cpus"; } 2>/dev/null; then
+                echo "[WARN] $iface/$queue XPS CPU 配置不可写，已跳过" >&2
+            fi
+        done
+        echo "[OK] $iface 已为 ${#tx_dirs[@]} 个 TX 队列配置 XPS（CPU 掩码 ${cpu_mask}）"
+    fi
     return 0
 }
 
@@ -673,11 +928,40 @@ if [ "$iface6" = "$iface4" ]; then
     iface6=""
 fi
 
+# 默认出口可能是 bond/bridge/VLAN/tun 等虚拟接口：解析到底层物理网卡；
+# 无法解析（如 tun/wireguard）时退化为遍历所有物理网卡，避免只告警不调优
+target_ifaces=""
+need_fallback=0
+for src_iface in "$iface4" "$iface6"; do
+    [ -n "$src_iface" ] || continue
+    resolved=$(resolve_physical_ifaces "$src_iface" | awk 'NF && !seen[$0]++')
+    if [ -n "$resolved" ]; then
+        target_ifaces="${target_ifaces}${resolved}
+"
+    else
+        echo "[WARN] 默认出口 $src_iface 未解析到物理网卡，将遍历所有物理网卡" >&2
+        need_fallback=1
+    fi
+done
+
+if [ "$need_fallback" -eq 1 ] || [ -z "$target_ifaces" ]; then
+    for net_dir in /sys/class/net/*; do
+        [ -d "$net_dir/device" ] || continue
+        target_ifaces="${target_ifaces}${net_dir##*/}
+"
+    done
+fi
+target_ifaces=$(printf '%s' "$target_ifaces" | awk 'NF && !seen[$0]++')
+
+if [ -z "$target_ifaces" ]; then
+    echo "[WARN] 未找到可调优的物理网卡，跳过 qdisc/RPS 配置" >&2
+    exit 0
+fi
+
 configured=0
-for iface in "$iface4" "$iface6"; do
-    [ -n "$iface" ] || continue
+for iface in $target_ifaces; do
     if ! is_physical_iface "$iface"; then
-        echo "[WARN] 默认出口 $iface 不是可配置的物理网卡，已跳过" >&2
+        echo "[WARN] $iface 不是可配置的物理网卡，已跳过" >&2
         continue
     fi
     if tune_iface "$iface"; then
@@ -685,7 +969,7 @@ for iface in "$iface4" "$iface6"; do
     fi
 done
 
-echo "[OK] 已为 $configured 张物理网卡配置 RPS"
+echo "[OK] 已为 $configured 张物理网卡配置 qdisc/RPS/XPS"
 EOF
   write_with_diff '/etc/systemd/system/vpn-network-tuning.service' 0644 NETWORK_SERVICE_CHANGED <<EOF
 [Unit]
@@ -703,15 +987,49 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
 
+  # 网卡重建、netplan apply、驱动重载后由各网络管理器的 up/routable 事件重新应用调优
+  echo_info "配置网络事件钩子（网卡重建/驱动重载后自动重新应用调优）..."
+  write_with_diff '/etc/network/if-up.d/90-vpn-network-tuning' 0755 NETWORK_HOOK_CHANGED <<'EOF'
+#!/bin/sh
+[ -x /usr/local/sbin/vpn-network-tuning.sh ] || exit 0
+/usr/local/sbin/vpn-network-tuning.sh >/dev/null 2>&1 || true
+exit 0
+EOF
+  write_with_diff '/etc/NetworkManager/dispatcher.d/90-vpn-network-tuning' 0755 NETWORK_HOOK_CHANGED <<'EOF'
+#!/bin/sh
+case "${2:-}" in
+    up|dhcp4-change|dhcp6-change|connectivity-change) ;;
+    *) exit 0 ;;
+esac
+[ -x /usr/local/sbin/vpn-network-tuning.sh ] || exit 0
+/usr/local/sbin/vpn-network-tuning.sh >/dev/null 2>&1 || true
+exit 0
+EOF
+  write_with_diff '/etc/networkd-dispatcher/routable.d/50-vpn-network-tuning' 0755 NETWORK_HOOK_CHANGED <<'EOF'
+#!/bin/sh
+[ -x /usr/local/sbin/vpn-network-tuning.sh ] || exit 0
+/usr/local/sbin/vpn-network-tuning.sh >/dev/null 2>&1 || true
+exit 0
+EOF
+  echo_ok "网络事件钩子已配置（ifupdown / NetworkManager / networkd-dispatcher）"
+
   if ! systemd_running; then
-      echo_err "非 systemd 运行环境（容器/CI），跳过网络调优服务的启用与启动；unit 文件已写入，重启进入 systemd 后生效"
+      echo_err "非 systemd 运行环境（容器/CI），跳过网络调优服务与 conntrack 监控定时器的启用和启动；unit 文件已写入，重启进入 systemd 后生效"
   else
-      if [ "$NETWORK_SERVICE_CHANGED" -eq 1 ] || [ "$DOCKER_DROPIN_CHANGED" -eq 1 ]; then
+      if [ "$NETWORK_SERVICE_CHANGED" -eq 1 ] || [ "$DOCKER_DROPIN_CHANGED" -eq 1 ] || [ "$CONNTRACK_CHECK_CHANGED" -eq 1 ]; then
           systemctl daemon-reload || echo_err "systemctl daemon-reload 失败（稍后重启仍会加载 unit 文件）"
       fi
       systemctl enable vpn-network-tuning.service || echo_err "vpn-network-tuning.service 启用失败"
+      systemctl enable vpn-conntrack-check.timer || echo_err "vpn-conntrack-check.timer 启用失败"
+      if [ "$CONNTRACK_CHECK_CHANGED" -eq 1 ] || ! systemctl is-active --quiet vpn-conntrack-check.timer; then
+          if systemctl restart vpn-conntrack-check.timer; then
+              echo_ok "conntrack 监控定时器已启动"
+          else
+              echo_err "vpn-conntrack-check.timer 启动失败（查看: journalctl -u vpn-conntrack-check.timer）"
+          fi
+      fi
       # 网卡或脚本变化时重启；服务未运行时也启动。失败只告警，不中断整体优化
-      if [ "$NETWORK_SCRIPT_CHANGED" -eq 1 ] || [ "$NETWORK_SERVICE_CHANGED" -eq 1 ] || ! systemctl is-active --quiet vpn-network-tuning.service; then
+      if [ "$NETWORK_SCRIPT_CHANGED" -eq 1 ] || [ "$NETWORK_SERVICE_CHANGED" -eq 1 ] || [ "$NETWORK_HOOK_CHANGED" -eq 1 ] || ! systemctl is-active --quiet vpn-network-tuning.service; then
           if systemctl restart vpn-network-tuning.service; then
               echo_ok "网络调优服务已应用"
           else
