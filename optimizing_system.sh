@@ -19,6 +19,9 @@
 
 set -euo pipefail
 
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
 # --- 颜色定义 ---
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -30,6 +33,18 @@ echo_info() { echo -e "${CYAN}[INFO]${NC} $1"; }
 echo_ok()   { echo -e "${GREEN}[OK]${NC} $1"; }
 echo_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 echo_err()  { echo -e "${RED}[ERROR]${NC} $1"; }
+
+# 防止脚本被中断时在 /tmp 残留 mktemp 文件
+declare -a TEMP_FILES=()
+cleanup_temp_files() {
+    local f
+    for f in "${TEMP_FILES[@]}"; do
+        [ -n "$f" ] && rm -f -- "$f"
+    done
+}
+trap cleanup_temp_files EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 wait_for_apt_lock() {
   command -v fuser >/dev/null 2>&1 || return 0
@@ -66,39 +81,76 @@ sanitize_apt_sources() {
     if grep -qiE 'ftp\.sjtu\.edu\.cn|mirror\.sjtu\.edu\.cn|mirrors\.sjtu\.edu\.cn' "$file"; then
       echo_info "检测到失效的上海交大 APT 源，正在替换为 USTC 镜像..."
       # 备份放在 .bak 后缀下，APT 只读取 .list/.sources，不会重复加载
-      cp -a "$file" "$file.bak.$(date +%Y%m%d%H%M%S)"
-      sed -i \
+      if ! cp -a "$file" "$file.bak.$(date +%Y%m%d%H%M%S)"; then
+          echo_warn "备份 $file 失败，跳过该文件替换"
+          continue
+      fi
+      if ! sed -i \
         -e 's#https\?://ftp\.sjtu\.edu\.cn/debian#https://mirrors.ustc.edu.cn/debian#g' \
         -e 's#https\?://mirror\.sjtu\.edu\.cn/debian#https://mirrors.ustc.edu.cn/debian#g' \
         -e 's#https\?://mirrors\.sjtu\.edu\.cn/debian#https://mirrors.ustc.edu.cn/debian#g' \
-        "$file"
+        "$file"; then
+          echo_warn "替换 $file 中的失效 APT 源失败，请手动处理"
+      fi
     fi
   done
+}
+
+# 首次覆盖已有系统配置时，将原始文件保存到固定备份目录（只保留一份，不随重复执行累积）
+BACKUP_DIR="/var/backups/renkx"
+
+backup_file_once() {
+  local target=$1
+  local backup="$BACKUP_DIR/${target#/}"
+  [ -f "$target" ] || return 0
+  [ -e "$backup" ] && return 0
+  if mkdir -p "$(dirname "$backup")" && cp -a -- "$target" "$backup"; then
+      echo_info "已备份原文件到: $backup"
+  else
+      echo_warn "备份原文件失败: $target"
+  fi
+  return 0
 }
 
 write_with_diff() {
   local target=$1
   local mode=$2
   local changed_var=$3
-  local temp
-  temp=$(mktemp)
+  local temp target_dir
+  target_dir=$(dirname "$target")
+  mkdir -p "$target_dir"
+  # 临时文件放在目标同目录，写好后 chmod + mv 原子替换，避免中途被中断留下半截配置
+  temp=$(mktemp "$target_dir/.renkx-write.XXXXXX") || {
+      echo_err "无法创建临时文件: $target_dir"
+      return 1
+  }
+  TEMP_FILES+=("$temp")
   cat > "$temp"
-  # 目标目录可能不存在（如裸系统未装 udev 时的 /etc/udev/rules.d），先补建再 install
-  mkdir -p "$(dirname "$target")"
 
   if [ -f "$target" ] && cmp -s "$target" "$temp"; then
       echo_info "$target 内容未变化"
-  else
-      if [ -f "$target" ]; then
-          echo_info "$target 将发生变化:"
-          diff -u "$target" "$temp" || true
-      else
-          echo_info "新建配置文件: $target"
-      fi
-      install -m "$mode" "$temp" "$target"
-      printf -v "$changed_var" 1
+      rm -f -- "$temp"
+      return 0
   fi
-  rm -f "$temp"
+
+  if [ -f "$target" ]; then
+      echo_info "$target 将发生变化:"
+      diff -u "$target" "$temp" || true
+      backup_file_once "$target"
+  else
+      echo_info "新建配置文件: $target"
+  fi
+  chmod "$mode" "$temp" || {
+      echo_err "设置临时文件权限失败: $target"
+      rm -f -- "$temp"
+      return 1
+  }
+  if ! mv -f -- "$temp" "$target"; then
+      echo_err "原子替换失败: $target"
+      rm -f -- "$temp"
+      return 1
+  fi
+  printf -v "$changed_var" 1
 }
 
 # systemd 是否作为 PID 1 运行。容器/CI 等非 systemd 环境下，配置文件仍会写入并
@@ -140,6 +192,12 @@ if [ -r /etc/os-release ]; then
             exit 1
         fi
     fi
+else
+    echo_err "无法读取 /etc/os-release，无法识别操作系统"
+    if [ "${OPTIMIZE_FORCE:-0}" != "1" ]; then
+        echo_err "仅在明确目标机器上设置 OPTIMIZE_FORCE=1 后继续。"
+        exit 1
+    fi
 fi
 
 IP_FORWARD_ENABLED="${IP_FORWARD_ENABLED:-1}"
@@ -161,7 +219,7 @@ if [ "$MEM_MB" -le 600 ]; then
     VM_DIRTY_BACKGROUND_RATIO="5"
     TCP_BUFFER_MAX="16777216" # 16MB：小内存机器更保守，单连接在 200ms RTT 下仍可约 670Mbps
     VM_MIN_FREE="16384"       # 预留 16MB 紧急内存
-    UDP_MEM="8192 16384 32768" # 全局 UDP 内存阈值（页，4K 页约 32/64/128MB）
+    TCP_MAX_ORPHANS="65536"   # 孤儿 socket 上限，按内存档位不低于内核默认量级
 elif [ "$MEM_MB" -le 2048 ]; then
     # 标准级 VPS (512MB - 2GB) - 通用模式
     # 策略：性能与稳定平衡，使用 64MB 缓冲上限
@@ -173,7 +231,7 @@ elif [ "$MEM_MB" -le 2048 ]; then
     VM_DIRTY_BACKGROUND_RATIO="10"
     TCP_BUFFER_MAX="67108864" # 64MB：适合中等内存和跨洲高 RTT 链路
     VM_MIN_FREE="32768"       # 预留 32MB
-    UDP_MEM="16384 32768 65536" # 全局 UDP 内存阈值（页，4K 页约 64/128/256MB）
+    TCP_MAX_ORPHANS="131072"
 else
     # 高性能服务器 (> 2GB) - 极速模式
     # 策略：释放性能，尽量多用物理内存
@@ -185,7 +243,23 @@ else
     VM_DIRTY_BACKGROUND_RATIO="10"
     TCP_BUFFER_MAX="134217728" # 128MB：适合高带宽、长 RTT VPS，不预分配给每条连接
     VM_MIN_FREE="65536"       # 预留 64MB
-    UDP_MEM="32768 65536 131072" # 全局 UDP 内存阈值（页，4K 页约 128/256/512MB）
+    TCP_MAX_ORPHANS="262144"
+fi
+
+# 全局 TCP/UDP 内存水位（单位页）：按总内存页数计算（12.5% / 18.75% / 25%），
+# 略高于内核默认比例（约 9% / 12% / 18%），避免固定页数在大内存机器上反而低于内核默认值
+PAGE_SIZE_BYTES=$(getconf PAGESIZE 2>/dev/null || echo 4096)
+case "$PAGE_SIZE_BYTES" in ''|*[!0-9]*) PAGE_SIZE_BYTES=4096 ;; esac
+TOTAL_PAGES=$(( MEM_MB * 1024 * 1024 / PAGE_SIZE_BYTES ))
+TCP_MEM="$(( TOTAL_PAGES * 125 / 1000 )) $(( TOTAL_PAGES * 1875 / 10000 )) $(( TOTAL_PAGES * 25 / 100 ))"
+UDP_MEM="$TCP_MEM"
+
+# RPS 全局 flow 表：单核环境不会启用 RPS，写成 0 避免无谓分配
+CPU_COUNT=$(nproc 2>/dev/null || echo 1)
+case "$CPU_COUNT" in ''|*[!0-9]*|0) CPU_COUNT=1 ;; esac
+RPS_SOCK_FLOW_ENTRIES=65536
+if [ "$CPU_COUNT" -le 1 ]; then
+    RPS_SOCK_FLOW_ENTRIES=0
 fi
 
 # conntrack 超时（主 sysctl 文件与 udev 重应用脚本共用）
@@ -204,6 +278,7 @@ NF_TIMEOUT_TIME_WAIT=120
 # 让 getaddrinfo 优先返回 IPv4：取消注释或修正 precedence 行，缺失时追加；可重复执行
 prefer_ipv4_gai() {
   local gai=/etc/gai.conf
+  backup_file_once "$gai"
   touch "$gai"
   sed -i -E 's/^[[:space:]]*#?[[:space:]]*precedence[[:space:]]+::ffff:0:0\/96.*$/precedence ::ffff:0:0\/96  100/' "$gai"
   if ! grep -qE '^precedence[[:space:]]+::ffff:0:0/96' "$gai"; then
@@ -350,9 +425,9 @@ net.ipv4.tcp_recovery=1
 # 适度容忍跨境链路乱序，避免对正常乱序误判重传
 net.ipv4.tcp_reordering=3
 # 开启 RPS 相关的流控制，有助于在多核 CPU 上均匀分发网络压力
-net.core.rps_sock_flow_entries=65536
-# 缩短孤儿连接重试次数，但保留少量重试，避免代理上游短暂抖动时过早断开
-net.ipv4.tcp_orphan_retries=3
+net.core.rps_sock_flow_entries=$RPS_SOCK_FLOW_ENTRIES
+# 孤儿连接重试次数保持内核默认的 8 次，避免跨境链路短暂丢包时过早丢弃尾部数据
+net.ipv4.tcp_orphan_retries=8
 
 # =========================
 # Google BBR 专属优化 (关键)
@@ -362,16 +437,19 @@ $BBR_CONFIG
 # =========================
 # TCP 缓冲区与内存管理
 # =========================
-# 注意：根据内存动态计算，否则太大会有网络延迟，太小又跑不满带宽
-net.ipv4.tcp_rmem=4096 87380 $TCP_BUFFER_MAX
+# 注意：单连接上限根据内存动态计算，否则太大会有网络延迟，太小又跑不满带宽；
+# 初始接收缓冲默认值保持 131072，不低于内核默认，避免高 RTT 短连接起步窗口反而变小
+net.ipv4.tcp_rmem=4096 131072 $TCP_BUFFER_MAX
 net.ipv4.tcp_wmem=4096 65536 $TCP_BUFFER_MAX
 net.core.rmem_max=$TCP_BUFFER_MAX
 net.core.wmem_max=$TCP_BUFFER_MAX
+# 全局 TCP 内存水位（单位页，按总内存页数比例计算），配合较大的单连接缓冲上限，
+# 避免高并发时过早进入 TCP 内存压力；kernel 在压力区间仍会限制自动调优窗口
+net.ipv4.tcp_mem=$TCP_MEM
 # 内存合并限制，减少碎片
 net.ipv4.tcp_collapse_max_bytes=6291456
-# 降低缓冲区未发送数据阈值，减少 Bufferbloat (延迟优化关键)
-# BBR 配合此项可以显著降低大流量时的网页访问延迟
-net.ipv4.tcp_notsent_lowat=16384
+# 降低缓冲区未发送数据阈值，减少 Bufferbloat 同时兼顾高带宽单流吞吐
+net.ipv4.tcp_notsent_lowat=65536
 # 自动调节接收缓冲，适应长距离传输
 net.ipv4.tcp_moderate_rcvbuf=1
 
@@ -405,8 +483,8 @@ net.ipv4.tcp_syn_retries=5
 net.ipv4.tcp_synack_retries=5
 # 加大 SYN 队列，防止握手阶段丢包
 net.ipv4.tcp_max_syn_backlog=65535
-# 增加最大孤儿连接数，防止大量连接断开时报错
-net.ipv4.tcp_max_orphans=65535
+# 增加最大孤儿连接数（按内存档位设置，避免大内存机器上固定值 65535 反而低于内核默认）
+net.ipv4.tcp_max_orphans=$TCP_MAX_ORPHANS
 # 增加 TIME_WAIT 桶大小
 net.ipv4.tcp_max_tw_buckets=262144
 # 队列满时不要直接 Reset，而是丢弃包让客户端重试 (0)，增加鲁棒性
@@ -447,7 +525,7 @@ net.core.rmem_default=262144
 net.core.wmem_default=262144
 # 提高单 socket 控制消息/辅助缓冲上限（旧内核默认约 20KB，新内核默认 128KB）
 net.core.optmem_max=262144
-# 全局 UDP 内存上限（单位页，按内存档位设置），避免大量 QUIC/Hysteria socket 缓冲分配失败
+# 全局 UDP 内存上限（单位页，按总内存页数比例动态计算），避免大量 QUIC/Hysteria socket 缓冲分配失败
 net.ipv4.udp_mem=$UDP_MEM
 
 # =========================
@@ -525,9 +603,12 @@ EOF
       CONNTRACK_BUILTIN=1
   fi
 
-  # 尝试立即修改当前环境，并回读确认是否生效
+  # 尝试立即修改当前环境，并回读确认是否生效（已是目标值时不重复写入，避免无谓触发 hash 表调整）
   if [ -f "$HASHSIZE_PATH" ]; then
-      if echo "$TARGET_HASHSIZE" > "$HASHSIZE_PATH" 2>/dev/null && [ "$(cat "$HASHSIZE_PATH")" = "$TARGET_HASHSIZE" ]; then
+      current_hashsize=$(cat "$HASHSIZE_PATH" 2>/dev/null || true)
+      if [ "$current_hashsize" = "$TARGET_HASHSIZE" ]; then
+          echo_ok "当前 hashsize 已是目标值 $TARGET_HASHSIZE，无需调整"
+      elif echo "$TARGET_HASHSIZE" > "$HASHSIZE_PATH" 2>/dev/null && [ "$(cat "$HASHSIZE_PATH" 2>/dev/null || true)" = "$TARGET_HASHSIZE" ]; then
           echo_ok "当前 hashsize 已提升至 $TARGET_HASHSIZE"
       else
           echo_err "当前 hashsize 写入失败或未生效，将在重启或模块重新加载时应用"
@@ -558,6 +639,9 @@ EOF
                   GRUB_PARAM_EXISTS=1
               fi
           done
+
+          GRUB_NEED_UPDATE=0
+          GRUB_UPDATE_OK=1
           if [ "$GRUB_PARAM_EXISTS" -eq 1 ]; then
               echo_info "GRUB 配置中已存在 nf_conntrack.hashsize 启动参数，跳过写入"
           else
@@ -566,13 +650,29 @@ EOF
 GRUB_CMDLINE_LINUX="\${GRUB_CMDLINE_LINUX:-} nf_conntrack.hashsize=$TARGET_HASHSIZE"
 EOF
               if [ "$GRUB_DROPIN_CHANGED" -eq 1 ]; then
+                  GRUB_NEED_UPDATE=1
                   if update_grub_config >/dev/null 2>&1; then
-                      echo_ok "已更新 GRUB，重启后 nf_conntrack.hashsize=$TARGET_HASHSIZE 生效"
+                      GRUB_UPDATE_OK=1
                   else
-                      echo_warn "GRUB 更新失败，请手动运行 update-grub 使 hashsize 启动参数生效"
+                      GRUB_UPDATE_OK=0
+                      echo_warn "GRUB 更新失败，请手动运行 update-grub（查看错误输出）使 hashsize 启动参数生效"
                   fi
               else
-                  echo_ok "GRUB hashsize 启动参数未变化，无需更新 GRUB"
+                  echo_ok "GRUB hashsize 启动参数未变化，校验当前 grub.cfg"
+              fi
+          fi
+
+          # 只要 nf_conntrack 是内核内置模块，每次执行都回读 grub.cfg 确认参数实际存在
+          # （包括 drop-in 未变化、或手动配置了参数的情况），防止 grub.cfg 被外部覆盖后无提醒
+          if [ "$GRUB_UPDATE_OK" -eq 1 ]; then
+              if grep -qsE "(^|[[:space:]\"'])nf_conntrack\.hashsize=${TARGET_HASHSIZE}([[:space:]\"']|$)" /boot/grub/grub.cfg; then
+                  if [ "$GRUB_NEED_UPDATE" -eq 1 ]; then
+                      echo_ok "已更新 GRUB，重启后 nf_conntrack.hashsize=$TARGET_HASHSIZE 生效"
+                  else
+                      echo_ok "已确认 /boot/grub/grub.cfg 含 nf_conntrack.hashsize=$TARGET_HASHSIZE"
+                  fi
+              else
+                  echo_warn "未在 /boot/grub/grub.cfg 中确认到 nf_conntrack.hashsize=$TARGET_HASHSIZE；请检查 GRUB 是否加载 /etc/default/grub.d/*.cfg，必要时运行 update-grub 或手动写入 GRUB_CMDLINE_LINUX 后重试"
               fi
           fi
       else
@@ -597,6 +697,9 @@ EOF
 #!/usr/bin/env bash
 set -u
 
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
 CONNTRACK_MAX="$CONNTRACK_MAX"
 TARGET_HASHSIZE="$TARGET_HASHSIZE"
 
@@ -609,7 +712,10 @@ if [ -d /proc/sys/net/netfilter ]; then
 fi
 
 if [ -f /sys/module/nf_conntrack/parameters/hashsize ]; then
-    echo "\$TARGET_HASHSIZE" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
+    current_hashsize=\$(cat /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true)
+    if [ "\$current_hashsize" != "\$TARGET_HASHSIZE" ]; then
+        echo "\$TARGET_HASHSIZE" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
+    fi
 fi
 EOF
 
@@ -652,6 +758,9 @@ EOF
   write_with_diff '/usr/local/sbin/vpn-conntrack-check.sh' 0755 CONNTRACK_CHECK_CHANGED <<'EOF'
 #!/usr/bin/env bash
 set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 
 COUNT_FILE=/proc/sys/net/netfilter/nf_conntrack_count
 MAX_FILE=/proc/sys/net/netfilter/nf_conntrack_max
@@ -696,7 +805,7 @@ Persistent=false
 [Install]
 WantedBy=timers.target
 EOF
-  echo_ok "conntrack 使用率监控已配置（每 5 分钟检查，默认阈值 80%，journalctl -t vpn-conntrack 查看告警）"
+  echo_ok "conntrack 使用率监控已配置（每 5 分钟检查，默认阈值 80%，journalctl -u vpn-conntrack-check.service 查看告警）"
 
   echo_info "配置物理网卡 fq qdisc 与 RPS..."
   write_with_diff '/usr/local/sbin/vpn-network-tuning.sh' 0755 NETWORK_SCRIPT_CHANGED <<'EOF'
@@ -705,6 +814,27 @@ set -euo pipefail
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+
+for required_cmd in ip tc nproc; do
+    if ! command -v "$required_cmd" >/dev/null 2>&1; then
+        echo "[ERROR] 缺少依赖命令: $required_cmd（请安装 iproute2/coreutils）" >&2
+        exit 1
+    fi
+done
+
+# 并发执行保护：网络事件钩子与 systemd 服务可能同时触发，拿不到锁直接跳过
+lock_file="/run/vpn-network-tuning.lock"
+if [ ! -d /run ]; then
+    lock_file="/tmp/vpn-network-tuning.lock"
+fi
+if command -v flock >/dev/null 2>&1; then
+    if { exec 9>"$lock_file"; } 2>/dev/null; then
+        if ! flock -n 9; then
+            echo "[INFO] 已有网络调优实例在运行，跳过本次执行"
+            exit 0
+        fi
+    fi
+fi
 
 # 与 rps_sock_flow_entries 保持一致，各队列 rps_flow_cnt 之和不超过该值
 SOCK_FLOW_ENTRIES=65536
@@ -743,6 +873,38 @@ build_cpu_mask() {
     done
     echo "$mask"
     return 0
+}
+
+# 将 CPU 编号列表转换为十六进制 CPU 掩码（逐 nibble 构造，避免大核数下的位移溢出）
+build_mask_from_cpus() {
+    local max_cpu=0 cpu top_nibble i nibble bit_offset bit mask=""
+    for cpu in "$@"; do
+        if [ "$cpu" -gt "$max_cpu" ]; then
+            max_cpu=$cpu
+        fi
+    done
+    top_nibble=$(( max_cpu / 4 ))
+    for ((i = top_nibble; i >= 0; i--)); do
+        nibble=0
+        for cpu in "$@"; do
+            if [ "$cpu" -ge "$(( i * 4 ))" ] && [ "$cpu" -lt "$(( i * 4 + 4 ))" ]; then
+                bit_offset=$(( cpu - i * 4 ))
+                case "$bit_offset" in
+                    0) bit=1 ;;
+                    1) bit=2 ;;
+                    2) bit=4 ;;
+                    *) bit=8 ;;
+                esac
+                nibble=$(( nibble | bit ))
+            fi
+        done
+        printf -v nibble '%x' "$nibble"
+        mask="${mask}${nibble}"
+    done
+    while [ "${#mask}" -gt 1 ] && [ "${mask#0}" != "$mask" ]; do
+        mask=${mask#0}
+    done
+    echo "${mask:-0}"
 }
 
 cpu_count=$(nproc)
@@ -868,6 +1030,7 @@ apply_fq_qdisc() {
 tune_iface() {
     local iface=$1
     local dir queue rx_count flow_cnt
+    local tx_queue_count available_cpus queue_index cpu_bits xps_mask cpu
     local rx_dirs=() tx_dirs=()
 
     for dir in "/sys/class/net/$iface"/queues/rx-*; do
@@ -878,7 +1041,7 @@ tune_iface() {
     done
 
     if ! apply_fq_qdisc "$iface" "${#tx_dirs[@]}"; then
-        return 1
+        echo "[WARN] $iface fq qdisc 配置失败，继续配置 RPS/XPS" >&2
     fi
 
     rx_count=${#rx_dirs[@]}
@@ -887,6 +1050,15 @@ tune_iface() {
     flow_cnt=$((SOCK_FLOW_ENTRIES / rx_count))
 
     if [ -z "$cpu_mask" ]; then
+        # 单核环境不启用软件 RPS/XPS，并清理旧配置可能遗留的掩码
+        for dir in "${rx_dirs[@]}"; do
+            queue=$(basename "$dir")
+            { echo 0 > "$dir/rps_cpus"; } 2>/dev/null || echo "[WARN] $iface/$queue RPS CPU 配置不可写，已跳过" >&2
+        done
+        for dir in "${tx_dirs[@]}"; do
+            queue=$(basename "$dir")
+            { echo 0 > "$dir/xps_cpus"; } 2>/dev/null || echo "[WARN] $iface/$queue XPS CPU 配置不可写，已跳过" >&2
+        done
         echo "[OK] $iface 单核环境，跳过 RPS/XPS 配置"
     else
         # 仅当硬件 RX 队列少于 CPU 数时启用 RPS；否则硬件 RSS 已分发，RPS 只会增加软中断开销
@@ -904,28 +1076,54 @@ tune_iface() {
         elif [ "$rx_queue_count" -eq 0 ]; then
             echo "[WARN] $iface 未找到 RX 队列，跳过 RPS" >&2
         else
-            echo "[OK] $iface RX 队列数 ${rx_queue_count} >= CPU 数 ${cpu_count}，跳过 RPS（保留硬件 RSS）"
+            # 跳过 RPS 时清理旧配置可能遗留的 rps_cpus，确保关闭软件 RPS、保留硬件 RSS
+            for dir in "${rx_dirs[@]}"; do
+                queue=$(basename "$dir")
+                if ! { echo 0 > "$dir/rps_cpus"; } 2>/dev/null; then
+                    echo "[WARN] $iface/$queue RPS CPU 配置不可写，已跳过" >&2
+                fi
+            done
+            echo "[OK] $iface RX 队列数 ${rx_queue_count} >= CPU 数 ${cpu_count}，跳过 RPS（保留硬件 RSS，已关闭软件 RPS）"
         fi
 
-        for dir in "${tx_dirs[@]}"; do
-            queue=$(basename "$dir")
-            if ! { echo "$cpu_mask" > "$dir/xps_cpus"; } 2>/dev/null; then
-                echo "[WARN] $iface/$queue XPS CPU 配置不可写，已跳过" >&2
-            fi
-        done
-        echo "[OK] $iface 已为 ${#tx_dirs[@]} 个 TX 队列配置 XPS（CPU 掩码 ${cpu_mask}）"
+        tx_queue_count=${#tx_dirs[@]}
+        available_cpus=$((cpu_count - 1))
+        if [ "$tx_queue_count" -le 1 ] || [ "$tx_queue_count" -gt "$available_cpus" ]; then
+            for dir in "${tx_dirs[@]}"; do
+                queue=$(basename "$dir")
+                { echo 0 > "$dir/xps_cpus"; } 2>/dev/null || echo "[WARN] $iface/$queue XPS CPU 配置不可写，已跳过" >&2
+            done
+            echo "[OK] $iface TX 队列数 ${tx_queue_count}（可用 CPU ${available_cpus}），不适合静态 XPS 绑定，已关闭 XPS"
+        else
+            # 按 TX 队列编号把 CPU1..N-1 轮询分配成互斥掩码，避免所有队列共用全 CPU 掩码
+            for dir in "${tx_dirs[@]}"; do
+                queue=$(basename "$dir")
+                queue_index=${queue#tx-}
+                cpu_bits=""
+                for ((cpu = 1; cpu < cpu_count; cpu++)); do
+                    if [ "$(( (cpu - 1) % tx_queue_count ))" -eq "$queue_index" ]; then
+                        cpu_bits="${cpu_bits} ${cpu}"
+                    fi
+                done
+                xps_mask=$(build_mask_from_cpus $cpu_bits)
+                if ! { echo "${xps_mask:-0}" > "$dir/xps_cpus"; } 2>/dev/null; then
+                    echo "[WARN] $iface/$queue XPS CPU 配置不可写，已跳过" >&2
+                fi
+            done
+            echo "[OK] $iface 已为 ${tx_queue_count} 个 TX 队列分配互斥 XPS CPU 掩码"
+        fi
     fi
     return 0
 }
 
 iface4=$(default_iface -4)
-if [ -z "$iface4" ]; then
-    echo "[ERROR] 未找到 IPv4 默认出口网卡" >&2
-    exit 1
-fi
 iface6=$(default_iface -6)
 if [ "$iface6" = "$iface4" ]; then
     iface6=""
+fi
+if [ -z "$iface4" ] && [ -z "$iface6" ]; then
+    echo "[ERROR] 未找到 IPv4/IPv6 默认出口网卡" >&2
+    exit 1
 fi
 
 # 默认出口可能是 bond/bridge/VLAN/tun 等虚拟接口：解析到底层物理网卡；
@@ -975,7 +1173,7 @@ EOF
 [Unit]
 Description=VPN server network tuning
 Wants=network-online.target
-After=network-online.target docker.service containerd.service
+After=network-online.target
 
 [Service]
 Type=oneshot
@@ -986,6 +1184,7 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 EOF
+
 
   # 网卡重建、netplan apply、驱动重载后由各网络管理器的 up/routable 事件重新应用调优
   echo_info "配置网络事件钩子（网卡重建/驱动重载后自动重新应用调优）..."
@@ -1098,8 +1297,11 @@ EOF
   prefer_ipv4_gai
 
   # 清理旧版本写入 /etc/profile 的 ulimit 行；资源限制已由 limits.d 和 pam_limits 提供，不再追加
-  sed -i '/ulimit -SHn/d' /etc/profile
-  sed -i '/ulimit -SHu/d' /etc/profile
+  if [ -f /etc/profile ]; then
+      backup_file_once /etc/profile
+      sed -i '/ulimit -SHn/d' /etc/profile || echo_warn "清理 /etc/profile 中的旧 ulimit 行失败"
+      sed -i '/ulimit -SHu/d' /etc/profile || echo_warn "清理 /etc/profile 中的旧 ulimit 行失败"
+  fi
 
   # 仅在缺失时补充 PAM limits 模块（Debian 默认已包含）
   if [ -f /etc/pam.d/common-session ] && ! grep -q "pam_limits.so" /etc/pam.d/common-session; then
