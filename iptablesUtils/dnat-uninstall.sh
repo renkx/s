@@ -19,6 +19,15 @@ systemctl daemon-reload || { echo "systemd 重新加载失败" >&2; exit 1; }
 
 base=/etc/dnat
 
+# 如果配置路径指向外部文件，卸载时只删除 /etc/dnat，外部配置需要提示用户保留
+external_conf=""
+if [[ -f "$base/config-path" && ! -L "$base/config-path" ]]; then
+    candidate_conf=$(head -n 1 "$base/config-path" 2>/dev/null || true)
+    if [[ -n "$candidate_conf" && $candidate_conf != "$base/conf" && ! $candidate_conf -ef "$base/conf" ]]; then
+        external_conf=$candidate_conf
+    fi
+fi
+
 # 3. 清理 IPv4 规则 (NAT & FORWARD)
 echo "正在清理 IPv4 相关规则..."
 if ! iptables -w -t nat -S PREROUTING >/dev/null || ! iptables -w -S FORWARD >/dev/null; then
@@ -69,6 +78,17 @@ if ! remove_managed_chains iptables || ! remove_managed_chains ip6tables; then
     exit 1
 fi
 
+# 清理 dnatcfg 管理的 TCPMSS clamping 规则（mangle FORWARD）
+for cmd in iptables ip6tables; do
+    if "$cmd" -w -t mangle -S FORWARD >/dev/null 2>&1; then
+        while "$cmd" -w -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN \
+            -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do
+            "$cmd" -w -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN \
+                -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu || exit 1
+        done
+    fi
+done
+
 # 5. 销毁 ipset 集合 (v4 & v6)
 echo "正在清理 ipset 集合..."
 if command -v ipset >/dev/null 2>&1; then
@@ -91,9 +111,17 @@ if [ -L "$base/conf" ]; then
     rm -f "$base/conf"
 fi
 rm -rf "$base"
-rm -f /usr/local/bin/dnat.sh
+rm -f /usr/local/bin/dnat.sh || { echo "无法删除 /usr/local/bin/dnat.sh" >&2; exit 1; }
 
 echo -e "${red}双栈卸载完成！${black}"
-echo "提示：内核转发参数保持开启（以防干扰 Docker），如需关闭请手动执行："
-echo "sysctl -w net.ipv4.ip_forward=0"
-echo "sysctl -w net.ipv6.conf.all.forwarding=0"
+if [ -n "$external_conf" ]; then
+    echo "提示：外部配置文件 $external_conf 未删除；如不再需要请手动清理。"
+fi
+echo "内核转发参数保持开启（关闭可能影响 Docker/其他转发服务）。"
+if command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker 2>/dev/null; then
+    echo "检测到 Docker 正在运行，请勿关闭 ip_forward/ipv6 forwarding。"
+else
+    echo "如确认无 Docker 或其他转发服务，可手动关闭："
+    echo "sysctl -w net.ipv4.ip_forward=0"
+    echo "sysctl -w net.ipv6.conf.all.forwarding=0"
+fi

@@ -15,6 +15,8 @@
 #   LOAD_CONNTRACK=auto|1    默认加载 nf_conntrack，保证 net.netfilter.* 参数本次运行即生效
 #   LOAD_CONNTRACK=0         跳过加载 nf_conntrack（net.netfilter.* 参数将无法生效）
 #   NF_TIMEOUT_ESTABLISHED   已建立连接的 conntrack 超时秒数，默认 43200（12 小时）
+#   NF_TIMEOUT_UDP           nf_conntrack_udp_timeout，默认 30 秒
+#   NF_TIMEOUT_UDP_STREAM    nf_conntrack_udp_timeout_stream，默认 300 秒（QUIC/Hysteria 长连接）
 # ==============================================================================
 
 set -euo pipefail
@@ -273,6 +275,13 @@ fi
 NF_TIMEOUT_CLOSE_WAIT=60
 NF_TIMEOUT_FIN_WAIT=120
 NF_TIMEOUT_TIME_WAIT=120
+# UDP conntrack 超时：默认未回应 30s、已建立流 300s；面向 QUIC/Hysteria 中转可按业务调整
+NF_TIMEOUT_UDP="${NF_TIMEOUT_UDP:-30}"
+NF_TIMEOUT_UDP_STREAM="${NF_TIMEOUT_UDP_STREAM:-300}"
+if ! [[ "$NF_TIMEOUT_UDP" =~ ^[0-9]+$ && "$NF_TIMEOUT_UDP_STREAM" =~ ^[0-9]+$ ]]; then
+    echo_err "NF_TIMEOUT_UDP 和 NF_TIMEOUT_UDP_STREAM 必须是非负整数"
+    exit 1
+fi
 
 # --- 核心优化逻辑 ---
 # 让 getaddrinfo 优先返回 IPv4：取消注释或修正 precedence 行，缺失时追加；可重复执行
@@ -539,6 +548,9 @@ net.netfilter.nf_conntrack_tcp_timeout_established=$NF_TIMEOUT_ESTABLISHED
 net.netfilter.nf_conntrack_tcp_timeout_close_wait=$NF_TIMEOUT_CLOSE_WAIT
 net.netfilter.nf_conntrack_tcp_timeout_fin_wait=$NF_TIMEOUT_FIN_WAIT
 net.netfilter.nf_conntrack_tcp_timeout_time_wait=$NF_TIMEOUT_TIME_WAIT
+# UDP conntrack 超时：提高已建立 UDP 流超时，避免 QUIC/Hysteria 长连接映射过早过期
+net.netfilter.nf_conntrack_udp_timeout=$NF_TIMEOUT_UDP
+net.netfilter.nf_conntrack_udp_timeout_stream=$NF_TIMEOUT_UDP_STREAM
 
 # 虚拟内存优化
 vm.swappiness=$VM_SWAPPINESS
@@ -585,6 +597,8 @@ EOF
   if [ -d /proc/sys/net/netfilter ]; then
       check_sysctl_value net.netfilter.nf_conntrack_max "$CONNTRACK_MAX" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
       check_sysctl_value net.netfilter.nf_conntrack_tcp_timeout_established "$NF_TIMEOUT_ESTABLISHED" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+      check_sysctl_value net.netfilter.nf_conntrack_udp_timeout "$NF_TIMEOUT_UDP" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+      check_sysctl_value net.netfilter.nf_conntrack_udp_timeout_stream "$NF_TIMEOUT_UDP_STREAM" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
   fi
   if [ "$VERIFY_FAILED" -eq 0 ]; then
       echo_ok "关键内核参数回读验证通过"
@@ -709,6 +723,8 @@ if [ -d /proc/sys/net/netfilter ]; then
     sysctl -w net.netfilter.nf_conntrack_tcp_timeout_close_wait=$NF_TIMEOUT_CLOSE_WAIT >/dev/null 2>&1 || true
     sysctl -w net.netfilter.nf_conntrack_tcp_timeout_fin_wait=$NF_TIMEOUT_FIN_WAIT >/dev/null 2>&1 || true
     sysctl -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=$NF_TIMEOUT_TIME_WAIT >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_udp_timeout=$NF_TIMEOUT_UDP >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_udp_timeout_stream=$NF_TIMEOUT_UDP_STREAM >/dev/null 2>&1 || true
 fi
 
 if [ -f /sys/module/nf_conntrack/parameters/hashsize ]; then

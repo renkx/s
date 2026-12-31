@@ -7,6 +7,20 @@ base=/etc/dnat
 [[ $EUID -eq 0 ]] || { echo "Error: 必须以 root 运行" >&2; exit 1; }
 mkdir -p "$base" || exit 1
 
+BACKUP_DIR="/var/backups/renkx"
+backup_file_once() {
+    local target=$1 backup
+    [ -f "$target" ] || return 0
+    backup="$BACKUP_DIR/${target#/}"
+    [ -e "$backup" ] && return 0
+    if mkdir -p "$(dirname "$backup")" && cp -a -- "$target" "$backup"; then
+        echo "已备份原文件到: $backup"
+    else
+        echo "[WARN] 备份原文件失败: $target" >&2
+    fi
+    return 0
+}
+
 valid_ipv4() {
     local a b c d part
     [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
@@ -16,10 +30,48 @@ valid_ipv4() {
     done
 }
 
+valid_ipv6() {
+    local ip=$1 left right part count=0
+    local -a groups=()
+    [[ -n $ip && $ip =~ ^[0-9a-fA-F:]+$ && $ip == *:* ]] || return 1
+    [[ $ip == "::" ]] && return 1
+    if [[ $ip == *::* ]]; then
+        [[ $ip == *:::* ]] && return 1
+        left=${ip%%::*}
+        right=${ip#*::}
+        [[ $right == *::* ]] && return 1
+        if [[ -n $left ]]; then
+            [[ $left == :* || $left == *: ]] && return 1
+            IFS=: read -ra groups <<< "$left"
+            for part in "${groups[@]}"; do
+                [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+                count=$((count + 1))
+            done
+        fi
+        if [[ -n $right ]]; then
+            [[ $right == :* || $right == *: ]] && return 1
+            IFS=: read -ra groups <<< "$right"
+            for part in "${groups[@]}"; do
+                [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+                count=$((count + 1))
+            done
+        fi
+        (( count <= 7 ))
+        return
+    fi
+    [[ $ip == :* || $ip == *: ]] && return 1
+    IFS=: read -ra groups <<< "$ip"
+    for part in "${groups[@]}"; do
+        [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        count=$((count + 1))
+    done
+    (( count == 8 ))
+}
+
 valid_host() {
     local host=$1
     if [[ $host == *:* ]]; then
-        [[ $host =~ ^[0-9a-fA-F:.]+$ ]] && getent hosts "$host" >/dev/null 2>&1
+        valid_ipv6 "$host"
     elif [[ $host =~ ^[0-9.]+$ ]]; then
         valid_ipv4 "$host"
     else
@@ -72,12 +124,30 @@ setupService() {
 
 base=/etc/dnat
 HEADER
-    declare -f valid_ipv4 valid_host load_config_path port_listened ssh_ports >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
+    declare -f valid_ipv4 valid_ipv6 valid_host load_config_path port_listened ssh_ports >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
     cat >> "$service_tmp" <<'SERVICE' || { rm -f "$service_tmp"; return 1; }
 exec 9>"$base/service.lock" || exit 1
 flock -n 9 || { echo "[ERROR] 另一个 dnat 服务正在运行" >&2; exit 1; }
 
 log() { echo "[$(date '+%F %T')] $*" >&2; }
+
+warn_log_interval="${DNAT_WARN_LOG_INTERVAL:-300}"
+case "$warn_log_interval" in ''|*[!0-9]*|0) warn_log_interval=300 ;; esac
+declare -A dns_warn_last=()
+declare -A dig_mem_cache=()
+declare -A dig_mem_rc=()
+
+log_throttled() {
+    local key=$1
+    local now=${SECONDS:-0}
+    local last=${dns_warn_last[$key]:-}
+    if [[ -z $last ]] || (( now - last >= warn_log_interval )); then
+        dns_warn_last[$key]=$now
+        log "$@"
+    fi
+}
+
+listen_snapshot=""
 
 valid_port() {
     [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535))
@@ -85,9 +155,15 @@ valid_port() {
 
 # 输出通过校验的端口、目标和端口；格式错误时保留现有规则。
 read_config() {
-    local line lport target host rport rc seen=" "
+    local line lport target host rport rc seen=" " ssh_port_list
     if [[ ! -f $conf || ! -r $conf ]]; then
         log "[ERROR] 配置文件不存在或不可读取: ${conf}；保留现有规则"
+        return 1
+    fi
+    # 每轮只获取一次 SSH 端口和监听端口快照，避免每条规则都派生子进程
+    ssh_port_list=$(ssh_ports)
+    if ! listen_snapshot=$(ss -lntu); then
+        log "[ERROR] 无法读取本机端口占用情况；保留现有规则"
         return 1
     fi
     : > "$work/config"
@@ -113,7 +189,7 @@ read_config() {
             log "[ERROR] 目标无效或本地端口重复: $line"
             return 1
         fi
-        if printf '%s\n' "$(ssh_ports)" | grep -qx "$lport"; then
+        if printf '%s\n' "$ssh_port_list" | grep -qx "$lport"; then
             log "[WARN] 本地端口 ${lport} 是 SSH 端口，已跳过转发: ${line}"
             continue
         fi
@@ -135,6 +211,7 @@ read_config() {
 # 结果通过全局变量返回：0 有地址，1 无该地址族记录，2 暂时失败且无缓存。
 resolve() {
     local host=$1 family=$2 port=$3 type output status addresses cached_host cached_ip
+    local cache_key dig_rc
     result=
     if [[ $host == *:* ]]; then
         [[ $family == 6 ]] && result=$host
@@ -153,7 +230,17 @@ resolve() {
         read -r cached_host cached_ip < "$base/$port.v$family"
         [[ $cached_host == "$host" ]] || cached_ip=
     fi
-    if output=$(dig +time=1 +tries=1 +noall +comments +answer "$host" "$type" 2>&1); then
+    # 同一轮中相同 host+family 只查询一次 DNS
+    cache_key="$host|$family"
+    if [[ -n ${dig_mem_cache[$cache_key]+x} ]]; then
+        output=${dig_mem_cache[$cache_key]}
+        dig_rc=${dig_mem_rc[$cache_key]:-0}
+    else
+        output=$(dig +time=1 +tries=1 +noall +comments +answer "$host" "$type" 2>&1) && dig_rc=0 || dig_rc=$?
+        dig_mem_cache[$cache_key]=$output
+        dig_mem_rc[$cache_key]=$dig_rc
+    fi
+    if (( dig_rc == 0 )); then
         status=$(printf '%s\n' "$output" | sed -n 's/.*status: \([A-Z]*\),.*/\1/p' | head -n 1)
         if [[ $status == NOERROR ]]; then
             addresses=$(printf '%s\n' "$output" | awk -v type="$type" '$4 == type {print $5}')
@@ -169,11 +256,11 @@ resolve() {
         fi
     fi
     if [[ -n $cached_ip ]]; then
-        log "[WARN] $host 的 $type 解析失败，使用该域名的缓存 $cached_ip"
+        log_throttled "$host|$family|fallback" "[WARN] $host 的 $type 解析失败，使用该域名的缓存 $cached_ip"
         result=$cached_ip
         return 0
     fi
-    log "[WARN] $host 的 $type 解析失败且没有匹配的缓存，暂停该目标的 IPv$family 转发"
+    log_throttled "$host|$family|fail" "[WARN] $host 的 $type 解析失败且没有匹配的缓存，暂停该目标的 IPv$family 转发"
     return 2
 }
 
@@ -187,7 +274,7 @@ prepare_family() {
         if [[ $family == 4 ]]; then
             valid_ipv4 "$result" || { log "[ERROR] 无效 IPv4 地址: $result"; return 1; }
         else
-            [[ $result =~ ^[0-9a-fA-F:.]+$ ]] || { log "[ERROR] 无效 IPv6 地址: $result"; return 1; }
+            valid_ipv6 "$result" || { log "[ERROR] 无效 IPv6 地址: $result"; return 1; }
         fi
         printf '%s %s %s %s\n' "$lport" "$host" "$result" "$rport" >> "$work/entries$family"
     done < "$work/config"
@@ -216,9 +303,34 @@ enable_forwarding() {
     fi
 }
 
+# 可选静态源地址映射：DNAT_USE_SNAT=1 时按目标路由的 src 生成 SNAT 源，用于固定单出口节点减少
+# MASQUERADE 每连接查表开销；多出口/动态 IP 或路由找不到源地址时自动回退 MASQUERADE。
+generate_snat_map() {
+    local family=$1 lport host address rport src
+    : > "$work/snat$family"
+    [[ "${DNAT_USE_SNAT:-0}" == "1" ]] || return 0
+    while read -r lport host address rport; do
+        src=$(ip -"$family" route get "$address" 2>/dev/null |
+            awk '{for (i=1; i<=NF; i++) if ($i == "src") {print $(i+1); exit}}')
+        if [[ $family == 4 ]]; then
+            valid_ipv4 "$src" || src=""
+        else
+            valid_ipv6 "$src" || src=""
+        fi
+        printf '%s %s\n' "$address" "$src" >> "$work/snat$family"
+    done < "$work/entries$family"
+}
+
 build_rules() {
-    local family=$1 cmd=$2 active_set=$3 lport host address rport proto dst
+    local family=$1 cmd=$2 active_set=$3 lport host address rport proto dst snat_src
     local filter=$work/filter$family nat=$work/nat$family
+    local -A snat_map=()
+    local saddr ssrc
+    if [[ "${DNAT_USE_SNAT:-0}" == "1" && -f "$work/snat$family" ]]; then
+        while read -r saddr ssrc; do
+            [ -n "$saddr" ] && snat_map[$saddr]=$ssrc
+        done < "$work/snat$family"
+    fi
     {
         echo '*filter'
         echo ':DNATCFG_FWD - [0:0]'
@@ -242,9 +354,14 @@ build_rules() {
         while read -r lport host address rport; do
             dst="$address:$rport"
             [[ $family == 6 ]] && dst="[$address]:$rport"
+            snat_src=${snat_map[$address]:-}
             for proto in tcp udp; do
                 printf '%s\n' "-A DNATCFG_PRE -p $proto --dport $lport -j DNAT --to-destination $dst"
-                printf '%s\n' "-A DNATCFG_POST -p $proto -d $address --dport $rport -m conntrack --ctstate DNAT --ctorigdstport $lport -j MASQUERADE"
+                if [[ -n $snat_src ]]; then
+                    printf '%s\n' "-A DNATCFG_POST -p $proto -d $address --dport $rport -m conntrack --ctstate DNAT --ctorigdstport $lport -j SNAT --to-source $snat_src"
+                else
+                    printf '%s\n' "-A DNATCFG_POST -p $proto -d $address --dport $rport -m conntrack --ctstate DNAT --ctorigdstport $lport -j MASQUERADE"
+                fi
             done
         done < "$work/entries$family"
         echo COMMIT
@@ -357,6 +474,20 @@ ensure_forward_jump() {
     fi
 }
 
+# 可选 TCP MSS clamping（默认开启，DNAT_MSS_CLAMP=0 可关闭），避免隧道/PPPoE 下的 PMTU 黑洞
+ensure_mss_clamp() {
+    local cmd=$1 family=$2
+    local -a spec=(-p tcp --tcp-flags SYN,RST SYN -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu)
+    [[ "${DNAT_MSS_CLAMP:-1}" == "1" ]] || return 0
+    if "$cmd" -w -t mangle -C FORWARD "${spec[@]}" 2>/dev/null; then
+        return 0
+    fi
+    if ! "$cmd" -w -t mangle -I FORWARD 1 "${spec[@]}" 2>/dev/null; then
+        log "[WARN] 无法添加 IPv$family TCPMSS clamping 规则（内核可能不支持）"
+    fi
+    return 0
+}
+
 sync_family() {
     local family=$1 cmd save restore desired live old_digest old_live snapshot
     local active stage set_family set_live old_set
@@ -374,7 +505,13 @@ sync_family() {
         return 1
     fi
     check_active_references "$active" "$save" || return 1
-    desired=$(md5sum "$work/entries$family" | awk '{print $1}')
+    generate_snat_map "$family"
+    desired=$(cat "$work/entries$family" "$work/snat$family" | md5sum | awk '{print $1}')
+    # 配置与 DNS 结果未变化时，非漂移检查周期直接跳过 iptables-save/ipset save 指纹计算
+    if [[ $desired == "$old_digest" ]] && (( sync_cycle % drift_interval != 0 )); then
+        save_cache "$family"
+        return $?
+    fi
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
     set_live=$(set_fingerprint "$active") || { log "[ERROR] 无法读取 ipset $active"; return 1; }
     if [[ $desired == "$old_digest" && $live == "$old_live" && $set_live == "$old_set" ]]; then
@@ -414,6 +551,7 @@ sync_family() {
         "$restore" -w --noflush < "$work/rollback$family" || log "[CRITICAL] IPv$family FORWARD 回滚失败，请立即检查规则"
         return 1
     fi
+    ensure_mss_clamp "$cmd" "$family"
     clear_legacy "$cmd" || { log "[ERROR] IPv$family 旧规则清理失败，将重试"; return 1; }
     save_cache "$family" || log "[WARN] IPv$family 缓存保存失败，下一轮将重试"
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
@@ -430,7 +568,7 @@ cleanup() {
     [[ -n ${work:-} && -d $work ]] || return 0
     rm -f "$work/config" "$work/entries4" "$work/entries6" "$work/filter4" "$work/filter6" \
         "$work/nat4" "$work/nat6" "$work/rollback4" "$work/rollback6" "$work/cache4" "$work/cache6" \
-        "$work/set4" "$work/set6"
+        "$work/set4" "$work/set6" "$work/snat4" "$work/snat6"
     rmdir "$work" || log "[WARN] 无法删除临时目录 $work"
     work=
 }
@@ -438,14 +576,22 @@ trap cleanup EXIT
 trap 'exit 0' INT TERM
 
 last_desired4='' last_desired6='' last_live4='' last_live6='' last_set4='' last_set6=''
+drift_interval="${DNAT_DRIFT_INTERVAL:-10}"
+case "$drift_interval" in ''|*[!0-9]*|0) drift_interval=10 ;; esac
+sync_interval="${DNAT_SYNC_INTERVAL:-60}"
+case "$sync_interval" in ''|*[!0-9]*|0) sync_interval=60 ;; esac
+sync_cycle=0
 while :; do
+    sync_cycle=$((sync_cycle + 1))
+    dig_mem_cache=()
+    dig_mem_rc=()
     work=$(mktemp -d "$base/.dnat.XXXXXX") || { log "[ERROR] 无法创建临时目录"; exit 1; }
     if load_config_path && read_config; then
         if prepare_family 4; then sync_family 4 || true; fi
         if prepare_family 6; then sync_family 6 || true; fi
     fi
     cleanup
-    sleep 60
+    sleep "$sync_interval"
 done
 SERVICE
     if ! bash -n "$service_tmp" || ! chmod 755 "$service_tmp" || ! mv -f "$service_tmp" /usr/local/bin/dnat.sh; then
@@ -460,6 +606,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
+EnvironmentFile=-/etc/dnat/env
 ExecStart=/bin/bash /usr/local/bin/dnat.sh
 Restart=always
 RestartSec=10
@@ -482,6 +629,8 @@ UNIT
 write_config() {
     local port=$1 entry=${2:-} target tmp
     target=$(readlink -f "$conf") || return 1
+    [ -f "$target" ] || return 1
+    backup_file_once "$target"
     tmp=$(mktemp "${target}.XXXXXX") || return 1
     if ! cp -p "$target" "$tmp" || ! sed -i "/^$port>.*/d" "$tmp"; then
         rm -f "$tmp"
@@ -509,7 +658,11 @@ valid_input_host() {
 # 返回 0 表示有对外监听，1 表示没有，2 表示 ss 读取失败；回环地址不会被 DNAT 截走，忽略。
 port_listened() {
     local out
-    out=$(ss -lntu) || return 2
+    if [[ -n ${listen_snapshot:-} ]]; then
+        out=$listen_snapshot
+    else
+        out=$(ss -lntu) || return 2
+    fi
     awk -v p=":$1" '$5 ~ p"$" && $5 !~ /^(127\.|\[::1\])/ {found=1} END {exit !found}' <<< "$out"
 }
 
@@ -521,7 +674,7 @@ ssh_ports() {
 }
 
 addDnat() {
-    local lport rport rhost confirm ssh_port rc
+    local lport rport rhost ssh_port rc
     load_config_path || return 1
     read -r -p "本地端口号: " lport
     read -r -p "远程端口号: " rport
@@ -548,8 +701,8 @@ addDnat() {
         return 1
     fi
     if ((rc == 0)); then
-        read -r -p "本机已有端口 $lport 在对外监听，转发会影响它，确认继续？[y/N]: " confirm
-        [[ $confirm == [yY] ]] || { echo "已取消"; return 1; }
+        echo "本机端口 $lport 正在对外监听，DNAT 会截走该端口流量；请先停止本地监听或更换端口后再添加" >&2
+        return 1
     fi
     write_config "$lport" "$lport>$rhost:$rport" || {
         echo "保存配置失败" >&2
@@ -591,6 +744,7 @@ setConfigPath() {
     echo "切换后将按 $path 更新转发规则；如果文件为空，将清空现有转发。"
     read -r -p "确认切换？[y/N]: " confirm
     [[ $confirm == [yY] ]] || { echo "已取消"; return 0; }
+    backup_file_once "$base/config-path"
     tmp=$(mktemp "$base/.config-path.XXXXXX") || return 1
     if ! printf '%s\n' "$path" > "$tmp" || ! mv -f "$tmp" "$base/config-path"; then
         rm -f "$tmp"
