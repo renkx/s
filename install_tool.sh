@@ -245,6 +245,54 @@ check_network_env() {
   echo_info "📍 网络定位: $ENV_TIP"
 }
 
+# 远程脚本预期内容标记：不固定版本/哈希，只校验脚本中的稳定身份标识，
+# 用于拦截被截断成“语法合法前缀”的下载或其它脚本/错误页冒充
+expected_script_marker() {
+  case "$1" in
+    install_base.sh) echo "install_base" ;;
+    install_docker.sh) echo "install_docker" ;;
+    myzsh.sh) echo "fix_ownership" ;;
+    optimizing_system.sh) echo "daemon-reexec" ;;
+    swap.sh) echo "ensure_swapfile" ;;
+    update_motd.sh) echo "update_motd" ;;
+    acme/acme.sh) echo "generate_acme" ;;
+    system/install_ufw.sh) echo "sync_all" ;;
+    system/supervisor_auto.sh) echo "stop_idle_supervisor" ;;
+    *) echo "" ;;
+  esac
+}
+
+# 校验下载的脚本：非空 + shebang + 语法检查 + 预期内容标记
+validate_remote_script() {
+  local file=$1
+  local file_path=$2
+  local first_line=""
+  local marker=""
+
+  if [ ! -s "$file" ]; then
+      echo_error "脚本下载内容为空: ${file_path}"
+      return 1
+  fi
+
+  IFS= read -r first_line < "$file" || true
+  if [[ "$first_line" != '#!'* ]]; then
+      echo_error "下载内容不是有效的脚本（缺少 shebang）: ${file_path}"
+      return 1
+  fi
+
+  if ! bash -n "$file"; then
+      echo_error "远程脚本语法检查失败: ${file_path}"
+      return 1
+  fi
+
+  marker=$(expected_script_marker "$file_path")
+  if [[ -n "$marker" ]] && ! grep -qF -- "$marker" "$file"; then
+      echo_error "下载内容缺少预期标记 [${marker}]，可能不完整或被替换: ${file_path}"
+      return 1
+  fi
+  return 0
+}
+
 # 远程脚本执行函数
 remote_execute() {
     local file_path=${1:-}
@@ -272,9 +320,12 @@ remote_execute() {
             echo_error "本地脚本语法检查失败: ${file_path}"
             return 1
         fi
-        bash "$local_file" "$@"
-        local status=$?
-        return "$status"
+        if bash "$local_file" "$@"; then
+            return 0
+        else
+            local status=$?
+            return "$status"
+        fi
     fi
 
     # 检查网络
@@ -298,12 +349,12 @@ remote_execute() {
     for base_url in "${base_urls[@]}"; do
         echo_info "正在获取脚本: ${file_path} (${base_url}) ..."
         for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-            # -L: Gitee 等镜像会 302 跳转到带签名的真实地址，不跟随就会拿到跳转页
-            # 首字节为 "<" 说明拿到的是 HTML（跳转页/错误页），不是脚本，同样视为失败
+            # -L: Gitee 等镜像会 302 跳转到带签名的真实地址，不跟随就会拿到跳转页；
+            # 下载后由 validate_remote_script 统一校验 shebang/语法/预期标记，任一不满足则视为失败
             if curl -fsSL --proto '=https' --tlsv1.2 \
                 --connect-timeout 10 --max-time 120 \
                 -o "$temp_file" "${base_url}/${file_path}" 2>/dev/null \
-                && [[ "$(head -c 1 "$temp_file")" != "<" ]]; then
+                && validate_remote_script "$temp_file" "$file_path"; then
                 downloaded=1
                 if ((attempt > 1)); then
                     echo_info "第 ${attempt} 次尝试下载成功（前面的临时错误已自动重试）"
@@ -321,27 +372,51 @@ remote_execute() {
     done
 
     if [[ "$downloaded" != "1" ]]; then
-        rm -f "$temp_file"
+        rm -f -- "$temp_file"
         echo_error "脚本下载失败，请检查网络连接或稍后重试。"
         return 1
     fi
 
-    if [ ! -s "$temp_file" ]; then
-        rm -f "$temp_file"
-        echo_error "脚本下载内容为空: ${file_path}"
-        return 1
+    if bash "$temp_file" "$@"; then
+        local status=0
+    else
+        local status=$?
     fi
-
-    if ! bash -n "$temp_file"; then
-        rm -f "$temp_file"
-        echo_error "远程脚本语法检查失败: ${file_path}"
-        return 1
-    fi
-
-    bash "$temp_file" "$@"
-    local status=$?
-    rm -f "$temp_file"
+    rm -f -- "$temp_file"
     return "$status"
+}
+
+# 检查是否有本地 DNS 监听在 127.0.0.1:53（或通配地址 0.0.0.0/:: 的 53 端口）
+local_dns_listening() {
+  if command -v ss >/dev/null 2>&1; then
+      local ss_out
+      if ss_out=$(ss -H -lnu -t 2>/dev/null) && [ -n "$ss_out" ]; then
+          if grep -Eq '(^|[[:space:]])(0\.0\.0\.0|127\.0\.0\.1|\*|\[::\]|\[::1\]):53([[:space:]]|$)' <<< "$ss_out"; then
+              return 0
+          fi
+          return 1
+      fi
+  fi
+
+  # 无 ss 时回退读取 /proc/net/{tcp,udp}：端口 53 = 0035，0.0.0.0 = 00000000，127.0.0.1 = 0100007F
+  local proto
+  for proto in tcp udp; do
+      [ -r "/proc/net/$proto" ] || continue
+      if awk 'NR > 1 { split($2, a, ":"); if (a[2] == "0035" && (a[1] == "00000000" || a[1] == "0100007F")) found = 1 } END { exit !found }' "/proc/net/$proto" 2>/dev/null; then
+          return 0
+      fi
+  done
+  return 1
+}
+
+# 为文件加 immutable 锁；已带 i 属性时也视为成功，保证重复执行幂等
+lock_file_immutable() {
+  local file=$1
+  if chattr +i "$file" 2>/dev/null; then
+      return 0
+  fi
+  command -v lsattr >/dev/null 2>&1 || return 1
+  lsattr "$file" 2>/dev/null | awk 'NR == 1 && $1 ~ /i/ { found = 1 } END { exit !found }'
 }
 
 # 更新 nameserver
@@ -353,37 +428,71 @@ update_nameserver() {
       return 1
   fi
 
-  # 符号链接会指向 /run 下的临时文件，锁定无效，先替换为普通文件
-  if [[ -L /etc/resolv.conf ]]; then
-      echo_info "/etc/resolv.conf 是符号链接，替换为普通文件后再写入"
-      if ! rm -f /etc/resolv.conf; then
-          echo_error "无法删除 /etc/resolv.conf 符号链接"
-          return 1
-      fi
-  elif [[ -e /etc/resolv.conf ]] && ! chattr -i /etc/resolv.conf 2>/dev/null; then
-      echo_error "无法解锁 /etc/resolv.conf"
-      return 1
-  fi
+  local resolv_conf="/etc/resolv.conf"
+  local resolv_backup="/etc/resolv.conf.renkx.bak"
 
   # 锁定DNS解析（第一个异常会请求第二个，为了防止docker容器还没启动。比如warp就会出问题）
   local dns_server="8.8.8.8"
   [[ "$IsGlobal" != "1" ]] && dns_server="223.5.5.5"
 
-  if ! cat >/etc/resolv.conf <<EOF
-nameserver 127.0.0.1
-nameserver $dns_server
-EOF
-  then
-      echo_error "写入 /etc/resolv.conf 失败"
+  if ! local_dns_listening; then
+      echo_warn "未检测到本地 DNS 正在监听 53 端口（127.0.0.1:53），仍将写入 127.0.0.1；请确认 smartdns/dnsmasq 等本地 DNS 服务已启动"
+  fi
+
+  local desired
+  desired=$(printf 'nameserver 127.0.0.1\nnameserver %s\n' "$dns_server")
+
+  # 幂等：已是目标内容的普通文件直接跳过重写（符号链接仍替换为普通文件以便加锁）
+  if [ -f "$resolv_conf" ] && [ ! -L "$resolv_conf" ] && [ "$(cat "$resolv_conf" 2>/dev/null || true)" = "$desired" ]; then
+      if lock_file_immutable "$resolv_conf"; then
+          echo_ok "$resolv_conf 内容未变化，已保持锁定"
+          return 0
+      fi
+      echo_error "$resolv_conf 内容未变化，但无法锁定（chattr +i 失败）"
       return 1
   fi
 
-    if chattr +i /etc/resolv.conf 2>/dev/null; then
-        echo_ok "DNS 已更新为 $dns_server 并加锁"
-    else
-        echo_error "DNS 已更新，但无法锁定 /etc/resolv.conf"
-        return 1
-    fi
+  # 备份原文件到固定路径，仅首次创建，重复执行不会产生多份备份
+  if [ ! -e "$resolv_backup" ] && { [ -e "$resolv_conf" ] || [ -L "$resolv_conf" ]; }; then
+      if cat "$resolv_conf" > "$resolv_backup" 2>/dev/null; then
+          chmod 0644 "$resolv_backup" 2>/dev/null || true
+          echo_info "已备份原 $resolv_conf 到 $resolv_backup"
+      else
+          rm -f -- "$resolv_backup"
+          echo_warn "备份 $resolv_conf 失败，将继续替换"
+      fi
+  fi
+
+  # 已存在 immutable 属性时先解锁，否则后续 rename 覆盖会失败
+  if [ -e "$resolv_conf" ] || [ -L "$resolv_conf" ]; then
+      chattr -i "$resolv_conf" 2>/dev/null || true
+  fi
+
+  # 先写同目录临时文件再原子 mv 替换，任一步失败都不破坏原有 resolv.conf
+  local tmp_file
+  tmp_file=$(mktemp "$(dirname "$resolv_conf")/.resolv.conf.renkx.XXXXXX") || {
+      echo_error "无法创建临时文件，未修改 $resolv_conf"
+      return 1
+  }
+  if ! printf 'nameserver 127.0.0.1\nnameserver %s\n' "$dns_server" > "$tmp_file"; then
+      rm -f -- "$tmp_file"
+      echo_error "写入临时文件失败，未修改 $resolv_conf"
+      return 1
+  fi
+  chmod 0644 "$tmp_file" 2>/dev/null || true
+  if ! mv -f -- "$tmp_file" "$resolv_conf"; then
+      rm -f -- "$tmp_file"
+      echo_error "替换 $resolv_conf 失败，原文件保持不变"
+      return 1
+  fi
+  echo_info "$resolv_conf 已原子替换（符号链接会替换为普通文件）"
+
+  if lock_file_immutable "$resolv_conf"; then
+      echo_ok "DNS 已更新为 $dns_server 并加锁"
+  else
+      echo_error "DNS 已更新，但无法锁定 $resolv_conf（chattr +i 失败）"
+      return 1
+  fi
 }
 
 # 移除云厂商软件

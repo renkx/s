@@ -12,7 +12,8 @@
 # 5. 设置 /etc/gai.conf 优先 IPv4（不影响 SmartDNS 与 Xray 自身的解析）
 #
 # 可选环境变量：
-#   LOAD_CONNTRACK=auto|0|1  默认 auto：仅在检测到 Docker 或防火墙规则时加载 nf_conntrack
+#   LOAD_CONNTRACK=auto|1    默认加载 nf_conntrack，保证 net.netfilter.* 参数本次运行即生效
+#   LOAD_CONNTRACK=0         跳过加载 nf_conntrack（net.netfilter.* 参数将无法生效）
 # ==============================================================================
 
 set -euo pipefail
@@ -21,10 +22,12 @@ set -euo pipefail
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 CYAN='\033[0;36m'
+YELLOW='\033[0;33m'
 NC='\033[0m'
 
 echo_info() { echo -e "${CYAN}[INFO]${NC} $1"; }
 echo_ok()   { echo -e "${GREEN}[OK]${NC} $1"; }
+echo_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 echo_err()  { echo -e "${RED}[ERROR]${NC} $1"; }
 
 wait_for_apt_lock() {
@@ -103,20 +106,21 @@ systemd_running() {
     [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
 }
 
-# 是否需要加载 nf_conntrack：有 Docker 或已有防火墙规则时才有意义；LOAD_CONNTRACK=0/1 可强制指定
-conntrack_needed() {
-    case "${LOAD_CONNTRACK:-auto}" in
-        1) return 0 ;;
-        0) return 1 ;;
-    esac
-    command -v docker >/dev/null 2>&1 && return 0
-    [ -n "$(nft list ruleset 2>/dev/null)" ] && return 0
-    grep -q '^-A ' <<<"$(iptables-save 2>/dev/null)" && return 0
-    return 1
+# 更新 GRUB 配置，优先使用 Debian 的 update-grub
+update_grub_config() {
+    if command -v update-grub >/dev/null 2>&1; then
+        update-grub
+    elif command -v grub-mkconfig >/dev/null 2>&1; then
+        grub-mkconfig -o /boot/grub/grub.cfg
+    else
+        return 1
+    fi
 }
 
-# 增加 99 权重，确保配置优先级最高
-SYSCTL_CONF="/etc/sysctl.d/99-optimizing-sysctl.conf"
+# 文件名需排在 99-sysctl.conf 等常见配置之后，避免开机时被同名项覆盖
+SYSCTL_CONF="/etc/sysctl.d/zz-vpn-sysctl.conf"
+# 旧版本路径，迁移后删除，避免遗留配置继续被开机加载
+LEGACY_SYSCTL_CONF="/etc/sysctl.d/99-optimizing-sysctl.conf"
 
 # --- 权限检查 ---
 if [[ $(id -u) -ne 0 ]]; then
@@ -211,10 +215,14 @@ optimizing_system() {
   SYSTEMD_CONF_CHANGED=0
   LIMITS_CHANGED=0
   JOURNALD_CHANGED=0
+  MODULES_LOAD_CHANGED=0
+  GRUB_DROPIN_CHANGED=0
 
-  # 更新软件源
+  # 更新软件源；网络抖动导致失败时不应中止整脚本，后面的 sysctl 调优不依赖新软件包
   sanitize_apt_sources
-  apt_run apt update
+  if ! apt_run apt update; then
+      echo_warn "apt update 失败，将基于现有软件源继续执行"
+  fi
 
   # 安装必要组件
   # kmod/procps 提供 modprobe、sysctl 等核心命令，缺失时后续步骤无法执行，必须安装成功
@@ -224,29 +232,31 @@ optimizing_system() {
           exit 1
       }
   fi
-  # iproute2 提供 tc（qdisc 调优）；psmisc 提供 fuser，用于 APT 锁检测；缺失时降级跳过
+  # iproute2 提供 tc（qdisc 调优）；psmisc 提供 fuser，用于 APT 锁检测；安装失败降级为告警并跳过
   if ! command -v tc >/dev/null 2>&1 || ! command -v fuser >/dev/null 2>&1; then
-      apt_run apt -y install iproute2 psmisc
+      if ! apt_run apt -y install iproute2 psmisc; then
+          echo_warn "iproute2/psmisc 安装失败，将跳过依赖 tc/fuser 的可选调优"
+      fi
   fi
 
   # BBR 与 Conntrack 可能是模块，也可能编译进内核；modprobe 在两种情况下都可安全调用
   echo_info "加载 TCP BBR 与 nf_conntrack 内核模块..."
   BBR_AVAILABLE=0
-  if modprobe tcp_bbr 2>/dev/null; then
-      AVAILABLE_CC=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
-  else
-      AVAILABLE_CC=""
-  fi
+  modprobe tcp_bbr 2>/dev/null || true
+  # 不能以 modprobe 成功作为查询前提：BBR 编译进内核时 modprobe 会返回失败
+  AVAILABLE_CC=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
   if grep -qw bbr <<< "$AVAILABLE_CC"; then
       BBR_AVAILABLE=1
       echo_ok "BBR 已加载并可用"
   else
       echo_err "BBR 不可用，将保留内核默认拥塞控制"
   fi
-  if conntrack_needed; then
-      modprobe nf_conntrack 2>/dev/null || true
+  # 默认总是加载 nf_conntrack，不依赖后续是否安装 Docker/防火墙；
+  # 这样 net.netfilter.* 参数在本次运行就能生效并回读确认，而非被 sysctl -e 静默忽略
+  if [ "${LOAD_CONNTRACK:-auto}" = "0" ]; then
+      echo_info "LOAD_CONNTRACK=0，跳过加载 nf_conntrack（net.netfilter.* 参数将无法生效）"
   else
-      echo_info "未检测到 Docker 或防火墙规则，跳过加载 nf_conntrack（可设置 LOAD_CONNTRACK=1 强制加载）"
+      modprobe nf_conntrack 2>/dev/null || true
   fi
 
   # 创建 sysctl 配置目录
@@ -437,9 +447,18 @@ kernel.pid_max=4194304
 net.ipv4.ip_local_port_range=10000 65535
 EOF
 
+  # 删除旧路径配置，避免与新文件重复加载
+  if [ -f "$LEGACY_SYSCTL_CONF" ]; then
+      echo_info "移除旧配置文件: $LEGACY_SYSCTL_CONF"
+      rm -f -- "$LEGACY_SYSCTL_CONF" || echo_warn "旧配置文件删除失败: $LEGACY_SYSCTL_CONF"
+  fi
+
   echo_info "应用 sysctl 配置..."
-  # -e 会忽略旧内核不存在的参数，避免一个未知参数中断整套优化
-  sysctl -e --system
+  # 只应用本脚本生成的文件，避免重放其它 sysctl.d 配置引发副作用；
+  # -e 忽略旧内核不存在的参数，失败时告警继续，不让单个参数中止后续优化
+  if ! sysctl -e -p "$SYSCTL_CONF"; then
+      echo_warn "部分 sysctl 参数未生效，请检查上方的报错信息"
+  fi
 
   # ========================================================
   # nf_conntrack 哈希表：hashsize 取 nf_conntrack_max 的 1/4（与内核默认比例一致）
@@ -447,8 +466,9 @@ EOF
   echo_info "优化 nf_conntrack 哈希桶大小 (hashsize)..."
 
   HASHSIZE_PATH=/sys/module/nf_conntrack/parameters/hashsize
+  CONNTRACK_BUILTIN=0
   if [ -d /sys/module/nf_conntrack ] && ! grep -q '^nf_conntrack ' /proc/modules 2>/dev/null; then
-      echo_err "nf_conntrack 为内核内置模块，modprobe 配置不会生效；请在 GRUB_CMDLINE_LINUX 中加入 nf_conntrack.hashsize=$TARGET_HASHSIZE 后重启"
+      CONNTRACK_BUILTIN=1
   fi
 
   # 尝试立即修改当前环境，并回读确认是否生效
@@ -466,6 +486,58 @@ EOF
 options nf_conntrack hashsize=$TARGET_HASHSIZE
 EOF
   echo_ok "已写入 hashsize 模块持久化配置"
+
+  # 内核内置 nf_conntrack 时 modprobe options 不生效，需要通过 GRUB 启动参数持久化
+  if [ "$CONNTRACK_BUILTIN" -eq 1 ]; then
+      if [ -f /etc/default/grub ] && { command -v update-grub >/dev/null 2>&1 || command -v grub-mkconfig >/dev/null 2>&1; }; then
+          # 用户手动配置过 nf_conntrack.hashsize 时不覆盖，只跳过（排除本脚本自己的 drop-in）
+          GRUB_PARAM_EXISTS=0
+          if grep -q 'nf_conntrack\.hashsize' /etc/default/grub 2>/dev/null; then
+              GRUB_PARAM_EXISTS=1
+          fi
+          for GRUB_CFG in /etc/default/grub.d/*.cfg; do
+              [ -f "$GRUB_CFG" ] || continue
+              if [[ "$GRUB_CFG" == */99-vpn-conntrack.cfg ]]; then
+                  continue
+              fi
+              if grep -q 'nf_conntrack\.hashsize' "$GRUB_CFG" 2>/dev/null; then
+                  GRUB_PARAM_EXISTS=1
+              fi
+          done
+          if [ "$GRUB_PARAM_EXISTS" -eq 1 ]; then
+              echo_info "GRUB 配置中已存在 nf_conntrack.hashsize 启动参数，跳过写入"
+          else
+              mkdir -p /etc/default/grub.d
+              write_with_diff '/etc/default/grub.d/99-vpn-conntrack.cfg' 0644 GRUB_DROPIN_CHANGED <<EOF
+GRUB_CMDLINE_LINUX="\${GRUB_CMDLINE_LINUX:-} nf_conntrack.hashsize=$TARGET_HASHSIZE"
+EOF
+              if [ "$GRUB_DROPIN_CHANGED" -eq 1 ]; then
+                  if update_grub_config >/dev/null 2>&1; then
+                      echo_ok "已更新 GRUB，重启后 nf_conntrack.hashsize=$TARGET_HASHSIZE 生效"
+                  else
+                      echo_warn "GRUB 更新失败，请手动运行 update-grub 使 hashsize 启动参数生效"
+                  fi
+              else
+                  echo_ok "GRUB hashsize 启动参数未变化，无需更新 GRUB"
+              fi
+          fi
+      else
+          echo_warn "nf_conntrack 为内核内置模块，modprobe 配置不会生效；请在 GRUB_CMDLINE_LINUX 中加入 nf_conntrack.hashsize=$TARGET_HASHSIZE 后重启"
+      fi
+  fi
+
+  # 开机由 systemd-modules-load 先加载模块，systemd-sysctl 随后应用 net.netfilter.*，
+  # 避免启动顺序问题导致 net.netfilter.* 在模块加载前被忽略
+  if [ "${LOAD_CONNTRACK:-auto}" != "0" ]; then
+      mkdir -p /etc/modules-load.d
+      write_with_diff '/etc/modules-load.d/vpn-nf_conntrack.conf' 0644 MODULES_LOAD_CHANGED <<'EOF'
+nf_conntrack
+EOF
+      echo_ok "已配置开机自动加载 nf_conntrack"
+  elif [ -f /etc/modules-load.d/vpn-nf_conntrack.conf ]; then
+      rm -f -- /etc/modules-load.d/vpn-nf_conntrack.conf || echo_warn "无法移除开机自动加载配置"
+      echo_info "LOAD_CONNTRACK=0，已移除 nf_conntrack 开机自动加载配置"
+  fi
 
   write_with_diff '/usr/local/sbin/vpn-reapply-netfilter.sh' 0755 NETFILTER_SCRIPT_CHANGED <<EOF
 #!/usr/bin/env bash
