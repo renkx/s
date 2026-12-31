@@ -12,6 +12,17 @@ echo_warn() { echo -e "\033[33m[WARN]\033[0m $1"; }
 # apt 等安装命令的输出写入此日志，失败时便于排查。
 LOG_FILE=/var/log/ufw-install.log
 
+declare -a TEMP_FILES=()
+cleanup_temp_files() {
+  local f
+  for f in "${TEMP_FILES[@]}"; do
+    [ -n "$f" ] && rm -f -- "$f"
+  done
+}
+trap cleanup_temp_files EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # 脚本要执行 apt/ufw/systemctl 等特权命令，独立运行时必须提前确认 root，
 # 否则会一路到 apt purge 才失败，报错信息不友好。
 root_need() {
@@ -71,29 +82,69 @@ apt_run() {
   "$@"
 }
 
-# 将标准输入写入目标文件；内容变化时显示 diff、安装指定权限，并设置调用方的变更标志。
+# 首次覆盖已有系统配置时，将原始文件保存到固定备份目录（只保留一份，不随重复执行累积）
+BACKUP_DIR="/var/backups/renkx"
+
+backup_file_once() {
+  local target=$1
+  local backup="$BACKUP_DIR/${target#/}"
+  [ -f "$target" ] || return 0
+  [ -e "$backup" ] && return 0
+  if mkdir -p "$(dirname "$backup")" && cp -a -- "$target" "$backup"; then
+      echo_info "已备份原文件到: $backup"
+  else
+      echo_warn "备份原文件失败: $target"
+  fi
+  return 0
+}
+
+# 将标准输入写入目标文件；同目录临时文件 chmod + mv 原子替换，内容变化时显示 diff 并设置变更标志。
 # changed_var 是变量名，printf -v 会在调用作用域中更新对应标志。
 write_with_diff() {
   local target=$1
   local mode=$2
   local changed_var=$3
-  local temp
-  temp=$(mktemp)
-  cat > "$temp"
+  local target_dir temp
+  target_dir=$(dirname "$target")
+  if ! mkdir -p "$target_dir"; then
+      echo "[ERROR] 创建目录失败: $target_dir" >&2
+      return 1
+  fi
+  temp=$(mktemp "$target_dir/.renkx-write.XXXXXX") || {
+      echo "[ERROR] 无法创建临时文件: $target_dir" >&2
+      return 1
+  }
+  TEMP_FILES+=("$temp")
+  if ! cat > "$temp"; then
+      rm -f -- "$temp"
+      echo "[ERROR] 写入临时文件失败: $target" >&2
+      return 1
+  fi
 
   if [ -f "$target" ] && cmp -s "$target" "$temp"; then
       echo_info "$target 内容未变化"
-  else
-      if [ -f "$target" ]; then
-          echo_info "$target 将发生变化:"
-          diff -u "$target" "$temp" || true
-      else
-          echo_info "新建配置文件: $target"
-      fi
-      install -m "$mode" "$temp" "$target"
-      printf -v "$changed_var" 1
+      rm -f -- "$temp"
+      return 0
   fi
-  rm -f "$temp"
+
+  if [ -f "$target" ]; then
+      echo_info "$target 将发生变化:"
+      diff -u "$target" "$temp" || true
+      backup_file_once "$target"
+  else
+      echo_info "新建配置文件: $target"
+  fi
+  if ! chmod "$mode" "$temp"; then
+      echo "[ERROR] 设置临时文件权限失败: $target" >&2
+      rm -f -- "$temp"
+      return 1
+  fi
+  if ! mv -f -- "$temp" "$target"; then
+      echo "[ERROR] 原子替换失败: $target" >&2
+      rm -f -- "$temp"
+      return 1
+  fi
+  printf -v "$changed_var" 1
 }
 
 # --- 全局变量获取 ---
@@ -102,7 +153,7 @@ get_current_ssh_ports() {
   local listeners ports
 
   if ! command -v ss >/dev/null 2>&1; then
-    echo "[ERROR] 找不到 ss 命令，无法确认 SSH 监听端口" >&2
+    echo "[ERROR] 找不到 ss 命令（请安装 iproute2），无法确认 SSH 监听端口" >&2
     return 1
   fi
 
@@ -192,12 +243,18 @@ EOF
 
 # --- 同步 logrotate 配置 ---
 sync_logrotate() {
-  LOGROTATE_CHANGED=0
-  # 冥等性 创建logrotate定时执行配置补丁目录
+  local nginx_container="${NGINX_CONTAINER:-nginx}"
+  if [[ ! "$nginx_container" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+      echo "[ERROR] NGINX_CONTAINER 名称非法: $nginx_container" >&2
+      return 1
+  fi
+
+  LOGROTATE_OVERRIDE_CHANGED=0
+  # 幂等性创建 logrotate 定时执行配置补丁目录
   mkdir -p /etc/systemd/system/logrotate.timer.d/
   # 覆盖 /lib/systemd/system/logrotate.timer 的默认配置
   # 确保 logrotate 每小时检查一次，防止突发流量撑爆磁盘
-  write_with_diff /etc/systemd/system/logrotate.timer.d/override.conf 0644 LOGROTATE_CHANGED <<EOF
+  write_with_diff /etc/systemd/system/logrotate.timer.d/override.conf 0644 LOGROTATE_OVERRIDE_CHANGED <<EOF
 [Unit]
 # 覆盖描述
 Description=Hourly rotation of log files
@@ -211,7 +268,7 @@ OnCalendar=hourly
 RandomizedDelaySec=20m
 EOF
 
-  if [ "$LOGROTATE_CHANGED" -eq 1 ]; then
+  if [ "$LOGROTATE_OVERRIDE_CHANGED" -eq 1 ]; then
       if systemd_running; then
           systemctl daemon-reload || echo_warn "systemctl daemon-reload 失败，配置将在重启后生效"
           systemctl restart logrotate.timer || echo_warn "logrotate.timer 重启失败，请检查: systemctl status logrotate.timer"
@@ -225,7 +282,8 @@ EOF
 
   # 如果宿主机没有 Nginx 的轮转配置，则创建一个通用的；missingok 允许日志暂时不存在。
   echo_info "写入 logrotate 文件：/etc/logrotate.d/nginx-docker ..."
-  write_with_diff /etc/logrotate.d/nginx-docker 0644 LOGROTATE_CHANGED <<EOF
+  LOGROTATE_CONFIG_CHANGED=0
+  write_with_diff /etc/logrotate.d/nginx-docker 0644 LOGROTATE_CONFIG_CHANGED <<EOF
 # http日志
 /var/log/nginx/http_access.log /var/log/nginx/http_error.log {
   # 每天生成轮转
@@ -242,8 +300,14 @@ EOF
   create 666 root root
   sharedscripts
   postrotate
-      # 容器内日志重开
-      docker exec nginx nginx -s reopen 2>/dev/null || true
+      # 容器内日志重开：仅在容器运行中执行，失败/跳过时写 syslog 便于排查
+      if command -v docker >/dev/null 2>&1 && [ "\$(docker inspect -f '{{.State.Running}}' '$nginx_container' 2>/dev/null)" = "true" ]; then
+          if ! docker exec '$nginx_container' nginx -s reopen >/dev/null 2>&1; then
+              logger -t nginx-logrotate "nginx reopen failed in container $nginx_container" 2>/dev/null || true
+          fi
+      else
+          logger -t nginx-logrotate "Nginx container $nginx_container not running, skip reopen" 2>/dev/null || true
+      fi
       # 宿主机 Fail2Ban 文件句柄刷新
       fail2ban-client flushlogs 1>/dev/null || true
   endscript
@@ -256,15 +320,50 @@ EOF
   rotate 2
   missingok
   compress
+  # 延迟压缩，确保 fail2ban 处理完最后的记录
+  delaycompress
   notifempty
   create 666 root root
   sharedscripts
   postrotate
-      docker exec nginx nginx -s reopen 2>/dev/null || true
+      if command -v docker >/dev/null 2>&1 && [ "\$(docker inspect -f '{{.State.Running}}' '$nginx_container' 2>/dev/null)" = "true" ]; then
+          if ! docker exec '$nginx_container' nginx -s reopen >/dev/null 2>&1; then
+              logger -t nginx-logrotate "nginx reopen failed in container $nginx_container" 2>/dev/null || true
+          fi
+      else
+          logger -t nginx-logrotate "Nginx container $nginx_container not running, skip reopen" 2>/dev/null || true
+      fi
       fail2ban-client flushlogs 1>/dev/null || true
   endscript
 }
 EOF
+  if [ "$LOGROTATE_CONFIG_CHANGED" -eq 1 ]; then
+      echo_ok "nginx 日志轮转配置已更新"
+  else
+      echo_info "nginx 日志轮转配置未变化"
+  fi
+
+  # 安装日志交给 logrotate 管理，防止反复执行后 /var/log/ufw-install.log 无限增长
+  echo_info "写入 logrotate 文件：/etc/logrotate.d/renkx-ufw-install ..."
+  LOGROTATE_INSTALL_LOG_CHANGED=0
+  write_with_diff /etc/logrotate.d/renkx-ufw-install 0644 LOGROTATE_INSTALL_LOG_CHANGED <<'EOF'
+/var/log/ufw-install.log {
+  daily
+  size 10M
+  rotate 4
+  missingok
+  compress
+  delaycompress
+  notifempty
+  # check_run 每次执行都重新打开日志，rename + create 即可安全工作
+  create 0644 root root
+}
+EOF
+  if [ "$LOGROTATE_INSTALL_LOG_CHANGED" -eq 1 ]; then
+      echo_ok "安装日志轮转配置已更新"
+  else
+      echo_info "安装日志轮转配置未变化"
+  fi
 }
 
 # 安装独立的端口同步脚本和 systemd timer；脚本会在启动时及周期运行时维护自动规则。
@@ -427,14 +526,14 @@ Type=oneshot
 ExecStart=/usr/local/sbin/ufw-port-sync.sh
 EOF
 
-  # 通过 oneshot 服务定时检查监听端口；30 秒间隔可兼顾端口变更响应与主机负载。
+  # 通过 oneshot 服务定时检查监听端口；60 秒间隔可兼顾端口变更响应与主机负载。
   write_with_diff /etc/systemd/system/ufw-port-sync.timer 0644 PORT_TIMER_CHANGED <<'EOF'
 [Unit]
 Description=Periodically synchronize UFW listening ports
 
 [Timer]
-OnBootSec=30s
-OnUnitActiveSec=30s
+OnBootSec=60s
+OnUnitActiveSec=60s
 AccuracySec=1s
 Unit=ufw-port-sync.service
 
@@ -451,12 +550,14 @@ EOF
       systemctl daemon-reload || echo_warn "systemctl daemon-reload 失败，unit 将在重启后加载"
   fi
 
-  # helper 脚本本身变化时，也需重启 timer 触发一次同步，让新脚本立即生效
-  if [ "$PORT_TIMER_CHANGED" -eq 1 ] || [ "$PORT_HELPER_CHANGED" -eq 1 ]; then
-      systemctl enable ufw-port-sync.timer || echo_warn "ufw-port-sync.timer 启用失败"
+  systemctl enable ufw-port-sync.timer || echo_warn "ufw-port-sync.timer 启用失败"
+  if [ "$PORT_TIMER_CHANGED" -eq 1 ] || ! systemctl is-active --quiet ufw-port-sync.timer; then
       systemctl restart ufw-port-sync.timer || echo_warn "ufw-port-sync.timer 重启失败"
-  else
-      systemctl enable --now ufw-port-sync.timer || echo_warn "ufw-port-sync.timer 启用失败"
+  fi
+  # helper 或 service 变化时立即执行一次同步，使新逻辑立刻生效
+  if [ "$PORT_HELPER_CHANGED" -eq 1 ] || [ "$PORT_SERVICE_CHANGED" -eq 1 ]; then
+      systemctl restart ufw-port-sync.service >/dev/null 2>&1 ||
+          echo_warn "ufw-port-sync.service 立即同步失败，请查看: journalctl -u ufw-port-sync.service"
   fi
 }
 
@@ -469,9 +570,6 @@ sync_all() {
   if ! current_ssh_ports=$(get_current_ssh_ports); then
       return 1
   fi
-
-  # 同步 logrotate 配置
-  sync_logrotate
 
   # --- 环境清理 (幂等性保障) ---
   # 如果检测到旧的 iptables-persistent/netfilter-persistent，则彻底卸载清理，避免干扰 UFW
@@ -492,7 +590,7 @@ sync_all() {
   # --- 核心组件安装 ---
   # 安装 UFW、Fail2ban 和 ipset 工具（ipset 是实现高性能封禁的关键）
   # 自动检测安装缺失组件 (装过了就不再重复安装)
-  local deps=(ufw fail2ban ipset python3-pyinotify)
+  local deps=(ufw fail2ban ipset python3-pyinotify python3-systemd logrotate iproute2)
   local missing=()
   for pkg in "${deps[@]}"; do
     if [ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" != "install ok installed" ]; then missing+=("$pkg"); fi
@@ -506,11 +604,21 @@ sync_all() {
     check_run "核心组件安装" apt_run apt install -y "${missing[@]}"
   fi
 
+  # 依赖安装完成后再同步 logrotate 配置（logrotate 已在上方依赖中安装）
+  sync_logrotate
+
   # 不执行 reset，避免重复运行时清空自定义规则或中断现有连接
   # UFW 未开启 IPv6 时不会过滤 IPv6 流量，这里自动开启
-  if grep -q '^IPV6=no' /etc/default/ufw; then
+  if [ -f /etc/default/ufw ] && grep -q '^IPV6=no' /etc/default/ufw; then
       echo_info "开启 UFW IPv6 支持..."
-      sed -i 's/^IPV6=no/IPV6=yes/' /etc/default/ufw
+      UFW_DEFAULTS_CHANGED=0
+      if write_with_diff /etc/default/ufw 0644 UFW_DEFAULTS_CHANGED < <(sed 's/^IPV6=no/IPV6=yes/' /etc/default/ufw); then
+          if [ "$UFW_DEFAULTS_CHANGED" -eq 1 ]; then
+              echo_ok "已开启 UFW IPv6 支持"
+          fi
+      else
+          echo_warn "更新 /etc/default/ufw 失败，请手动将 IPV6=no 改为 IPV6=yes"
+      fi
   fi
 
   install_port_monitor
@@ -523,15 +631,15 @@ sync_all() {
   fi
 
   echo_info "正在应用 UFW 默认策略并启用..."
-  ufw --force default deny incoming > /dev/null
-  ufw --force default allow outgoing > /dev/null
+  check_run "设置 UFW 默认拒绝入站" ufw --force default deny incoming
+  check_run "设置 UFW 默认允许出站" ufw --force default allow outgoing
   # 代理节点需要转发客户端与上游之间的流量，放行 routed（转发）流量。
   # 这与 optimizing_system.sh 里 IP_FORWARD_ENABLED=1 开启内核转发相配套：内核允许转发后，
   # UFW 默认策略也需放行 routed，否则转发连接会被 DROP。
-  ufw --force default allow routed > /dev/null
-  ufw --force enable > /dev/null
+  check_run "设置 UFW 默认允许转发" ufw --force default allow routed
+  check_run "启用 UFW" ufw --force enable
   # 重新加载以应用可能变更的 IPv6 设置
-  ufw reload > /dev/null
+  check_run "重新加载 UFW" ufw reload
 
   echo_info "正在同步 Fail2ban 配置..."
 
@@ -660,15 +768,32 @@ findtime = 10m
 maxretry = 100
 EOF
 
+  # 重启前先做配置语法校验，避免把正在运行的保护停掉；再确保服务处于运行状态。
+  local fail2ban_config_ok=1
+  if command -v fail2ban-client >/dev/null 2>&1; then
+      if ! fail2ban-client -t >>"$LOG_FILE" 2>&1; then
+          echo_warn "Fail2ban 配置校验失败，详见 $LOG_FILE；跳过本次重启/启动"
+          fail2ban_config_ok=0
+      fi
+  fi
+
   # 确保开机自启：脚本此前只 restart 从不 enable，服务器重启后 fail2ban 不会拉起，
   # SSH 爆破防护随之失效。enable 幂等，重复执行无副作用。
   systemctl enable fail2ban >/dev/null 2>&1 || echo_warn "fail2ban 设置开机自启失败，请手动 systemctl enable fail2ban"
-  # 仅在 Fail2ban 配置文件发生变化时重启服务，避免无意义的中断。
-  if [ "$FAIL2BAN_CHANGED" -eq 1 ]; then
-      systemctl restart fail2ban >/dev/null 2>&1 || echo_warn "fail2ban 重启失败，请检查: journalctl -u fail2ban"
-      echo_ok "Fail2ban 配置已变化并完成重载"
-  else
-      echo_ok "Fail2ban 配置未变化，无需重启"
+  if [ "$fail2ban_config_ok" -eq 1 ]; then
+      if [ "$FAIL2BAN_CHANGED" -eq 1 ] || ! systemctl is-active --quiet fail2ban; then
+          if systemctl restart fail2ban >/dev/null 2>&1; then
+              if [ "$FAIL2BAN_CHANGED" -eq 1 ]; then
+                  echo_ok "Fail2ban 配置已变化并完成重载"
+              else
+                  echo_ok "Fail2ban 服务未运行，已启动"
+              fi
+          else
+              echo_warn "fail2ban 重启失败，请检查: journalctl -u fail2ban"
+          fi
+      else
+          echo_ok "Fail2ban 配置未变化且服务运行中，无需重启"
+      fi
   fi
 
   # 展示最终 UFW 状态，便于核对脚本同步后的规则。
