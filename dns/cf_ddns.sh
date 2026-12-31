@@ -10,7 +10,7 @@
 # 只读查询（CF_DDNS_ACTION，默认 update）：Cloudflare 的查询逻辑只在本脚本实现一份，
 #   调用方不必各自再写 curl + Zone ID 换取 + 代理降级。
 #   update  获取公网 IP 并按需更新 A/AAAA（历史行为，需 curl、jq、flock）。
-#   query   只读，输出记录当前值：CF_DDNS_QUERY status=ok type=A content=1.2.3.4 proxied=false id=xxx
+#   query   只读，输出记录当前值：CF_DDNS_QUERY status=ok type=A content=1.2.3.4 proxied=false ttl=120 id=xxx
 #           可用 CF_DDNS_QUERY_TYPE 指定 A 或 AAAA（默认 A）。
 #   zone    只读，输出 Zone ID：CF_DDNS_ZONE_ID status=ok id=xxx
 #   只读动作不获取公网 IP、不加写锁、不写运行日志也不创建 logrotate 配置，
@@ -19,6 +19,15 @@
 #   调用方必须校验输出里出现的是 CF_DDNS_QUERY / CF_DDNS_ZONE_ID 结果行，
 #   看到 CF_DDNS_RESULT 就说明拿到的是不支持只读查询的旧脚本，应直接按失败处理。
 # 依赖 curl、jq 和 flock（只读动作 query/zone 只需 curl、jq）。
+#
+# 行为说明：
+#   - proxied（橙色云）记录强制 TTL=1：Cloudflare API 约束，proxied=true 时 TTL 非 1 会被
+#     400（错误码 1025）拒绝；CF_DDNS_TTL 只对非 proxied 记录生效。
+#   - IPv6 与 IPv4 同样要求公网地址：::、::1、fe80::/10、fc00::/7、ff00::/8 一律拒绝。
+#   - 比对范围是 content + TTL：IP 相同但 TTL 与配置不一致时也会更新（proxied 记录按
+#     强制后的 TTL=1 比对，不会造成每轮重复更新）。
+#   - 记录名/域名进入日志与状态文件名时会净化（* 等字符替换为 _），避免通配符记录
+#     把 logrotate 配置首行变成 glob、连带接管其它记录的日志。
 
 PATH="/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:$HOME/bin"
 export PATH
@@ -70,8 +79,8 @@ case "$action" in
         ;;
 esac
 
-LOG="/var/log/cf_ddns_${record_name}.log" # 运行日志路径。
-LOGROTATE_CONF="/etc/logrotate.d/cf_ddns_${record_name}" # 日志轮转配置路径。
+LOG="/var/log/cf_ddns_$(printf '%s' "$record_name" | tr -c 'a-zA-Z0-9._-' '_').log" # 运行日志路径（记录名净化，防 * 变成 logrotate glob）。
+LOGROTATE_CONF="/etc/logrotate.d/cf_ddns_$(printf '%s' "$record_name" | tr -c 'a-zA-Z0-9._-' '_')" # 日志轮转配置路径（同样净化）。
 state_dir="${TMPDIR:-/tmp}" # 状态文件目录；文件名包含 UID，避免多用户共享 /tmp 时冲突。
 state_dir=${state_dir%/}
 state_key="cf_ddns_$(id -u)_${zone_name}_${record_name}"
@@ -129,7 +138,13 @@ done
 ensure_logrotate_config() {
     if [ -d "/etc/logrotate.d" ] && [ ! -e "$LOGROTATE_CONF" ]; then
         if [ -w "/etc/logrotate.d" ] || [ "$(id -u)" = "0" ]; then
-            if ! cat > "$LOGROTATE_CONF" <<EOF
+            # 先写临时文件再 mv 原子替换，避免中断留下半截配置导致 logrotate 解析报错
+            local lr_tmp
+            lr_tmp=$(mktemp "/etc/logrotate.d/.cf_ddns.XXXXXX") || {
+                echo "警告: 无法创建 Logrotate 临时配置。" >&2
+                return 0
+            }
+            if cat > "$lr_tmp" <<EOF
 $LOG {
     size 10M
     rotate 3
@@ -141,7 +156,11 @@ $LOG {
 }
 EOF
             then
+                chmod 0644 "$lr_tmp"
+                mv -f "$lr_tmp" "$LOGROTATE_CONF" || echo "警告: 无法安装 Logrotate 配置 ${LOGROTATE_CONF}。" >&2
+            else
                 echo "警告: 无法创建 Logrotate 配置 ${LOGROTATE_CONF}。" >&2
+                rm -f "$lr_tmp"
             fi
         fi
     fi
@@ -290,6 +309,47 @@ is_public_ipv4() {
     return 0
 }
 
+# 公网 IPv6 校验：拒绝未指定(::)、回环(::1)、链路本地(fe80::/10)、唯一本地(fc00::/7)、
+# 组播(ff00::/8)、过渡保留(::/96 兼容地址)等非公网地址，与 is_public_ipv4 语义对齐。
+# 仅接受完整 8 组写法或含 :: 压缩的写法；先归一化再判断前缀。
+is_public_ipv6() {
+    local address=$1 head tail
+    local -a head_groups=() tail_groups=() groups=()
+    valid_ipv6 "$address" || return 1
+    # 归一化为 8 组小写四位十六进制
+    if [[ "$address" == *::* ]]; then
+        head=${address%%::*}
+        tail=${address#*::}
+        [ -n "$head" ] && IFS=: read -r -a head_groups <<< "$head"
+        [ -n "$tail" ] && IFS=: read -r -a tail_groups <<< "$tail"
+        groups=("${head_groups[@]+"${head_groups[@]}"}")
+        while (( ${#groups[@]} + ${#tail_groups[@]} < 8 )); do groups+=(0); done
+        groups+=("${tail_groups[@]+"${tail_groups[@]}"}")
+    else
+        IFS=: read -r -a groups <<< "$address"
+    fi
+    (( ${#groups[@]} == 8 )) || return 1
+    local -a g8=()
+    local part
+    for part in "${groups[@]}"; do
+        # printf 不认 16# 前缀，必须先用算术展开转成十进制再格式化
+        printf -v part '%04x' "$((16#${part}))"
+        g8+=("$part")
+    done
+    # :: / ::x.x.x.x 等 ::/96 前缀（含 :: 与 ::ffff: 兼容地址）
+    [[ "${g8[0]}${g8[1]}${g8[2]}${g8[3]}${g8[4]}" == "00000000000000000000" ]] && return 1
+    # 回环 ::1
+    [[ "${g8[0]}" == 0000 && "${g8[7]}" == 0001 && "${g8[1]}${g8[2]}${g8[3]}${g8[4]}${g8[5]}${g8[6]}" == "000000000000000000000000" ]] && return 1
+    # 链路本地 fe80::/10
+    (( (16#${g8[0]} & 0xffc0) == 0xfe80 )) && return 1
+    # 唯一本地 fc00::/7
+    (( (16#${g8[0]} & 0xfe00) == 0xfc00 )) && return 1
+    # 组播 ff00::/8（ff02::1 等也要拒绝，按高 8 位判断）
+    (( (16#${g8[0]} & 0xff00) == 0xff00 )) && return 1
+    # 未指定/环回之外的全零与文档前缀无需处理；剩余视为可路由公网
+    return 0
+}
+
 # --- URL 参数编码 ---
 # 对查询参数中的域名进行百分号编码，避免参数字符影响请求。
 url_encode() {
@@ -321,7 +381,7 @@ get_ipv6() {
     local url candidate
     for url in https://ipv6.icanhazip.com https://ip.sb https://ident.me; do
         if candidate=$(curl -fsS6 -m 5 --connect-timeout 2 --retry 2 --retry-delay 1 "$url" 2>/dev/null) &&
-           valid_ipv6 "$candidate"; then
+           is_public_ipv6 "$candidate"; then
             printf '%s\n' "$candidate"
             return 0
         fi
@@ -421,25 +481,26 @@ query_record() {
     record_url="https://api.cloudflare.com/client/v4/zones/${zone_identifier}/dns_records"
     if ! cf_request GET "${record_url}?name=$(url_encode "$record_name")&type=$(url_encode "$record_type")" "" record_body record_code; then
         log "[query] 错误: 查询记录失败，HTTP ${record_code}，响应: $record_body"
-        # 与 update_record 一致：4xx 说明缓存的 Zone ID 或 Token 权限已失效，删缓存让下次重查。
-        if [[ "$record_code" =~ ^4 ]]; then
-            rm -f "$id_file"
-        fi
+        # 与 update_record 一致：仅 403/404 说明 Zone ID 或 Token 权限失效才删缓存。
+        # 429 是限流、400 是请求问题，删缓存后重查 Zone 只会多打一次 API 加剧限流。
+        case "$record_code" in
+            403|404) rm -f "$id_file" ;;
+        esac
         printf 'CF_DDNS_QUERY status=failed reason=http code=%s\n' "$record_code"
         return 5
     fi
     record_line=$(printf '%s' "$record_body" | jq -r \
         --arg name "$record_name" --arg type "$record_type" '
         select(.success == true) | [.result[]? | select((.name | ascii_downcase) == ($name | ascii_downcase) and .type == $type)]
-        | select(length == 1) | .[0] | [.id, .content, ((.proxied // false) | tostring)] | @tsv') || record_line=""
+        | select(length == 1) | .[0] | [.id, .content, ((.proxied // false) | tostring), ((.ttl // "") | tostring)] | @tsv') || record_line=""
     if [ -z "$record_line" ]; then
         log "[query] 找不到唯一匹配的 ${record_type} 记录: ${record_name}"
         printf 'CF_DDNS_QUERY status=failed reason=no_record\n'
         return 5
     fi
-    IFS=$'\t' read -r record_identifier content proxied <<< "$record_line"
-    printf 'CF_DDNS_QUERY status=ok type=%s content=%s proxied=%s id=%s\n' \
-        "$record_type" "${content:-}" "${proxied:-false}" "${record_identifier:-}"
+    IFS=$'\t' read -r record_identifier content proxied record_ttl <<< "$record_line"
+    printf 'CF_DDNS_QUERY status=ok type=%s content=%s proxied=%s ttl=%s id=%s\n' \
+        "$record_type" "${content:-}" "${proxied:-false}" "${record_ttl:-}" "${record_identifier:-}"
     return 0
 }
 
@@ -457,7 +518,7 @@ query_zone_id() {
 update_record() {
     local record_type=$1 # record_type：A 或 AAAA。
     local current_ip=$2  # current_ip：本次准备写入的公网地址。
-    local record_url record_body record_code record_line record_identifier current_cloud_ip proxied_status
+    local record_url record_body record_code record_line record_identifier current_cloud_ip proxied_status current_cloud_ttl
     local update_data update_body update_code
 
     [ -n "$current_ip" ] || return 0
@@ -465,30 +526,40 @@ update_record() {
     record_url="https://api.cloudflare.com/client/v4/zones/${zone_identifier}/dns_records"
     if ! cf_request GET "${record_url}?name=$(url_encode "$record_name")&type=$(url_encode "$record_type")" "" record_body record_code; then
         log "[$record_type] 错误: 查询记录失败，HTTP ${record_code}，响应: $record_body"
-        # 4xx 通常表示缓存的 Zone ID 或 Token 权限有问题，删除缓存以便下一轮重新查询。
-        if [[ "$record_code" =~ ^4 ]]; then
-            rm -f "$id_file"
-        fi
+        # 仅 403/404 才说明缓存的 Zone ID 或 Token 权限有问题需要删缓存重查；
+        # 429(限流)/400(请求问题) 删缓存无意义，重查 Zone 反而多打 API 加剧限流。
+        case "$record_code" in
+            403|404) rm -f "$id_file" ;;
+        esac
         return 1
     fi
 
     record_line=$(printf '%s' "$record_body" | jq -r \
         --arg name "$record_name" --arg type "$record_type" '
         select(.success == true) | [.result[]? | select((.name | ascii_downcase) == ($name | ascii_downcase) and .type == $type)]
-        | select(length == 1) | .[0] | [.id, .content, ((.proxied // false) | tostring)] | @tsv') || record_line=""
+        | select(length == 1) | .[0] | [.id, .content, ((.proxied // false) | tostring), ((.ttl // "") | tostring)] | @tsv') || record_line=""
     if [ -z "$record_line" ]; then
         log "[$record_type] 错误: 找不到唯一匹配的 ${record_name} 记录，响应: $record_body"
         return 1
     fi
-    IFS=$'\t' read -r record_identifier current_cloud_ip proxied_status <<< "$record_line"
+    IFS=$'\t' read -r record_identifier current_cloud_ip proxied_status current_cloud_ttl <<< "$record_line"
     if [ -z "$record_identifier" ]; then
         log "[$record_type] 错误: 匹配记录没有有效 ID。"
         return 1
     fi
 
-    if [ "$current_ip" = "$current_cloud_ip" ]; then
+    # Cloudflare 硬约束: proxied=true 的记录 TTL 必须为 1，否则 PUT 返回 400(错误码 1025)。
+    # 因此橙色云记录强制 TTL=1，配置的 ttl 只对灰云记录生效。
+    local effective_ttl=$ttl
+    if [ "$proxied_status" = "true" ]; then
+        effective_ttl=1
+    fi
+
+    # 比对 content + TTL：任一不同就更新，让 CF_DDNS_TTL 的变更能落到线上；
+    # proxied 记录按强制后的 1 比对，不会因此每轮重复更新
+    if [ "$current_ip" = "$current_cloud_ip" ] && [ "$effective_ttl" = "${current_cloud_ttl:-}" ]; then
         if [ "${unchanged_logged[$record_type]:-}" != "$current_ip" ]; then
-            log "[$record_type] IP 未改变 (Cloud: $current_cloud_ip)，跳过更新。"
+            log "[$record_type] IP 未改变 (Cloud: $current_cloud_ip, TTL: $current_cloud_ttl)，跳过更新。"
             unchanged_logged[$record_type]=$current_ip
         fi
         record_outcome[$record_type]=unchanged
@@ -496,7 +567,7 @@ update_record() {
     fi
 
     update_data=$(jq -nc --arg type "$record_type" --arg name "$record_name" \
-        --arg content "$current_ip" --argjson proxied "$proxied_status" --argjson ttl "$ttl" \
+        --arg content "$current_ip" --argjson proxied "$proxied_status" --argjson ttl "$effective_ttl" \
         '{type: $type, name: $name, content: $content, ttl: $ttl, proxied: $proxied}') || {
         log "[$record_type] 错误: 无法生成更新请求。"
         return 1
@@ -515,7 +586,7 @@ update_record() {
     unset "unchanged_logged[$record_type]"
     record_outcome[$record_type]=updated
     record_changed=1
-    log "[$record_type] 更新成功: $current_cloud_ip -> $current_ip (Proxied: $proxied_status)"
+    log "[$record_type] 更新成功: $current_cloud_ip -> $current_ip (Proxied: $proxied_status, TTL: ${current_cloud_ttl:-?} -> $effective_ttl)"
     return 0
 }
 
@@ -544,8 +615,8 @@ run_once() {
         ip6=$manual_ip6
         if [ "$ip6" = "none" ]; then
             ip6=""
-        elif ! valid_ipv6 "$ip6"; then
-            log "错误: 手动指定的 IPv6 [$ip6] 无效。"
+        elif ! is_public_ipv6 "$ip6"; then
+            log "错误: 手动指定的 IPv6 [$ip6] 无效或不是公网地址（拒绝 ::/::1/fe80::/fc00::/ff00:: 等）。"
             input_error=1
             ip6=""
         fi
@@ -605,5 +676,7 @@ fi
 log "Cloudflare DDNS 服务已启动，每 ${check_interval} 秒检查一次"
 while true; do
     run_once || log "警告: 本轮 Cloudflare DDNS 更新失败，将在下一轮重试"
-    sleep "$check_interval"
+    # 9>&-: sleep 子进程不继承锁 fd，否则脚本被 kill 后残留的 sleep 会继续持锁，
+    # 导致 supervisor 快速重启时撞上"任务正在运行"退出码 6
+    sleep "$check_interval" 9>&-
 done
