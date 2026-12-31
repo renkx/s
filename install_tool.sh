@@ -275,7 +275,7 @@ validate_remote_script() {
   fi
 
   IFS= read -r first_line < "$file" || true
-  if [[ "$first_line" != '#!'* ]]; then
+  if [[ "$first_line" != "#!"* ]]; then
       echo_error "下载内容不是有效的脚本（缺少 shebang）: ${file_path}"
       return 1
   fi
@@ -362,8 +362,12 @@ remote_execute() {
                 break 2
             fi
             if ((attempt < max_attempts)); then
-                # 指数退避：第 1 次失败等 1 秒，第 2 次失败等 2 秒
-                local delay=$((1 << (attempt - 1)))
+                # 指数退避：第 1 次失败等 1 秒，第 2 次失败等 2 秒（避免算术左移，兼容各类语法高亮）
+                local delay=1
+                local retry_idx
+                for ((retry_idx = 1; retry_idx < attempt; retry_idx++)); do
+                    delay=$((delay * 2))
+                done
                 echo_warn "下载失败（第 ${attempt}/${max_attempts} 次），${delay} 秒后重试..."
                 sleep "$delay"
             fi
@@ -391,7 +395,8 @@ local_dns_listening() {
   if command -v ss >/dev/null 2>&1; then
       local ss_out
       if ss_out=$(ss -H -lnu -t 2>/dev/null) && [ -n "$ss_out" ]; then
-          if grep -Eq '(^|[[:space:]])(0\.0\.0\.0|127\.0\.0\.1|\*|\[::\]|\[::1\]):53([[:space:]]|$)' <<< "$ss_out"; then
+          local dns_listen_regex='(^|[[:space:]])(0\.0\.0\.0|127\.0\.0\.1|\*|\[::\]|\[::1\]):53([[:space:]]|$)'
+          if [[ "$ss_out" =~ $dns_listen_regex ]]; then
               return 0
           fi
           return 1
