@@ -10,7 +10,7 @@ INS="${INS:-apt-get}"
 #fonts color
 Green="\033[32m"
 Red="\033[31m"
-# Yellow="\033[33m"
+Yellow="\033[33m"
 # 有背景的绿色
 GreenBG="\033[42;37m"
 # 有背景的红色
@@ -21,6 +21,7 @@ Font="\033[0m"
 Info="${Green}[信息]${Font}"
 OK="${Green}[OK]${Font}"
 Error="${Red}[错误]${Font}"
+Warn="${Yellow}[警告]${Font}"
 
 echo_info() {
   printf '%b %b %s %b\n' "$Info" "$GreenBG" "$*" "$Font"
@@ -34,6 +35,21 @@ echo_error() {
   printf '%b %b %s %b\n' "$Error" "$RedBG" "$*" "$Font" >&2
 }
 
+echo_warn() {
+  printf '%b %s %b\n' "$Warn" "$*" "$Font" >&2
+}
+
+declare -a TEMP_FILES=()
+cleanup_temp_files() {
+  local f
+  for f in "${TEMP_FILES[@]}"; do
+    [ -n "$f" ] && rm -f -- "$f"
+  done
+}
+trap cleanup_temp_files EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 wait_for_apt_lock() {
   command -v fuser >/dev/null 2>&1 || return 0
   local timeout="${APT_LOCK_WAIT_TIMEOUT:-600}"
@@ -43,7 +59,7 @@ wait_for_apt_lock() {
 
   while true; do
     busy=false
-    for lock in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock; do
+    for lock in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock; do
       fuser -s "$lock" 2>/dev/null && busy=true
     done
     [[ "$busy" == false ]] && return 0
@@ -62,34 +78,72 @@ apt_run() {
   wait_for_apt_lock || return 1
   local apt_bin=$1
   shift
-  "$apt_bin" -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
+  "$apt_bin" -o "DPkg::Lock::Timeout=${APT_LOCK_WAIT_TIMEOUT:-600}" \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
+}
+
+# 首次覆盖已有系统配置时，将原始文件保存到固定备份目录（只保留一份，不随重复执行累积）
+BACKUP_DIR="/var/backups/renkx"
+
+backup_file_once() {
+  local target=$1
+  local backup="$BACKUP_DIR/${target#/}"
+  [ -f "$target" ] || return 0
+  [ -e "$backup" ] && return 0
+  if mkdir -p "$(dirname "$backup")" && cp -a -- "$target" "$backup"; then
+      echo_info "已备份原文件到: $backup"
+  else
+      echo_warn "备份原文件失败: $target"
+  fi
+  return 0
 }
 
 write_with_diff() {
   local target=$1
   local mode=$2
   local changed_var=$3
-  local temp
-  temp=$(mktemp)
-  cat > "$temp"
+  local temp target_dir
+  target_dir=$(dirname "$target")
+  if ! mkdir -p "$target_dir"; then
+      echo_error "创建目录失败: $target_dir"
+      return 1
+  fi
+  # 临时文件放在目标同目录，写好后 chmod + mv 原子替换，避免中途被中断留下半截配置
+  temp=$(mktemp "$target_dir/.renkx-write.XXXXXX") || {
+      echo_error "无法创建临时文件: $target_dir"
+      return 1
+  }
+  TEMP_FILES+=("$temp")
+  if ! cat > "$temp"; then
+      rm -f -- "$temp"
+      echo_error "写入临时文件失败: $target"
+      return 1
+  fi
 
   if [ -f "$target" ] && cmp -s "$target" "$temp"; then
       echo_info "$target 内容未变化"
-  else
-      if [ -f "$target" ]; then
-          echo_info "$target 将发生变化:"
-          diff -u "$target" "$temp" || true
-      else
-          echo_info "新建配置文件: $target"
-      fi
-      if ! install -m "$mode" "$temp" "$target"; then
-          rm -f "$temp"
-          echo_error "写入 $target 失败"
-          return 1
-      fi
-      printf -v "$changed_var" 1
+      rm -f -- "$temp"
+      return 0
   fi
-  rm -f "$temp"
+
+  if [ -f "$target" ]; then
+      echo_info "$target 将发生变化:"
+      diff -u "$target" "$temp" || true
+      backup_file_once "$target"
+  else
+      echo_info "新建配置文件: $target"
+  fi
+  if ! chmod "$mode" "$temp"; then
+      echo_error "设置临时文件权限失败: $target"
+      rm -f -- "$temp"
+      return 1
+  fi
+  if ! mv -f -- "$temp" "$target"; then
+      echo_error "原子替换失败: $target"
+      rm -f -- "$temp"
+      return 1
+  fi
+  printf -v "$changed_var" 1
 }
 
 # shellcheck disable=SC1091
@@ -101,7 +155,7 @@ else
 fi
 
 #从VERSION中提取发行版系统的英文名称，为了在debian/ubuntu下添加相对应的Nginx apt源
-VERSION=$(echo "${VERSION}" | awk -F "[()]" '{print $2}')
+VERSION=$(echo "${VERSION:-}" | awk -F "[()]" '{print $2}')
 
 
 # 检测网络
@@ -166,8 +220,8 @@ check_network_env() {
 
 check_system() {
   # 仅支持 Debian 12 / 13，与下方依赖包的版本分支保持一致
-  if [[ "${ID}" == "debian" ]] && [[ "${VERSION_ID}" == "12" || "${VERSION_ID}" == "13" ]]; then
-    echo_ok "当前系统为 Debian ${VERSION_ID} ${VERSION}"
+  if [[ "${ID:-}" == "debian" ]] && [[ "${VERSION_ID:-}" == "12" || "${VERSION_ID:-}" == "13" ]]; then
+    echo_ok "当前系统为 Debian ${VERSION_ID:-} ${VERSION:-}"
     if apt_run "$INS" update; then
       echo_ok "更新软件包索引完成"
     else
@@ -175,7 +229,7 @@ check_system() {
       return 1
     fi
   else
-    echo_error "当前系统为 ${ID} ${VERSION_ID} ${VERSION} 不在支持的系统列表内，安装中断"
+    echo_error "当前系统为 ${ID:-unknown} ${VERSION_ID:-unknown} ${VERSION:-} 不在支持的系统列表内，安装中断"
     return 1
   fi
 }
@@ -248,8 +302,10 @@ EOF
   fi
 
   local service_name="chrony"
-  if ! systemctl unmask "$service_name" >/dev/null 2>&1 ||
-     ! systemctl enable "$service_name"; then
+  if ! systemctl unmask "$service_name" >/dev/null 2>&1; then
+      echo_warn "systemctl unmask $service_name 失败，继续尝试启用服务"
+  fi
+  if ! systemctl enable "$service_name"; then
       echo_error "启用 $service_name 服务失败"
       return 1
   fi
@@ -273,11 +329,14 @@ EOF
   if timedatectl set-ntp true; then
       echo_ok "设置系统时间同步服务完成"
   else
-      echo_error "设置系统时间同步服务失败"
-      return 1
+      echo_warn "timedatectl set-ntp true 失败（Chrony 已启用时不影响时间同步），继续以 Chrony 服务为准"
   fi
 
   local timezone="${RENKX_TIMEZONE:-Asia/Shanghai}"
+  if [[ ! "$timezone" =~ ^[A-Za-z0-9_+./-]+$ ]]; then
+      echo_error "RENKX_TIMEZONE 格式无效: $timezone"
+      return 1
+  fi
   if timedatectl set-timezone "$timezone"; then
       echo_ok "设置时区为 $timezone 完成"
   else
@@ -290,15 +349,21 @@ EOF
 
   echo_ok "等待 Chrony 同步时间中 ..."
   local max_wait="${RENKX_CHRONY_WAIT:-60}"
+  if [[ ! "$max_wait" =~ ^[0-9]+$ ]]; then
+      echo_error "RENKX_CHRONY_WAIT 必须是非负整数，当前值: $max_wait"
+      return 1
+  fi
   local interval=2
   local elapsed=0
-  local tracking_info ref_id offset is_sync
+  local tracking_info ref_id offset is_sync leap_status
 
   while true; do
     tracking_info=$(chronyc tracking 2>/dev/null || true)
     ref_id=$(echo "$tracking_info" | awk -F': ' '/Reference ID/ {print $2}' | awk '{print $1}')
+    leap_status=$(echo "$tracking_info" | awk -F': ' '/Leap status/ {print $2}' | tr -d ' ')
 
-    if [[ -n "$ref_id" && "$ref_id" != "0.0.0.0" ]]; then
+    # 必须同时满足：Leap status=Normal 且 Reference ID 不是全零，避免未同步时误判为已完成
+    if [[ "$leap_status" == "Normal" && -n "$ref_id" && "$ref_id" != "00000000" && "$ref_id" != "0.0.0.0" ]]; then
         offset=$(echo "$tracking_info" | awk '/System time/ {print $4}')
         if [[ -n "$offset" ]]; then
             is_sync=$(echo "$offset" | awk '{ abs = ($1 < 0 ? -$1 : $1); if (abs < 1.0) print "yes"; else print "no" }')
@@ -313,9 +378,9 @@ EOF
     sleep "$interval"
     elapsed=$((elapsed + interval))
     if [[ $elapsed -ge $max_wait ]]; then
-        if [[ -n "$ref_id" && "$ref_id" != "0.0.0.0" ]]; then
+        if [[ "$leap_status" == "Normal" && -n "$ref_id" && "$ref_id" != "00000000" && "$ref_id" != "0.0.0.0" ]]; then
             echo_error "达到等待上限，已连接源 ${ref_id}，但偏差仍为 ${offset:-未知} 秒，请稍后执行 chronyc tracking 复查"
-            break
+            return 1
         fi
         echo_error "时间同步握手超时。建议检查机器 UDP 123 端口出站权限。"
         return 1
@@ -398,14 +463,18 @@ EOF
 # 依赖安装
 dependency_install() {
   # 预设 iperf3 不启动 daemon（自动选择 N）
-  echo "iperf3 iperf3/start_daemon boolean false" | debconf-set-selections
+  if command -v debconf-set-selections >/dev/null 2>&1; then
+      echo "iperf3 iperf3/start_daemon boolean false" | debconf-set-selections || echo_warn "iperf3 preseed 写入失败，继续安装"
+  else
+      echo_warn "debconf-set-selections 不存在，跳过 iperf3 preseed"
+  fi
 
   local core_packages=(
     wget zsh vim curl net-tools lsof screen jq bc vnstat
     bind9-dnsutils iperf3 git cron
   )
 
-  if dpkg --compare-versions "${VERSION_ID}" ge "13"; then
+  if dpkg --compare-versions "${VERSION_ID:-0}" ge "13"; then
     core_packages+=(libpcre2-dev zlib1g-dev)
   else
     core_packages+=(libpcre3 libpcre3-dev zlib1g-dev)
@@ -496,10 +565,10 @@ if [[ ! -x /etc/rc.local ]]; then
 fi
 
 if ! systemctl enable --now rc-local >/dev/null 2>&1; then
-  echo_error "启用 rc-local 服务失败"
-  return 1
+  echo_warn "rc-local 服务不可用或启用失败，跳过开机启动配置"
+else
+  echo_ok "rc-local 设置开机启动完成"
 fi
-echo_ok "rc-local 设置开机启动完成"
 
 ##### /etc/resolv.conf 防覆盖（仅 dhclient 环境需要；Debian 13 默认不使用 dhclient，此处自动跳过）#####
 if ! command -v dhclient >/dev/null 2>&1; then
@@ -507,7 +576,8 @@ if ! command -v dhclient >/dev/null 2>&1; then
 else
 # 使用 DHCP 钩子，禁止修改 /etc/resolv.conf
   if [[ ! -f /etc/dhcp/dhclient-enter-hooks.d/nodnsupdate ]]; then
-    if ! cat <<EOF >/etc/dhcp/dhclient-enter-hooks.d/nodnsupdate
+    if ! mkdir -p /etc/dhcp/dhclient-enter-hooks.d ||
+       ! cat <<EOF >/etc/dhcp/dhclient-enter-hooks.d/nodnsupdate
 #!/bin/sh
 # 禁止 dhclient 修改 /etc/resolv.conf
 make_resolv_conf(){
