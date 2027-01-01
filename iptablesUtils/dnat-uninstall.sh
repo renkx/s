@@ -79,8 +79,14 @@ if ! remove_managed_chains iptables || ! remove_managed_chains ip6tables; then
 fi
 
 # 清理 dnatcfg 管理的 TCPMSS clamping 规则（mangle FORWARD）
+# 同时覆盖新版（限定 ctstate DNAT）与旧版（未限定）两种写法
 for cmd in iptables ip6tables; do
     if "$cmd" -w -t mangle -S FORWARD >/dev/null 2>&1; then
+        while "$cmd" -w -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN \
+            -m conntrack --ctstate DNAT -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do
+            "$cmd" -w -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN \
+                -m conntrack --ctstate DNAT -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu || exit 1
+        done
         while "$cmd" -w -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN \
             -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do
             "$cmd" -w -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN \

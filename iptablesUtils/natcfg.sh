@@ -141,6 +141,7 @@ declare -A dns_warn_last=()
 declare -A dig_mem_cache=()
 declare -A dig_mem_rc=()
 declare -A snat_cache=()
+declare -A random_fully_support=()
 
 log_throttled() {
     local key=$1
@@ -368,6 +369,22 @@ enable_forwarding() {
     fi
 }
 
+# 轻量自愈：规则未变化时也确保转发开关与 FORWARD 跳转存在（用户或其它脚本改动后可自动恢复）。
+# 直接读 /proc 判断，避免每轮派生子进程。
+ensure_forwarding_state() {
+    local cmd=$1 family=$2 value
+    [[ -n ${work:-} && -s $work/entries$family ]] || return 0
+    if [[ $family == 4 ]]; then
+        read -r value < /proc/sys/net/ipv4/ip_forward 2>/dev/null || value=1
+        [[ $value == 1 ]] || enable_forwarding 4 || return 1
+    else
+        read -r value < /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || value=1
+        [[ $value == 1 ]] || enable_forwarding 6 || return 1
+    fi
+    ensure_forward_jump "$cmd"
+    return 0
+}
+
 # 可选静态源地址映射：DNAT_USE_SNAT 默认 1（固定单出口静态 IP 节点），按目标路由的 src 生成 SNAT 源；
 # 多出口/动态 IP 可设 DNAT_USE_SNAT=0 回退 MASQUERADE；路由找不到有效源地址时也自动回退。
 generate_snat_map() {
@@ -396,8 +413,22 @@ generate_snat_map() {
     done < "$work/entries$family"
 }
 
+# 探测 --random-fully 是否可用（旧版 iptables/内核不支持），结果缓存，避免每轮重复探测。
+snat_random_fully() {
+    local cmd=$1
+    [[ "${DNAT_RANDOM_FULLY:-1}" == "1" ]] || return 1
+    if [[ -z ${random_fully_support[$cmd]+x} ]]; then
+        if "$cmd" -w -t nat -j SNAT -h 2>/dev/null | grep -q -- '--random-fully'; then
+            random_fully_support[$cmd]=1
+        else
+            random_fully_support[$cmd]=0
+        fi
+    fi
+    [[ ${random_fully_support[$cmd]} == 1 ]]
+}
+
 build_rules() {
-    local family=$1 cmd=$2 active_set=$3 lport host address rport proto dst snat_src
+    local family=$1 cmd=$2 active_set=$3 lport host address rport proto dst snat_src random_fully
     local filter=$work/filter$family nat=$work/nat$family
     local -A snat_map=()
     local saddr ssrc
@@ -430,12 +461,14 @@ build_rules() {
             dst="$address:$rport"
             [[ $family == 6 ]] && dst="[$address]:$rport"
             snat_src=${snat_map[$address]:-}
+            random_fully=
+            snat_random_fully "$cmd" && random_fully=" --random-fully"
             for proto in tcp udp; do
                 printf '%s\n' "-A DNATCFG_PRE -p $proto --dport $lport -j DNAT --to-destination $dst"
                 if [[ -n $snat_src ]]; then
-                    printf '%s\n' "-A DNATCFG_POST -p $proto -d $address --dport $rport -m conntrack --ctstate DNAT --ctorigdstport $lport -j SNAT --to-source $snat_src"
+                    printf '%s\n' "-A DNATCFG_POST -p $proto -d $address --dport $rport -m conntrack --ctstate DNAT --ctorigdstport $lport -j SNAT --to-source $snat_src$random_fully"
                 else
-                    printf '%s\n' "-A DNATCFG_POST -p $proto -d $address --dport $rport -m conntrack --ctstate DNAT --ctorigdstport $lport -j MASQUERADE"
+                    printf '%s\n' "-A DNATCFG_POST -p $proto -d $address --dport $rport -m conntrack --ctstate DNAT --ctorigdstport $lport -j MASQUERADE$random_fully"
                 fi
             done
         done < "$work/entries$family"
@@ -444,14 +477,24 @@ build_rules() {
 }
 
 ensure_set() {
-    local name=$1 family=$2 details set_type set_family
-    ipset create "$name" hash:ip,port family "$family" -exist || return 1
+    local name=$1 family=$2 details set_type set_family set_maxelem entries num_family
+    num_family=4
+    [[ $family == inet6 ]] && num_family=6
+    # 已存在的集合不重建（ipset create -exist 在参数不一致时会失败），只校验类型/地址族
+    if ! ipset list -terse "$name" >/dev/null 2>&1; then
+        ipset create "$name" hash:ip,port family "$family" maxelem "${DNAT_MAXELEM:-262144}" || return 1
+    fi
     details=$(ipset list -terse "$name") || { log "[ERROR] 无法读取 ipset $name"; return 1; }
     set_type=$(awk '$1 == "Type:" {print $2}' <<< "$details")
     set_family=$(awk '$1 == "Header:" {for (i=1; i<=NF; i++) if ($i == "family") {print $(i+1); exit}}' <<< "$details")
+    set_maxelem=$(awk '$1 == "Header:" {for (i=1; i<=NF; i++) if ($i == "maxelem") {print $(i+1); exit}}' <<< "$details")
     if [[ $set_type != hash:ip,port || $set_family != "$family" ]]; then
         log "[ERROR] ipset $name 的类型或地址族不匹配"
         return 1
+    fi
+    entries=$(wc -l < "$work/entries$num_family" 2>/dev/null || echo 0)
+    if [[ $set_maxelem =~ ^[0-9]+$ ]] && (( set_maxelem < entries * 2 )); then
+        log_throttled "maxelem|$name" "[WARN] ipset $name 的 maxelem ($set_maxelem) 已接近条目数 ($entries)，请删除集合后重建以扩大容量"
     fi
 }
 
@@ -472,7 +515,8 @@ check_active_references() {
 set_fingerprint() {
     local snapshot
     snapshot=$(ipset save "$1") || return 1
-    printf '%s\n' "$snapshot" | LC_ALL=C sort | md5sum | awk '{print $1}'
+    # 忽略 create 行（含每次 set 创建随机生成的 initval，swap 后会变化），只对成员条目取指纹
+    printf '%s\n' "$snapshot" | awk '$1 == "add"' | LC_ALL=C sort | md5sum | awk '{print $1}'
 }
 
 stage_set() {
@@ -549,11 +593,17 @@ ensure_forward_jump() {
     fi
 }
 
-# 可选 TCP MSS clamping（默认开启，DNAT_MSS_CLAMP=0 可关闭），避免隧道/PPPoE 下的 PMTU 黑洞
+# 可选 TCP MSS clamping（默认开启，DNAT_MSS_CLAMP=0 可关闭），避免隧道/PPPoE 下的 PMTU 黑洞。
+# 只作用于经 DNAT 的转发连接，避免影响节点上其它转发（Docker/其它代理）流量。
 ensure_mss_clamp() {
     local cmd=$1 family=$2
-    local -a spec=(-p tcp --tcp-flags SYN,RST SYN -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu)
+    local -a spec=(-p tcp --tcp-flags SYN,RST SYN -m conntrack --ctstate DNAT -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu)
+    local -a legacy=(-p tcp --tcp-flags SYN,RST SYN -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu)
     [[ "${DNAT_MSS_CLAMP:-1}" == "1" ]] || return 0
+    # 清理旧版本写入的未限定 ctstate 的规则，避免行为不一致
+    while "$cmd" -w -t mangle -C FORWARD "${legacy[@]}" 2>/dev/null; do
+        "$cmd" -w -t mangle -D FORWARD "${legacy[@]}" 2>/dev/null || break
+    done
     if "$cmd" -w -t mangle -C FORWARD "${spec[@]}" 2>/dev/null; then
         return 0
     fi
@@ -579,6 +629,8 @@ sync_family() {
     desired=$(cat "$work/entries$family" "$work/snat$family" | md5sum | awk '{print $1}')
     # 配置与 DNS 结果未变化时，非漂移检查周期直接跳过 ipset/iptables-save 指纹计算
     if [[ $desired == "$old_digest" ]] && (( sync_cycle % drift_interval != 0 )); then
+        ensure_forwarding_state "$cmd" "$family"
+        ensure_mss_clamp "$cmd" "$family"
         save_cache "$family"
         return $?
     fi
@@ -590,6 +642,7 @@ sync_family() {
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
     set_live=$(set_fingerprint "$active") || { log "[ERROR] 无法读取 ipset $active"; return 1; }
     if [[ $desired == "$old_digest" && $live == "$old_live" && $set_live == "$old_set" ]]; then
+        ensure_forwarding_state "$cmd" "$family"
         ensure_mss_clamp "$cmd" "$family"
         save_cache "$family"
         return $?
@@ -749,7 +802,24 @@ port_listened() {
     else
         out=$(ss -lntu) || return 2
     fi
-    awk -v p=":$1" '$5 ~ p"$" && $5 !~ /^(127\.|\[::1\])/ {found=1} END {exit !found}' <<< "$out"
+    # 按最后一个冒号切分端口并数值比较，避免 :80 与 :8080 之类的子串误匹配
+    awk -v want="$1" '
+        {
+            addr = $5
+            idx = 0
+            for (i = length(addr); i > 0; i--) {
+                if (substr(addr, i, 1) == ":") { idx = i; break }
+            }
+            if (!idx) next
+            port = substr(addr, idx + 1)
+            if (port !~ /^[0-9]+$/ || port + 0 != want + 0) next
+            host = substr(addr, 1, idx - 1)
+            if (host ~ /^127\./ || host == "[::1]" || host == "::1") next
+            found = 1
+            exit
+        }
+        END {exit !found}
+    ' <<< "$out"
 }
 
 # 从 sshd 的实际配置读取端口，读取失败时回退到 22。
