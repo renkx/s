@@ -313,6 +313,69 @@ check_sysctl_value() {
   return 0
 }
 
+append_ipv6_accept_ra_iface() {
+  local name=$1 sysctl_name existing
+  [ -n "$name" ] || return 0
+  [ "$name" = "lo" ] && return 0
+  case "$name" in
+      *[!a-zA-Z0-9_.:-]*)
+          echo_warn "网卡名包含不支持字符，跳过 accept_ra 配置: $name"
+          return 0
+          ;;
+  esac
+  if [ "${#IPV6_ACCEPT_RA_IFACES[@]}" -gt 0 ]; then
+      for existing in "${IPV6_ACCEPT_RA_IFACES[@]}"; do
+          [ "$existing" = "$name" ] && return 0
+      done
+  fi
+  # sysctl 中点号与斜杠是互换的分隔符，网卡名中的点需写成斜杠。
+  sysctl_name=${name//./\/}
+  IPV6_ACCEPT_RA_IFACES+=("$name")
+  IPV6_ACCEPT_RA_KEYS+=("net.ipv6.conf.${sysctl_name}.accept_ra")
+}
+
+collect_ipv6_accept_ra_targets() {
+  local net_dir="${SYS_CLASS_NET_DIR:-/sys/class/net}"
+  local path iface iface_list
+  IPV6_ACCEPT_RA_IFACES=()
+  IPV6_ACCEPT_RA_KEYS=()
+
+  # 遍历所有现有网卡，不依赖当前是否已有 IPv6 默认路由；lo 无需配置 RA。
+  if [ -d "$net_dir" ]; then
+      for path in "$net_dir"/*; do
+          [ -d "$path" ] || continue
+          iface=${path##*/}
+          append_ipv6_accept_ra_iface "$iface"
+      done
+  else
+      echo_warn "无法读取 ${net_dir}，将尝试使用 ip 命令枚举 IPv6 网卡"
+  fi
+
+  # /sys/class/net 不可用时，回退到默认路由表枚举，确保多路径路由的所有 dev 都被处理。
+  if [ "${#IPV6_ACCEPT_RA_IFACES[@]}" -eq 0 ] && command -v ip >/dev/null 2>&1; then
+      iface_list=$(ip -6 route show default 2>/dev/null | awk '
+          {
+              for (i = 1; i < NF; i++) {
+                  if ($i == "dev") {
+                      print $(i + 1)
+                  }
+              }
+          }
+      ' | sort -u)
+      while IFS= read -r iface; do
+          append_ipv6_accept_ra_iface "$iface"
+      done <<< "$iface_list"
+  fi
+
+  if [ "${#IPV6_ACCEPT_RA_KEYS[@]}" -eq 0 ]; then
+      echo_warn "未枚举到可配置网卡，跳过 IPv6 forwarding/accept_ra 配置，避免清空现有 IPv6 默认路由"
+      return 1
+  fi
+
+  echo_info "已枚举到 ${#IPV6_ACCEPT_RA_IFACES[@]} 个网卡，将显式设置 accept_ra=2"
+  return 0
+}
+
 optimizing_system() {
   echo_info "正在开始系统环境检查与组件安装..."
   # 所有 *_CHANGED 变量需预先初始化，避免未变更时 set -u 报错
@@ -330,6 +393,9 @@ optimizing_system() {
   JOURNALD_CHANGED=0
   MODULES_LOAD_CHANGED=0
   GRUB_DROPIN_CHANGED=0
+  IPV6_ACCEPT_RA_IFACES=()
+  IPV6_ACCEPT_RA_KEYS=()
+  IPV6_FORWARD_CONFIGURED=0
 
   # 更新软件源；网络抖动导致失败时不应中止整脚本，后面的 sysctl 调优不依赖新软件包
   sanitize_apt_sources
@@ -345,10 +411,10 @@ optimizing_system() {
           exit 1
       }
   fi
-  # iproute2 提供 tc（qdisc 调优）；psmisc 提供 fuser，用于 APT 锁检测；安装失败降级为告警并跳过
-  if ! command -v tc >/dev/null 2>&1 || ! command -v fuser >/dev/null 2>&1; then
+  # iproute2 提供 ip/tc（路由与 qdisc 调优）；psmisc 提供 fuser，用于 APT 锁检测
+  if ! command -v ip >/dev/null 2>&1 || ! command -v tc >/dev/null 2>&1 || ! command -v fuser >/dev/null 2>&1; then
       if ! apt_run apt -y install iproute2 psmisc; then
-          echo_warn "iproute2/psmisc 安装失败，将跳过依赖 tc/fuser 的可选调优"
+          echo_warn "iproute2/psmisc 安装失败；将跳过依赖 ip/tc/fuser 的可选调优"
       fi
   fi
 
@@ -388,19 +454,42 @@ BBR_EOF
   fi
 
   IP_FORWARD_CONFIG=""
+  IPV6_FORWARD_CONFIG=""
   if [ "$IP_FORWARD_ENABLED" -eq 1 ]; then
       IP_FORWARD_CONFIG=$(cat <<'FORWARD_EOF'
-# 开启 IP 转发 (仅 VPN/网关场景需要)
+# 开启 IPv4 转发 (仅 VPN/网关场景需要)
 net.ipv4.ip_forward=1
 net.ipv4.conf.all.forwarding=1
 net.ipv4.conf.default.forwarding=1
-net.ipv6.conf.all.forwarding=1
-net.ipv6.conf.default.forwarding=1
-# 开启转发后内核默认忽略 IPv6 Router Advertisement，SLAAC 环境下 IPv6 默认路由可能丢失；设为 2 保持接收 RA
-net.ipv6.conf.all.accept_ra=2
-net.ipv6.conf.default.accept_ra=2
 FORWARD_EOF
 )
+
+      if collect_ipv6_accept_ra_targets; then
+          IPV6_ACCEPT_RA_CONFIG=""
+          for ipv6_key in "${IPV6_ACCEPT_RA_KEYS[@]}"; do
+              if [ -n "$IPV6_ACCEPT_RA_CONFIG" ]; then
+                  IPV6_ACCEPT_RA_CONFIG+=$'\n'
+              fi
+              IPV6_ACCEPT_RA_CONFIG+="${ipv6_key}=2"
+          done
+
+          # accept_ra 必须先于 forwarding 写入：开启 forwarding 会清理
+          # accept_ra != 2 的网卡上的 IPv6 默认路由。
+          IPV6_FORWARD_CONFIG=$(cat <<FORWARD_EOF
+# 先配置 accept_ra，再开启 IPv6 forwarding；内核会在 forwarding 开启时
+# 清除非 accept_ra=2 网卡的 IPv6 默认路由。开启转发后内核默认忽略 RA，
+# SLAAC 环境下设为 2 以保持接收 RA。
+net.ipv6.conf.all.accept_ra=2
+net.ipv6.conf.default.accept_ra=2
+$IPV6_ACCEPT_RA_CONFIG
+net.ipv6.conf.all.forwarding=1
+net.ipv6.conf.default.forwarding=1
+FORWARD_EOF
+)
+          IPV6_FORWARD_CONFIGURED=1
+      else
+          echo_warn "IPv6 forwarding/accept_ra 配置已跳过"
+      fi
   fi
 
   echo_info "正在写入 TCP/IP 核心优化参数到 $SYSCTL_CONF..."
@@ -421,8 +510,6 @@ net.ipv4.tcp_rfc1337=1
 net.ipv4.tcp_sack=1
 # 开启窗口缩放，支持 64KB 以上的 TCP 窗口，跑满带宽必备
 net.ipv4.tcp_window_scaling=1
-# 接收窗口比例设定，-1 代表自动计算 (默认推荐)
-net.ipv4.tcp_adv_win_scale=-1
 
 # 单个 TSO 包的最小分段数，使用内核默认值 2；仅对单流速率低于约 24Mbps 的流有影响
 net.ipv4.tcp_min_tso_segs=2
@@ -455,8 +542,6 @@ net.core.wmem_max=$TCP_BUFFER_MAX
 # 全局 TCP 内存水位（单位页，按总内存页数比例计算），配合较大的单连接缓冲上限，
 # 避免高并发时过早进入 TCP 内存压力；kernel 在压力区间仍会限制自动调优窗口
 net.ipv4.tcp_mem=$TCP_MEM
-# 内存合并限制，减少碎片
-net.ipv4.tcp_collapse_max_bytes=6291456
 # 降低缓冲区未发送数据阈值，减少 Bufferbloat 同时兼顾高带宽单流吞吐
 net.ipv4.tcp_notsent_lowat=65536
 # 自动调节接收缓冲，适应长距离传输
@@ -503,6 +588,8 @@ net.ipv4.tcp_abort_on_overflow=0
 # 路由与转发
 # =========================
 $IP_FORWARD_CONFIG
+
+$IPV6_FORWARD_CONFIG
 
 # =========================
 # 基础安全加固
@@ -593,6 +680,15 @@ EOF
   fi
   if [ "$IP_FORWARD_ENABLED" -eq 1 ]; then
       check_sysctl_value net.ipv4.ip_forward 1 || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+      if [ "$IPV6_FORWARD_CONFIGURED" -eq 1 ]; then
+          check_sysctl_value net.ipv6.conf.all.forwarding 1 || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+          check_sysctl_value net.ipv6.conf.default.forwarding 1 || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+          check_sysctl_value net.ipv6.conf.all.accept_ra 2 || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+          check_sysctl_value net.ipv6.conf.default.accept_ra 2 || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+          for ipv6_key in "${IPV6_ACCEPT_RA_KEYS[@]}"; do
+              check_sysctl_value "$ipv6_key" 2 || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+          done
+      fi
   fi
   if [ -d /proc/sys/net/netfilter ]; then
       check_sysctl_value net.netfilter.nf_conntrack_max "$CONNTRACK_MAX" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
@@ -830,6 +926,30 @@ set -euo pipefail
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+
+# 网卡创建/重建可能发生在启动 sysctl 之后，这里补写 accept_ra=2。
+# 直接写 /proc 使用真实网卡名（点号不转斜杠），网卡不存在时忽略。
+PROC_SYS_NET_DIR="${PROC_SYS_NET_DIR:-/proc/sys/net}"
+SYS_CLASS_NET_DIR="${SYS_CLASS_NET_DIR:-/sys/class/net}"
+apply_ipv6_accept_ra() {
+    local net_dir="$SYS_CLASS_NET_DIR" path name
+    [ -d "$net_dir" ] || return 0
+    if [ ! -r "$PROC_SYS_NET_DIR/ipv6/conf/all/forwarding" ]; then
+        return 0
+    fi
+    [ "$(cat "$PROC_SYS_NET_DIR/ipv6/conf/all/forwarding" 2>/dev/null || true)" = "1" ] || return 0
+    for path in "$net_dir"/*; do
+        [ -d "$path" ] || continue
+        name=${path##*/}
+        [ "$name" = "lo" ] && continue
+        case "$name" in
+            *[!a-zA-Z0-9_.:-]*) continue ;;
+        esac
+        printf '2\n' > "$PROC_SYS_NET_DIR/ipv6/conf/${name}/accept_ra" 2>/dev/null || true
+    done
+}
+
+apply_ipv6_accept_ra
 
 for required_cmd in ip tc nproc; do
     if ! command -v "$required_cmd" >/dev/null 2>&1; then
