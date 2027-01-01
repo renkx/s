@@ -381,7 +381,7 @@ chain_fingerprint() {
 # （用户或其它脚本改动后可自动恢复）。直接读 /proc 判断转发开关，避免每轮派生子进程。
 # 返回非 0 表示受管链/跳转缺失或被改动，调用方需走完整同步重建。
 ensure_forwarding_state() {
-    local cmd=$1 family=$2 value entries expected rules want_fwd want_pre want_post
+    local cmd=$1 family=$2 value expected rules want_fwd want_pre want_post
     [[ -n ${work:-} && -s $work/entries$family ]] || return 0
     if [[ $family == 4 ]]; then
         value=$(< /proc/sys/net/ipv4/ip_forward)
@@ -397,7 +397,9 @@ ensure_forwarding_state() {
         return 1
     fi
     ensure_forward_jump "$cmd" || return 1
-    entries=$(wc -l < "$work/entries$family")
+    # NAT 跳转同样必须排在 PREROUTING/POSTROUTING 首位，否则会被前面的规则提前 RETURN/DROP
+    ensure_hook_jump "$cmd" nat PREROUTING DNATCFG_PRE || return 1
+    ensure_hook_jump "$cmd" nat POSTROUTING DNATCFG_POST || return 1
     if [[ $family == 4 ]]; then
         want_fwd=$last_fwd4 want_pre=$last_pre4 want_post=$last_post4
     else
@@ -641,22 +643,26 @@ save_cache() {
     done
 }
 
-# 跳转必须位于 FORWARD 第 1 位（前面一旦被插入 DROP/ACCEPT 规则，中转流量会被提前终结）；
+# 跳转必须位于 hook 链第 1 位（前面一旦被插入 RETURN/DROP/ACCEPT，中转流量会被提前跳过）；
 # restore 文件不支持 -I，所以单独处理。返回非 0 表示受管链不存在或插入失败。
-ensure_forward_jump() {
-    local cmd=$1 first
-    if ! "$cmd" -w -C FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null; then
+ensure_hook_jump() {
+    local cmd=$1 table=$2 hook=$3 chain=$4 first
+    if ! "$cmd" -w -t "$table" -C "$hook" -m comment --comment dnatcfg -j "$chain" 2>/dev/null; then
         # 链被外部删除时不在这里报错，由调用方走完整同步重建
-        "$cmd" -w -S DNATCFG_FWD >/dev/null 2>&1 || return 1
-        "$cmd" -w -I FORWARD 1 -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null || return 1
+        "$cmd" -w -t "$table" -S "$chain" >/dev/null 2>&1 || return 1
+        "$cmd" -w -t "$table" -I "$hook" 1 -m comment --comment dnatcfg -j "$chain" 2>/dev/null || return 1
         return 0
     fi
     # 已有跳转但已被其它规则挤到后面时挪回第 1 位（-S 首行是 -P 策略，需找第一条 -A）
-    first=$("$cmd" -w -S FORWARD 2>/dev/null | awk '$1 == "-A" {print; exit}')
-    [[ $first == *"-j DNATCFG_FWD"* ]] && return 0
-    "$cmd" -w -D FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null || return 0
-    "$cmd" -w -I FORWARD 1 -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null || return 1
+    first=$("$cmd" -w -t "$table" -S "$hook" 2>/dev/null | awk '$1 == "-A" {print; exit}')
+    [[ $first == *"-j $chain"* ]] && return 0
+    "$cmd" -w -t "$table" -D "$hook" -m comment --comment dnatcfg -j "$chain" 2>/dev/null || return 0
+    "$cmd" -w -t "$table" -I "$hook" 1 -m comment --comment dnatcfg -j "$chain" 2>/dev/null || return 1
     return 0
+}
+
+ensure_forward_jump() {
+    ensure_hook_jump "$1" filter FORWARD DNATCFG_FWD
 }
 
 # 可选 TCP MSS clamping（默认开启，DNAT_MSS_CLAMP=0 可关闭），避免隧道/PPPoE 下的 PMTU 黑洞。

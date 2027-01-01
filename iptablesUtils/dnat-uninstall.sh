@@ -78,6 +78,14 @@ if ! remove_managed_chains iptables || ! remove_managed_chains ip6tables; then
     exit 1
 fi
 
+# 清理 --random-fully 探测过程中异常退出留下的临时链
+for cmd in iptables ip6tables; do
+    if "$cmd" -w -t nat -S DNATCFG_PROBE >/dev/null 2>&1; then
+        "$cmd" -w -t nat -F DNATCFG_PROBE 2>/dev/null
+        "$cmd" -w -t nat -X DNATCFG_PROBE 2>/dev/null
+    fi
+done
+
 # 清理 dnatcfg 管理的 TCPMSS clamping 规则（mangle FORWARD）
 # 同时覆盖新版（限定 ctstate DNAT）与旧版（未限定）两种写法
 for cmd in iptables ip6tables; do
