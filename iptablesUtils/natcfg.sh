@@ -373,20 +373,24 @@ enable_forwarding() {
         [[ $(< /proc/sys/net/ipv4/ip_forward) == 1 ]] || echo 1 > /proc/sys/net/ipv4/ip_forward || return 1
     elif [[ $family == 6 && -s $work/entries6 ]]; then
         forwarding=$(< /proc/sys/net/ipv6/conf/all/forwarding)
+        # 已经开启转发时无需再逐个目标查路由：某个目标暂时不可达不该阻断其它目标的规则更新。
+        [[ $forwarding == 1 ]] && return 0
+        # 开启转发会关掉内核的 RA 接收，先把即将转发的出口网卡设成 accept_ra=2 以保留 RA。
         while read -r lport host address rport; do
             route=$(ip -6 route get "$address" 2>/dev/null) || {
-                log "[WARN] IPv6 目标 $address 没有可用路由"
-                return 1
+                log "[WARN] IPv6 目标 $address 暂时没有可用路由，跳过"
+                continue
             }
             iface=$(awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}' <<< "$route")
-            [[ -n $iface && -r /proc/sys/net/ipv6/conf/$iface/accept_ra ]] || return 1
+            [[ -n $iface && -r /proc/sys/net/ipv6/conf/$iface/accept_ra ]] || continue
             read -r ra < "/proc/sys/net/ipv6/conf/$iface/accept_ra"
-            if [[ $forwarding != 1 && $ra == 1 ]]; then
-                echo 2 > "/proc/sys/net/ipv6/conf/$iface/accept_ra" || return 1
+            if [[ $ra == 1 ]]; then
+                echo 2 > "/proc/sys/net/ipv6/conf/$iface/accept_ra" ||
+                    log "[WARN] 无法把 $iface 的 accept_ra 设为 2"
                 log "[INFO] 保留 $iface 的 IPv6 RA 接收能力 (accept_ra=2)"
             fi
         done < "$work/entries6"
-        [[ $forwarding == 1 ]] || echo 1 > /proc/sys/net/ipv6/conf/all/forwarding || return 1
+        echo 1 > /proc/sys/net/ipv6/conf/all/forwarding || return 1
     fi
 }
 
@@ -402,7 +406,8 @@ chain_fingerprint() {
 # 返回非 0 表示受管链/跳转缺失或被改动，调用方需走完整同步重建。
 ensure_forwarding_state() {
     local cmd=$1 family=$2 value expected rules want_fwd want_pre want_post
-    [[ -n ${work:-} && -s $work/entries$family ]] || return 0
+    # 即使该地址族当前没有条目，受管链与跳转也应存在，不能跳过自愈
+    [[ -n ${work:-} && -f $work/entries$family ]] || return 0
     if [[ $family == 4 ]]; then
         value=$(< /proc/sys/net/ipv4/ip_forward)
     else
