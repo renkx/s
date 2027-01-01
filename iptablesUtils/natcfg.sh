@@ -169,9 +169,15 @@ listening_port_set() {
         out=$(ss -lntu) || return 2
     fi
     [[ -n ${out//[[:space:]]/} ]] || return 2
+    # 本地地址列的位置由 ss 表头里的 Local 列决定（不同 iproute2 版本是否输出 Netid 列不同），
+    # 没有表头时才回退第 5 列。
     awk '
+        col == 0 {
+            for (i = 1; i <= NF; i++) if ($i == "Local") { col = i; break }
+            if (col) next
+        }
         {
-            addr = $5
+            if (col) addr = $(col); else addr = $5
             idx = 0
             for (i = length(addr); i > 0; i--) {
                 if (substr(addr, i, 1) == ":") { idx = i; break }
@@ -415,7 +421,7 @@ ensure_forwarding_state() {
     fi
     if [[ $value != 1 ]]; then
         enable_forwarding "$family" ||
-            log "[WARN] IPv$family 转发开关未能开启，请检查 /proc/sys/net/ipv$family/ 是否只读"
+            log_throttled "fwd|$family" "[WARN] IPv$family 转发开关未能开启，请检查 /proc/sys/net/ipv$family/ 是否只读"
     fi
     # 三条 hook 跳转必须在位且位于 hook 链首位，否则流量会被前面规则提前跳过。
     # ensure_hook_jump 内部已做 -C 检查，受管链被删除时返回非 0，触发完整同步重建。
@@ -445,12 +451,20 @@ ensure_forwarding_state() {
 # 可选静态源地址映射：DNAT_USE_SNAT 默认 1（固定单出口静态 IP 节点），按目标路由的 src 生成 SNAT 源；
 # 多出口/动态 IP 可设 DNAT_USE_SNAT=0 回退 MASQUERADE；路由找不到有效源地址时也自动回退。
 generate_snat_map() {
-    local family=$1 lport host address rport src addr_key
+    local family=$1 lport host address rport src addr_key local_addrs=""
     : > "$work/snat$family"
     [[ "${DNAT_USE_SNAT:-1}" == "1" ]] || return 0
+    # 每轮取一次本机地址集合用于校验缓存的源地址：公网 IP 变更后旧地址已不属于本机，
+    # SNAT --to-source 指向它会静默丢包，必须等下一次路由查询窗口（drift_interval）才纠正。
+    local_addrs=$(
+        ip -"$family" -o addr show scope global 2>/dev/null |
+            awk '{for (i=1; i<=NF; i++) if ($i == "inet" || $i == "inet6") {print $(i+1); break}}' |
+            while read -r src; do printf ' %s ' "${src%/*}"; done
+    )
     while read -r lport host address rport; do
         addr_key="$family|$address"
-        if [[ -n ${snat_cache[$addr_key]+x} ]] && (( sync_cycle % drift_interval != 0 )); then
+        if [[ -n ${snat_cache[$addr_key]+x} ]] && (( sync_cycle % drift_interval != 0 )) &&
+            [[ $local_addrs == *" ${snat_cache[$addr_key]} "* ]]; then
             src=${snat_cache[$addr_key]}
         else
             src=$(ip -"$family" route get "$address" 2>/dev/null |
@@ -568,8 +582,9 @@ ensure_set() {
         return 1
     fi
     entries=$(wc -l < "$work/entries$num_family" 2>/dev/null || echo 0)
-    if [[ $set_maxelem =~ ^[0-9]+$ ]] && (( set_maxelem < entries * 2 )); then
-        log_throttled "maxelem|$name" "[WARN] ipset $name 的 maxelem ($set_maxelem) 已接近条目数 ($entries)，请删除集合后重建以扩大容量"
+    # 每个转发条目写入 tcp/udp 两个成员，成员数 = entries * 2
+    if [[ $set_maxelem =~ ^[0-9]+$ ]] && (( set_maxelem < entries * 4 )); then
+        log_throttled "maxelem|$name" "[WARN] ipset $name 的 maxelem ($set_maxelem) 已接近成员数 ($((entries * 2)))，请删除集合后重建以扩大容量"
     fi
 }
 
@@ -728,7 +743,7 @@ ensure_mss_clamp() {
     done
     (( enabled )) || return 0
     if ! "$cmd" -w -t mangle -I FORWARD 1 "${spec[@]}" 2>/dev/null; then
-        log "[WARN] 无法添加 IPv$family TCPMSS clamping 规则（内核可能不支持）"
+        log_throttled "mss|$cmd" "[WARN] 无法添加 IPv$family TCPMSS clamping 规则（内核可能不支持）"
     fi
     return 0
 }
@@ -835,7 +850,9 @@ cleanup() {
     work=
 }
 trap cleanup EXIT
-trap 'exit 0' INT TERM
+# 退出时顺手杀掉后台 sleep，避免留下一个空等到周期结束的孤儿进程
+sleep_pid=''
+trap '[[ -n $sleep_pid ]] && kill "$sleep_pid" 2>/dev/null; exit 0' INT TERM
 
 last_desired4='' last_desired6='' last_live4='' last_live6='' last_set4='' last_set6=''
 last_fwd4='' last_fwd6='' last_pre4='' last_pre6='' last_post4='' last_post6=''
@@ -863,7 +880,12 @@ while :; do
         if prepare_family 6; then sync_family 6 || true; fi
     fi
     cleanup
-    sleep "$sync_interval"
+    # 用后台 sleep + wait 代替前台 sleep：bash 在前台命令阻塞时不会立刻处理 TERM/INT 的 trap，
+    # 而 wait 可被信号立即打断，systemctl stop 才不会卡到整个同步周期结束。
+    sleep "$sync_interval" &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null
+    sleep_pid=''
 done
 SERVICE
     if ! bash -n "$service_tmp" || ! chmod 755 "$service_tmp" || ! mv -f "$service_tmp" /usr/local/bin/dnat.sh; then
@@ -904,7 +926,10 @@ write_config() {
     [ -f "$target" ] || return 1
     backup_file_once "$target"
     tmp=$(mktemp "${target}.XXXXXX") || return 1
-    if ! cp -p "$target" "$tmp" || ! sed -i -E "/^[[:space:]]*$port>.*/d" "$tmp"; then
+    if ! cp -p "$target" "$tmp" ||
+        # 删除条件与 read_config 的解析保持一致（解析时会去掉空白字符并忽略前导零），
+        # 否则 `10001 > 1.2.3.4:80` 这类写法在 rmDnat 后仍会残留并继续转发。
+        ! sed -i -E "/^[[:space:]]*0*${port}[[:space:]]*>/d" "$tmp"; then
         rm -f "$tmp"
         return 1
     fi
@@ -938,9 +963,14 @@ port_listened() {
     # 快照为空（ss 无输出或读取异常）时按读取失败处理，避免把“读不到”当成“没监听”
     [[ -n ${out//[[:space:]]/} ]] || return 2
     # 按最后一个冒号切分端口并数值比较，避免 :80 与 :8080 之类的子串误匹配
+    # 本地地址列由表头里的 Local 列决定（旧版 iproute2 不输出 Netid 列时列号不同）
     awk -v want="$1" '
+        col == 0 {
+            for (i = 1; i <= NF; i++) if ($i == "Local") { col = i; break }
+            if (col) next
+        }
         {
-            addr = $5
+            if (col) addr = $(col); else addr = $5
             idx = 0
             for (i = length(addr); i > 0; i--) {
                 if (substr(addr, i, 1) == ":") { idx = i; break }
