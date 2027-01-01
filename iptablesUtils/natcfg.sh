@@ -125,7 +125,7 @@ setupService() {
 
 base=/etc/dnat
 HEADER
-    declare -f valid_ipv4 valid_ipv6 valid_host load_config_path port_listened ssh_ports >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
+    declare -f valid_ipv4 valid_ipv6 valid_host load_config_path ssh_ports >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
     cat >> "$service_tmp" <<'SERVICE' || { rm -f "$service_tmp"; return 1; }
 exec 9>"$base/service.lock" || exit 1
 flock -n 9 || { echo "[ERROR] 另一个 dnat 服务正在运行" >&2; exit 1; }
@@ -665,17 +665,18 @@ save_cache() {
 # 返回非 0 表示受管链不存在或插入失败。
 ensure_hook_jump() {
     local cmd=$1 table=$2 hook=$3 chain=$4 snapshot first num
+    local want="-A $hook -m comment --comment dnatcfg -j $chain"
     local -a spec=(-m comment --comment dnatcfg -j "$chain")
     # 链被外部删除时不在这里报错，由调用方走完整同步重建
     "$cmd" -w -t "$table" -S "$chain" >/dev/null 2>&1 || return 1
     snapshot=$("$cmd" -w -t "$table" -S "$hook" 2>/dev/null) || return 1
     first=$(awk '$1 == "-A" {print; exit}' <<< "$snapshot")
-    # 稳态：只有一条跳转、带本服务注释、且位于首位（-S 首行是 -P 策略，需找第一条 -A）
-    if [[ $first == *"-m comment --comment dnatcfg -j $chain"* ]] &&
+    # 稳态：首条就是本服务那条无附加条件的跳转，且整链没有第二条跳向受管链的规则
+    if [[ $first == "$want" ]] &&
         [[ $(grep -c -- "-j $chain\$" <<< "$snapshot") == 1 ]]; then
         return 0
     fi
-    # 删掉所有跳向受管链的规则（含外部加的无注释重复项），再插回第 1 位
+    # 删掉所有跳向受管链的规则（含外部加的无注释/带条件的重复项），再插回第 1 位
     while :; do
         num=$(awk -v chain="$chain" '
             $1 == "-A" {
@@ -697,21 +698,23 @@ ensure_forward_jump() {
 # 可选 TCP MSS clamping（默认开启，DNAT_MSS_CLAMP=0 可关闭），避免隧道/PPPoE 下的 PMTU 黑洞。
 # 只作用于经 DNAT 的转发连接，避免影响节点上其它转发（Docker/其它代理）流量。
 ensure_mss_clamp() {
-    local cmd=$1 family=$2 count first enabled=1
+    local cmd=$1 family=$2 snapshot first enabled=1
     local -a spec=(-p tcp --tcp-flags SYN,RST SYN -m conntrack --ctstate DNAT -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu)
     local -a legacy=(-p tcp --tcp-flags SYN,RST SYN -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu)
+    local want='-A FORWARD -p tcp -m tcp --tcp-flags SYN,RST SYN -m conntrack --ctstate DNAT -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu'
+    local want_legacy='-A FORWARD -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu'
     [[ "${DNAT_MSS_CLAMP:-1}" == "1" ]] || enabled=0
-    count=$("$cmd" -w -t mangle -S FORWARD 2>/dev/null | grep -c 'dnatcfg-mss' || true)
-    # 只用一次 -S 判定稳态：开启时恰好 1 条且位于 FORWARD 第 1 位；关闭时 1 条都没有
+    snapshot=$("$cmd" -w -t mangle -S FORWARD 2>/dev/null) || snapshot=
+    first=$(awk '$1 == "-A" {print; exit}' <<< "$snapshot")
+    # 稳态只看“本服务那条规则”本身，不看注释关键词总数：
+    # 别人若写了同样注释但匹配条件不同的规则，既不该被删，也不该让本服务每轮删插一次（计数器会归零）。
     if (( enabled )); then
-        first=$("$cmd" -w -t mangle -S FORWARD 2>/dev/null | awk '$1 == "-A" {print; exit}')
-        if (( count == 1 )) && [[ $first == *dnatcfg-mss* && $first == *"--ctstate DNAT"* ]]; then
-            return 0
-        fi
+        [[ $first == "$want" ]] && [[ $(grep -Fxc -- "$want" <<< "$snapshot") == 1 ]] && return 0
     else
-        (( count == 0 )) && return 0
+        # 关闭状态：本服务的规则（含旧版写法）一条都不该在
+        ! grep -Fq -- "$want" <<< "$snapshot" && ! grep -Fq -- "$want_legacy" <<< "$snapshot" && return 0
     fi
-    # 清理旧版写法（未限定 ctstate）与重复/错位规则
+    # 只删与本服务规则完全一致的副本（含旧版未限定 ctstate 的写法），不动别人的规则
     while "$cmd" -w -t mangle -C FORWARD "${legacy[@]}" 2>/dev/null; do
         "$cmd" -w -t mangle -D FORWARD "${legacy[@]}" 2>/dev/null || break
     done

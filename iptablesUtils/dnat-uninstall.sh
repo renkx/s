@@ -61,11 +61,20 @@ while num=$(ip6tables -w -L FORWARD -n --line-numbers | awk '/\/\* dnat_rule \*\
 done
 
 remove_managed_chains() {
-    local cmd=$1 table hook chain spec
+    local cmd=$1 table hook chain spec snapshot num
     for spec in "filter FORWARD DNATCFG_FWD" "nat PREROUTING DNATCFG_PRE" "nat POSTROUTING DNATCFG_POST"; do
         read -r table hook chain <<< "$spec"
-        while "$cmd" -w -t "$table" -C "$hook" -m comment --comment dnatcfg -j "$chain" 2>/dev/null; do
-            "$cmd" -w -t "$table" -D "$hook" -m comment --comment dnatcfg -j "$chain" || return 1
+        # 按行号删掉所有跳向受管链的规则（含外部加的无注释项），
+        # 否则 -X 会因仍有引用而失败（CHAIN_DEL failed: Device or resource busy）。
+        while :; do
+            snapshot=$("$cmd" -w -t "$table" -S "$hook" 2>/dev/null) || return 1
+            num=$(awk -v chain="$chain" '
+                $1 == "-A" {
+                    n++
+                    if ($(NF - 1) == "-j" && $NF == chain) { print n; exit }
+                }' <<< "$snapshot")
+            [[ -n $num ]] || break
+            "$cmd" -w -t "$table" -D "$hook" "$num" || return 1
         done
         if "$cmd" -w -t "$table" -S "$chain" >/dev/null 2>&1; then
             "$cmd" -w -t "$table" -F "$chain" && "$cmd" -w -t "$table" -X "$chain" || return 1
