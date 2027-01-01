@@ -664,23 +664,27 @@ save_cache() {
 # 中转流量会被提前跳过/重复匹配）；restore 文件不支持 -I，所以单独处理。
 # 返回非 0 表示受管链不存在或插入失败。
 ensure_hook_jump() {
-    local cmd=$1 table=$2 hook=$3 chain=$4 first count
+    local cmd=$1 table=$2 hook=$3 chain=$4 snapshot first num
     local -a spec=(-m comment --comment dnatcfg -j "$chain")
-    if ! "$cmd" -w -t "$table" -C "$hook" "${spec[@]}" 2>/dev/null; then
-        # 链被外部删除时不在这里报错，由调用方走完整同步重建
-        "$cmd" -w -t "$table" -S "$chain" >/dev/null 2>&1 || return 1
-        "$cmd" -w -t "$table" -I "$hook" 1 "${spec[@]}" 2>/dev/null || return 1
+    # 链被外部删除时不在这里报错，由调用方走完整同步重建
+    "$cmd" -w -t "$table" -S "$chain" >/dev/null 2>&1 || return 1
+    snapshot=$("$cmd" -w -t "$table" -S "$hook" 2>/dev/null) || return 1
+    first=$(awk '$1 == "-A" {print; exit}' <<< "$snapshot")
+    # 稳态：只有一条跳转、带本服务注释、且位于首位（-S 首行是 -P 策略，需找第一条 -A）
+    if [[ $first == *"-m comment --comment dnatcfg -j $chain"* ]] &&
+        [[ $(grep -c -- "-j $chain\$" <<< "$snapshot") == 1 ]]; then
         return 0
     fi
-    count=$("$cmd" -w -t "$table" -S "$hook" 2>/dev/null | grep -c -- "-j $chain" || true)
-    first=$("$cmd" -w -t "$table" -S "$hook" 2>/dev/null | awk '$1 == "-A" {print; exit}')
-    # 只有一条且已在首位才算正常（-S 首行是 -P 策略，需找第一条 -A）
-    if (( count == 1 )) && [[ $first == *"-j $chain"* ]]; then
-        return 0
-    fi
-    # 先删干净所有重复跳转，再插回第 1 位
-    while "$cmd" -w -t "$table" -C "$hook" "${spec[@]}" 2>/dev/null; do
-        "$cmd" -w -t "$table" -D "$hook" "${spec[@]}" 2>/dev/null || break
+    # 删掉所有跳向受管链的规则（含外部加的无注释重复项），再插回第 1 位
+    while :; do
+        num=$(awk -v chain="$chain" '
+            $1 == "-A" {
+                n++
+                if ($(NF - 1) == "-j" && $NF == chain) { print n; exit }
+            }' <<< "$snapshot")
+        [[ -n $num ]] || break
+        "$cmd" -w -t "$table" -D "$hook" "$num" || return 1
+        snapshot=$("$cmd" -w -t "$table" -S "$hook" 2>/dev/null) || return 1
     done
     "$cmd" -w -t "$table" -I "$hook" 1 "${spec[@]}" 2>/dev/null || return 1
     return 0
