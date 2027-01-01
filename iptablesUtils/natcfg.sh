@@ -392,12 +392,9 @@ ensure_forwarding_state() {
         enable_forwarding "$family" ||
             log "[WARN] IPv$family 转发开关未能开启，请检查 /proc/sys/net/ipv$family/ 是否只读"
     fi
-    if ! "$cmd" -w -t nat -C PREROUTING -m comment --comment dnatcfg -j DNATCFG_PRE 2>/dev/null ||
-        ! "$cmd" -w -t nat -C POSTROUTING -m comment --comment dnatcfg -j DNATCFG_POST 2>/dev/null; then
-        return 1
-    fi
-    ensure_forward_jump "$cmd" || return 1
-    # NAT 跳转同样必须排在 PREROUTING/POSTROUTING 首位，否则会被前面的规则提前 RETURN/DROP
+    # 三条 hook 跳转必须在位且位于 hook 链首位，否则流量会被前面规则提前跳过。
+    # ensure_hook_jump 内部已做 -C 检查，受管链被删除时返回非 0，触发完整同步重建。
+    ensure_hook_jump "$cmd" filter FORWARD DNATCFG_FWD || return 1
     ensure_hook_jump "$cmd" nat PREROUTING DNATCFG_PRE || return 1
     ensure_hook_jump "$cmd" nat POSTROUTING DNATCFG_POST || return 1
     if [[ $family == 4 ]]; then
@@ -764,6 +761,11 @@ sync_family() {
         "$restore" -w --noflush < "$work/rollback$family" || log "[CRITICAL] IPv$family FORWARD 回滚失败，请立即检查规则"
         return 1
     fi
+    # restore --noflush 只在跳转缺失时补规则，无法把被挤到后面的跳转挪回首位，这里统一校正
+    ensure_hook_jump "$cmd" nat PREROUTING DNATCFG_PRE ||
+        log "[WARN] IPv$family PREROUTING 跳转位置校正失败，请手动检查规则"
+    ensure_hook_jump "$cmd" nat POSTROUTING DNATCFG_POST ||
+        log "[WARN] IPv$family POSTROUTING 跳转位置校正失败，请手动检查规则"
     ensure_mss_clamp "$cmd" "$family"
     clear_legacy "$cmd" || { log "[ERROR] IPv$family 旧规则清理失败，将重试"; return 1; }
     clear_stale_probe "$cmd"
