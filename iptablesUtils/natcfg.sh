@@ -370,11 +370,18 @@ enable_forwarding() {
     fi
 }
 
-# 轻量自愈：规则未变化时也确保转发开关、受管链及其跳转都在位（用户或其它脚本改动后可自动恢复）。
-# 直接读 /proc 判断转发开关，避免每轮派生子进程。
-# 返回非 0 表示受管链/跳转缺失或被清空，调用方需走完整同步重建。
+# 取受管链的规则指纹（只含 -A 规则行，顺序敏感），用于发现外部改写/清空。
+chain_fingerprint() {
+    local cmd=$1 table=$2 chain=$3
+    "$cmd" -w ${table:+-t "$table"} -S "$chain" 2>/dev/null |
+        grep '^-A ' | md5sum | awk '{print $1}'
+}
+
+# 轻量自愈：规则未变化时也确保转发开关、受管链及其跳转都和上次同步结果一致
+# （用户或其它脚本改动后可自动恢复）。直接读 /proc 判断转发开关，避免每轮派生子进程。
+# 返回非 0 表示受管链/跳转缺失或被改动，调用方需走完整同步重建。
 ensure_forwarding_state() {
-    local cmd=$1 family=$2 value rules entries expected
+    local cmd=$1 family=$2 value entries expected rules want_fwd want_pre want_post
     [[ -n ${work:-} && -s $work/entries$family ]] || return 0
     if [[ $family == 4 ]]; then
         value=$(< /proc/sys/net/ipv4/ip_forward)
@@ -391,15 +398,16 @@ ensure_forwarding_state() {
     fi
     ensure_forward_jump "$cmd" || return 1
     entries=$(wc -l < "$work/entries$family")
-    # 受管链被外部清空（如 iptables -F DNATCFG_FWD）时跳转仍在但转发全被丢弃，
-    # 按“2 条固定规则 + 每条转发 1 条 RELATED 规则”校验链内容是否完整。
-    rules=$("$cmd" -w -S DNATCFG_FWD 2>/dev/null | grep -c '^-A ' || true)
-    (( rules >= entries + 2 )) || return 1
-    # NAT 链同理：清空后 DNAT/SNAT 规则全丢，跳转还在但流量不再被改写
-    rules=$("$cmd" -w -t nat -S DNATCFG_PRE 2>/dev/null | grep -c '^-A ' || true)
-    (( rules >= entries * 2 )) || return 1
-    rules=$("$cmd" -w -t nat -S DNATCFG_POST 2>/dev/null | grep -c '^-A ' || true)
-    (( rules >= entries * 2 )) || return 1
+    if [[ $family == 4 ]]; then
+        want_fwd=$last_fwd4 want_pre=$last_pre4 want_post=$last_post4
+    else
+        want_fwd=$last_fwd6 want_pre=$last_pre6 want_post=$last_post6
+    fi
+    # 链内容必须与上次同步写下的完全一致：被清空、被插入、被改写成别的规则都能发现。
+    # 只比条数会漏掉“条数相同但内容不同”的情况。
+    [[ -n $want_fwd && $(chain_fingerprint "$cmd" filter DNATCFG_FWD) == "$want_fwd" ]] || return 1
+    [[ -n $want_pre && $(chain_fingerprint "$cmd" nat DNATCFG_PRE) == "$want_pre" ]] || return 1
+    [[ -n $want_post && $(chain_fingerprint "$cmd" nat DNATCFG_POST) == "$want_post" ]] || return 1
     # 集合被外部 flush 后成员全丢，ACCEPT 规则再也匹配不到，新连接会被 FORWARD 丢弃。
     # 期望条目数按 (地址,协议,端口) 去重后计算，多个本地端口指向同一目标时不会误判。
     expected=$(awk '{c[$3 ",tcp:" $4]=1; c[$3 ",udp:" $4]=1} END {print length(c)+0}' "$work/entries$family")
@@ -756,10 +764,15 @@ sync_family() {
     save_cache "$family" || log "[WARN] IPv$family 缓存保存失败，下一轮将重试"
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
     set_live=$(set_fingerprint "$active") || { log "[ERROR] 无法读取 ipset $active"; return 1; }
+    last_fwd_fp=$(chain_fingerprint "$cmd" filter DNATCFG_FWD)
+    last_pre_fp=$(chain_fingerprint "$cmd" nat DNATCFG_PRE)
+    last_post_fp=$(chain_fingerprint "$cmd" nat DNATCFG_POST)
     if [[ $family == 4 ]]; then
         last_desired4=$desired; last_live4=$live; last_set4=$set_live
+        last_fwd4=$last_fwd_fp; last_pre4=$last_pre_fp; last_post4=$last_post_fp
     else
         last_desired6=$desired; last_live6=$live; last_set6=$set_live
+        last_fwd6=$last_fwd_fp; last_pre6=$last_pre_fp; last_post6=$last_post_fp
     fi
     log "[INFO] IPv$family 规则同步完成"
 }
@@ -777,6 +790,7 @@ trap cleanup EXIT
 trap 'exit 0' INT TERM
 
 last_desired4='' last_desired6='' last_live4='' last_live6='' last_set4='' last_set6=''
+last_fwd4='' last_fwd6='' last_pre4='' last_pre6='' last_post4='' last_post6=''
 drift_interval="${DNAT_DRIFT_INTERVAL:-10}"
 [[ $drift_interval =~ ^[1-9][0-9]{0,3}$ ]] || drift_interval=10
 sync_interval="${DNAT_SYNC_INTERVAL:-60}"
