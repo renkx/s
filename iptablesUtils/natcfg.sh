@@ -98,7 +98,8 @@ fi
 
 init_dependency() {
     local missing=() command
-    for command in dig getent ip ipset iptables ip6tables iptables-save ip6tables-save iptables-restore ip6tables-restore flock; do
+    # ss 来自 iproute2，是端口/SSH 端口检查的基础；iptables-restore 等来自 iptables
+    for command in dig ip ss ipset iptables ip6tables iptables-save ip6tables-save iptables-restore ip6tables-restore flock; do
         command -v "$command" >/dev/null 2>&1 || missing+=("$command")
     done
     if ((${#missing[@]})); then
@@ -349,9 +350,9 @@ prepare_family() {
 enable_forwarding() {
     local family=$1 lport host address rport route iface ra forwarding
     if [[ $family == 4 && -s $work/entries4 ]]; then
-        [[ $(sysctl -n net.ipv4.ip_forward) == 1 ]] || sysctl -w net.ipv4.ip_forward=1 >/dev/null || return 1
+        [[ $(< /proc/sys/net/ipv4/ip_forward) == 1 ]] || echo 1 > /proc/sys/net/ipv4/ip_forward || return 1
     elif [[ $family == 6 && -s $work/entries6 ]]; then
-        forwarding=$(sysctl -n net.ipv6.conf.all.forwarding) || return 1
+        forwarding=$(< /proc/sys/net/ipv6/conf/all/forwarding)
         while read -r lport host address rport; do
             route=$(ip -6 route get "$address" 2>/dev/null) || {
                 log "[WARN] IPv6 目标 $address 没有可用路由"
@@ -365,24 +366,25 @@ enable_forwarding() {
                 log "[INFO] 保留 $iface 的 IPv6 RA 接收能力 (accept_ra=2)"
             fi
         done < "$work/entries6"
-        [[ $forwarding == 1 ]] || sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null || return 1
+        [[ $forwarding == 1 ]] || echo 1 > /proc/sys/net/ipv6/conf/all/forwarding || return 1
     fi
 }
 
 # 轻量自愈：规则未变化时也确保转发开关与 FORWARD 跳转存在（用户或其它脚本改动后可自动恢复）。
-# 直接读 /proc 判断，避免每轮派生子进程。
+# 直接读 /proc 判断，避免每轮派生子进程。返回非 0 表示受管链已不存在，需要完整同步重建。
 ensure_forwarding_state() {
     local cmd=$1 family=$2 value
     [[ -n ${work:-} && -s $work/entries$family ]] || return 0
     if [[ $family == 4 ]]; then
-        read -r value < /proc/sys/net/ipv4/ip_forward 2>/dev/null || value=1
-        [[ $value == 1 ]] || enable_forwarding 4 || return 1
+        value=$(< /proc/sys/net/ipv4/ip_forward)
     else
-        read -r value < /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || value=1
-        [[ $value == 1 ]] || enable_forwarding 6 || return 1
+        value=$(< /proc/sys/net/ipv6/conf/all/forwarding)
+    fi
+    if [[ $value != 1 ]]; then
+        enable_forwarding "$family" ||
+            log "[WARN] IPv$family 转发开关未能开启，请检查 /proc/sys/net/ipv$family/ 是否只读"
     fi
     ensure_forward_jump "$cmd"
-    return 0
 }
 
 # 可选静态源地址映射：DNAT_USE_SNAT 默认 1（固定单出口静态 IP 节点），按目标路由的 src 生成 SNAT 源；
@@ -413,15 +415,21 @@ generate_snat_map() {
     done < "$work/entries$family"
 }
 
-# 探测 --random-fully 是否可用（旧版 iptables/内核不支持），结果缓存，避免每轮重复探测。
+# 探测 --random-fully 是否可用：只查帮助文本没意义（用户态支持不代表内核/xtables 支持），
+# 在专用探测链里真实插入一条规则，结果缓存，避免每轮重复探测。
 snat_random_fully() {
-    local cmd=$1
+    local cmd=$1 probe=DNATCFG_PROBE
     [[ "${DNAT_RANDOM_FULLY:-1}" == "1" ]] || return 1
     if [[ -z ${random_fully_support[$cmd]+x} ]]; then
-        if "$cmd" -w -t nat -j SNAT -h 2>/dev/null | grep -q -- '--random-fully'; then
-            random_fully_support[$cmd]=1
-        else
-            random_fully_support[$cmd]=0
+        random_fully_support[$cmd]=0
+        # 探测链可能残留（上次异常退出），先尝试创建，失败就清空复用
+        if "$cmd" -w -t nat -N "$probe" 2>/dev/null || "$cmd" -w -t nat -F "$probe" 2>/dev/null; then
+            if "$cmd" -w -t nat -A "$probe" -p tcp -m comment --comment dnatcfg-probe \
+                -j SNAT --to-source 192.0.2.1 --random-fully 2>/dev/null; then
+                random_fully_support[$cmd]=1
+            fi
+            "$cmd" -w -t nat -F "$probe" 2>/dev/null
+            "$cmd" -w -t nat -X "$probe" 2>/dev/null
         fi
     fi
     [[ ${random_fully_support[$cmd]} == 1 ]]
@@ -589,8 +597,11 @@ save_cache() {
 ensure_forward_jump() {
     local cmd=$1
     if ! "$cmd" -w -C FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null; then
-        "$cmd" -w -I FORWARD 1 -m comment --comment dnatcfg -j DNATCFG_FWD
+        # 链被外部删除时不在这里报错，由调用方走完整同步重建
+        "$cmd" -w -S DNATCFG_FWD >/dev/null 2>&1 || return 1
+        "$cmd" -w -I FORWARD 1 -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null || return 1
     fi
+    return 0
 }
 
 # 可选 TCP MSS clamping（默认开启，DNAT_MSS_CLAMP=0 可关闭），避免隧道/PPPoE 下的 PMTU 黑洞。
@@ -627,9 +638,10 @@ sync_family() {
     fi
     generate_snat_map "$family"
     desired=$(cat "$work/entries$family" "$work/snat$family" | md5sum | awk '{print $1}')
-    # 配置与 DNS 结果未变化时，非漂移检查周期直接跳过 ipset/iptables-save 指纹计算
-    if [[ $desired == "$old_digest" ]] && (( sync_cycle % drift_interval != 0 )); then
-        ensure_forwarding_state "$cmd" "$family"
+    # 配置与 DNS 结果未变化时，非漂移检查周期直接跳过 ipset/iptables-save 指纹计算；
+    # 受管链/跳转被外部删除时 ensure_forwarding_state 会失败，此时改走完整同步重建。
+    if [[ $desired == "$old_digest" ]] && (( sync_cycle % drift_interval != 0 )) &&
+        ensure_forwarding_state "$cmd" "$family"; then
         ensure_mss_clamp "$cmd" "$family"
         save_cache "$family"
         return $?
@@ -641,8 +653,8 @@ sync_family() {
     check_active_references "$active" "$save" || return 1
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
     set_live=$(set_fingerprint "$active") || { log "[ERROR] 无法读取 ipset $active"; return 1; }
-    if [[ $desired == "$old_digest" && $live == "$old_live" && $set_live == "$old_set" ]]; then
-        ensure_forwarding_state "$cmd" "$family"
+    if [[ $desired == "$old_digest" && $live == "$old_live" && $set_live == "$old_set" ]] &&
+        ensure_forwarding_state "$cmd" "$family"; then
         ensure_mss_clamp "$cmd" "$family"
         save_cache "$family"
         return $?
