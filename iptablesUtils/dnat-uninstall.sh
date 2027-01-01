@@ -28,38 +28,6 @@ if [[ -f "$base/config-path" && ! -L "$base/config-path" ]]; then
     fi
 fi
 
-# 3. 清理 IPv4 规则 (NAT & FORWARD)
-echo "正在清理 IPv4 相关规则..."
-if ! iptables -w -t nat -S PREROUTING >/dev/null || ! iptables -w -S FORWARD >/dev/null; then
-    echo "无法读取 IPv4 防火墙规则" >&2
-    exit 1
-fi
-for chain in PREROUTING POSTROUTING; do
-    while num=$(iptables -w -t nat -L "$chain" -n --line-numbers | awk '/\/\* dnat_rule \*\// {print $1; exit}') && [ -n "$num" ]; do
-        iptables -w -t nat -D "$chain" "$num" || exit 1
-    done
-done
-
-while num=$(iptables -w -L FORWARD -n --line-numbers | awk '/\/\* dnat_rule \*\// {print $1; exit}') && [ -n "$num" ]; do
-    iptables -w -D FORWARD "$num" || exit 1
-done
-
-# 4. 清理 IPv6 规则 (NAT & FORWARD)
-echo "正在清理 IPv6 相关规则..."
-if ! ip6tables -w -t nat -S PREROUTING >/dev/null || ! ip6tables -w -S FORWARD >/dev/null; then
-    echo "无法读取 IPv6 防火墙规则" >&2
-    exit 1
-fi
-for chain in PREROUTING POSTROUTING; do
-    while num=$(ip6tables -w -t nat -L "$chain" -n --line-numbers | awk '/\/\* dnat_rule \*\// {print $1; exit}') && [ -n "$num" ]; do
-        ip6tables -w -t nat -D "$chain" "$num" || exit 1
-    done
-done
-
-while num=$(ip6tables -w -L FORWARD -n --line-numbers | awk '/\/\* dnat_rule \*\// {print $1; exit}') && [ -n "$num" ]; do
-    ip6tables -w -D FORWARD "$num" || exit 1
-done
-
 remove_managed_chains() {
     local cmd=$1 table hook chain spec snapshot num
     for spec in "filter FORWARD DNATCFG_FWD" "nat PREROUTING DNATCFG_PRE" "nat POSTROUTING DNATCFG_POST"; do
@@ -82,35 +50,53 @@ remove_managed_chains() {
     done
 }
 
-if ! remove_managed_chains iptables || ! remove_managed_chains ip6tables; then
-    echo "清理规则失败，请手动检查 iptables 和 ip6tables。" >&2
-    exit 1
-fi
+# 按地址族逐族清理：单栈机器（或内核禁用某一协议族）只跳过不可用的那一族，
+# 不因 ip6tables / iptables 不可用而中断整个卸载流程。
+cleanup_family_rules() {
+    local cmd=$1 label=$2 chain num
+    if ! command -v "$cmd" >/dev/null 2>&1 ||
+        ! "$cmd" -w -t nat -S PREROUTING >/dev/null 2>&1 ||
+        ! "$cmd" -w -S FORWARD >/dev/null 2>&1; then
+        echo "未检测到可用的 ${label} 防火墙，跳过 ${label} 规则清理"
+        return 0
+    fi
+    echo "正在清理 ${label} 相关规则..."
+    for chain in PREROUTING POSTROUTING; do
+        while num=$("$cmd" -w -t nat -L "$chain" -n --line-numbers | awk '/\/\* dnat_rule \*\// {print $1; exit}') && [ -n "$num" ]; do
+            "$cmd" -w -t nat -D "$chain" "$num" || return 1
+        done
+    done
 
-# 清理 --random-fully 探测过程中异常退出留下的临时链
-for cmd in iptables ip6tables; do
+    while num=$("$cmd" -w -L FORWARD -n --line-numbers | awk '/\/\* dnat_rule \*\// {print $1; exit}') && [ -n "$num" ]; do
+        "$cmd" -w -D FORWARD "$num" || return 1
+    done
+
+    remove_managed_chains "$cmd" || return 1
+
+    # 清理 --random-fully 探测过程中异常退出留下的临时链
     if "$cmd" -w -t nat -S DNATCFG_PROBE >/dev/null 2>&1; then
         "$cmd" -w -t nat -F DNATCFG_PROBE 2>/dev/null
         "$cmd" -w -t nat -X DNATCFG_PROBE 2>/dev/null
     fi
-done
 
-# 清理 dnatcfg 管理的 TCPMSS clamping 规则（mangle FORWARD）
-# 同时覆盖新版（限定 ctstate DNAT）与旧版（未限定）两种写法
-for cmd in iptables ip6tables; do
+    # 清理 dnatcfg 管理的 TCPMSS clamping 规则（mangle FORWARD）
+    # 同时覆盖新版（限定 ctstate DNAT）与旧版（未限定）两种写法
     if "$cmd" -w -t mangle -S FORWARD >/dev/null 2>&1; then
         while "$cmd" -w -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN \
             -m conntrack --ctstate DNAT -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do
             "$cmd" -w -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN \
-                -m conntrack --ctstate DNAT -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu || exit 1
+                -m conntrack --ctstate DNAT -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu || return 1
         done
         while "$cmd" -w -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN \
             -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do
             "$cmd" -w -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN \
-                -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu || exit 1
+                -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu || return 1
         done
     fi
-done
+}
+
+cleanup_family_rules iptables IPv4 || { echo "清理 IPv4 规则失败，请手动检查 iptables。" >&2; exit 1; }
+cleanup_family_rules ip6tables IPv6 || { echo "清理 IPv6 规则失败，请手动检查 ip6tables。" >&2; exit 1; }
 
 # 5. 销毁 ipset 集合 (v4 & v6)
 echo "正在清理 ipset 集合..."
@@ -119,8 +105,7 @@ if command -v ipset >/dev/null 2>&1; then
     for set_name in dnatcfg4 dnatcfg4_stg dnatcfg6 dnatcfg6_stg dnat_whitelist dnat_whitelist_v6; do
         if grep -Fxq "$set_name" <<< "$sets"; then
             ipset destroy "$set_name" || {
-                echo "无法删除 ${set_name}；它可能仍被其他规则引用。" >&2
-                exit 1
+                echo "[WARN] 无法删除 ipset ${set_name}；它可能仍被其他规则引用，请手动检查。" >&2
             }
         fi
     done
@@ -136,7 +121,7 @@ fi
 rm -rf "$base"
 rm -f /usr/local/bin/dnat.sh || { echo "无法删除 /usr/local/bin/dnat.sh" >&2; exit 1; }
 
-echo -e "${red}双栈卸载完成！${black}"
+echo -e "${red}卸载完成！${black}"
 if [ -n "$external_conf" ]; then
     echo "提示：外部配置文件 $external_conf 未删除；如不再需要请手动清理。"
 fi
@@ -146,5 +131,5 @@ if command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker 2>/de
 else
     echo "如确认无 Docker 或其他转发服务，可手动关闭："
     echo "sysctl -w net.ipv4.ip_forward=0"
-    echo "sysctl -w net.ipv6.conf.all.forwarding=0"
+    [[ -e /proc/sys/net/ipv6/conf/all/forwarding ]] && echo "sysctl -w net.ipv6.conf.all.forwarding=0"
 fi

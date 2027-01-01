@@ -97,11 +97,22 @@ if [[ ! -e $base/config-path && ! -L $base/config-path ]]; then
 fi
 
 init_dependency() {
-    local missing=() command
+    local missing=() command ipv6_disabled=0
     # ss 来自 iproute2，是端口/SSH 端口检查的基础；iptables-restore 等来自 iptables
-    for command in dig ip ss ipset iptables ip6tables iptables-save ip6tables-save iptables-restore ip6tables-restore flock; do
+    for command in dig ip ss ipset iptables iptables-save iptables-restore flock; do
         command -v "$command" >/dev/null 2>&1 || missing+=("$command")
     done
+    # IPv6 工具仅在内核支持 IPv6 且未在 /etc/dnat/env 中关闭 IPv6 时才要求，
+    # 否则纯 IPv4 机器（或 ipv6.disable=1 的机器）会因缺少 ip6tables 无法打开管理菜单。
+    if [[ -r $base/env ]] &&
+        grep -Eq '^[[:space:]]*DNAT_IPV6[[:space:]]*=[[:space:]]*(0|false|no)[[:space:]]*$' "$base/env"; then
+        ipv6_disabled=1
+    fi
+    if (( ! ipv6_disabled )) && [[ -e /proc/sys/net/ipv6/conf/all/forwarding ]]; then
+        for command in ip6tables ip6tables-save ip6tables-restore; do
+            command -v "$command" >/dev/null 2>&1 || missing+=("$command")
+        done
+    fi
     if ((${#missing[@]})); then
         echo "缺少命令: ${missing[*]}，正在安装依赖..."
         command -v apt-get >/dev/null 2>&1 || { echo "请手动安装 dnsutils、iproute2、ipset、iptables 和 util-linux" >&2; return 1; }
@@ -143,6 +154,35 @@ declare -A dig_mem_cache=()
 declare -A dig_mem_rc=()
 declare -A snat_cache=()
 declare -A random_fully_support=()
+
+# 判断本机是否具备某个地址族的转发能力：命令、内核转发开关、全局地址三者齐备才启用。
+# /etc/dnat/env 里可用 DNAT_IPV4=0 / DNAT_IPV6=0 手动关闭某一族（例如有 IPv6 地址但无 IPv6 出口）。
+family_enabled() {
+    local family=$1 cmd proc_file inet override bin
+    if [[ $family == 4 ]]; then
+        override=${DNAT_IPV4:-}
+        cmd=iptables
+        proc_file=/proc/sys/net/ipv4/ip_forward
+        inet=inet
+    else
+        override=${DNAT_IPV6:-}
+        cmd=ip6tables
+        proc_file=/proc/sys/net/ipv6/conf/all/forwarding
+        inet=inet6
+    fi
+    [[ $override == 0 || $override == false || $override == no ]] && return 1
+    for bin in ip "$cmd" "${cmd}-save" "${cmd}-restore"; do
+        command -v "$bin" >/dev/null 2>&1 || return 1
+    done
+    [[ -w $proc_file ]] || return 1
+    # ip -o 输出形如 "2: eth0    inet 172.28.74.147/24 ... scope global eth0"，
+    # 接口名在第 2 列，地址族标识不固定在某一列，因此按字段查找。
+    ip -"$family" -o addr show scope global 2>/dev/null |
+        awk -v inet="$inet" '{
+            for (i = 1; i < NF; i++)
+                if ($i == inet && $(i+1) ~ /^[0-9a-fA-F:.]+\//) { found = 1; exit }
+        } END { exit !found }'
+}
 
 log_throttled() {
     local key=$1
@@ -535,9 +575,11 @@ build_rules() {
         done < "$work/entries$family"
         echo COMMIT
     } > "$filter"
-    # 每轮只探测一次 --random-fully，不要放在条目循环里重复调用
+    # 每轮只探测一次 --random-fully，不要放在条目循环里重复调用；退役空同步时无需探测
     random_fully=
-    snat_random_fully "$cmd" && random_fully=" --random-fully"
+    if [[ ${retiring_family:-} != "$family" ]]; then
+        snat_random_fully "$cmd" && random_fully=" --random-fully"
+    fi
     {
         echo '*nat'
         echo ':DNATCFG_PRE - [0:0]'
@@ -724,6 +766,8 @@ ensure_mss_clamp() {
     local want='-A FORWARD -p tcp -m tcp --tcp-flags SYN,RST SYN -m conntrack --ctstate DNAT -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu'
     local want_legacy='-A FORWARD -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu'
     [[ "${DNAT_MSS_CLAMP:-1}" == "1" ]] || enabled=0
+    # 该地址族被停用/退役时强制移除本服务留下的 MSS clamping 规则
+    [[ ${3:-0} == 1 ]] && enabled=0
     snapshot=$("$cmd" -w -t mangle -S FORWARD 2>/dev/null) || snapshot=
     first=$(awk '$1 == "-A" {print; exit}' <<< "$snapshot")
     # 稳态只看“本服务那条规则”本身，不看注释关键词总数：
@@ -750,7 +794,8 @@ ensure_mss_clamp() {
 
 sync_family() {
     local family=$1 cmd save restore desired live old_digest old_live snapshot
-    local active stage set_family set_live old_set
+    local active stage set_family set_live old_set retiring=0
+    [[ ${retiring_family:-} == "$family" ]] && retiring=1
     if [[ $family == 4 ]]; then
         cmd=iptables; save=iptables-save; restore=iptables-restore
         old_digest=$last_desired4; old_live=$last_live4
@@ -760,30 +805,37 @@ sync_family() {
         old_digest=$last_desired6; old_live=$last_live6
         active=dnatcfg6; stage=dnatcfg6_stg; set_family=inet6; old_set=$last_set6
     fi
-    generate_snat_map "$family"
+    if (( retiring )); then
+        : > "$work/snat$family"
+    else
+        generate_snat_map "$family"
+    fi
     desired=$(cat "$work/entries$family" "$work/snat$family" | md5sum | awk '{print $1}')
     # 配置与 DNS 结果未变化时，非漂移检查周期直接跳过 ipset/iptables-save 指纹计算；
     # 受管链/跳转被外部删除时 ensure_forwarding_state 会失败，此时改走完整同步重建。
+    # 退役空同步不走转发开关与自愈检查，只负责把遗留规则/缓存清掉。
     if [[ $desired == "$old_digest" ]] && (( sync_cycle % drift_interval != 0 )) &&
-        ensure_forwarding_state "$cmd" "$family"; then
-        ensure_mss_clamp "$cmd" "$family"
+        { (( retiring )) || ensure_forwarding_state "$cmd" "$family"; }; then
+        ensure_mss_clamp "$cmd" "$family" "$retiring"
         save_cache "$family"
         return $?
     fi
     if ! ensure_set "$active" "$set_family" || ! ensure_set "$stage" "$set_family"; then
-        log "[ERROR] IPv$family ipset 初始化失败，保留旧规则"
+        log_throttled "ipset|$family" "[ERROR] IPv$family ipset 初始化失败，保留旧规则"
         return 1
     fi
     check_active_references "$active" "$save" || return 1
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
     set_live=$(set_fingerprint "$active") || { log "[ERROR] 无法读取 ipset $active"; return 1; }
     if [[ $desired == "$old_digest" && $live == "$old_live" && $set_live == "$old_set" ]] &&
-        ensure_forwarding_state "$cmd" "$family"; then
-        ensure_mss_clamp "$cmd" "$family"
+        { (( retiring )) || ensure_forwarding_state "$cmd" "$family"; }; then
+        ensure_mss_clamp "$cmd" "$family" "$retiring"
         save_cache "$family"
         return $?
     fi
-    enable_forwarding "$family" || { log "[ERROR] IPv$family 转发初始化失败"; return 1; }
+    if (( ! retiring )); then
+        enable_forwarding "$family" || { log "[ERROR] IPv$family 转发初始化失败"; return 1; }
+    fi
     stage_set "$family" "$stage" || { log "[ERROR] IPv$family ipset 构建失败，保留旧规则"; return 1; }
     build_rules "$family" "$cmd" "$active"
     if ! "$restore" -w --test --noflush < "$work/filter$family" ||
@@ -821,7 +873,7 @@ sync_family() {
         log "[WARN] IPv$family PREROUTING 跳转位置校正失败，请手动检查规则"
     ensure_hook_jump "$cmd" nat POSTROUTING DNATCFG_POST ||
         log "[WARN] IPv$family POSTROUTING 跳转位置校正失败，请手动检查规则"
-    ensure_mss_clamp "$cmd" "$family"
+    ensure_mss_clamp "$cmd" "$family" "$retiring"
     clear_legacy "$cmd" || { log "[ERROR] IPv$family 旧规则清理失败，将重试"; return 1; }
     clear_stale_probe "$cmd"
     save_cache "$family" || log "[WARN] IPv$family 缓存保存失败，下一轮将重试"
@@ -837,7 +889,29 @@ sync_family() {
         last_desired6=$desired; last_live6=$live; last_set6=$set_live
         last_fwd6=$last_fwd_fp; last_pre6=$last_pre_fp; last_post6=$last_post_fp
     fi
-    log "[INFO] IPv$family 规则同步完成"
+    if (( retiring )); then
+        log "[INFO] IPv$family 遗留规则已清理（该地址族当前不可用）"
+    else
+        log "[INFO] IPv$family 规则同步完成"
+    fi
+}
+
+# 地址族由可用变为不可用（例如拔掉 IPv6、或在 env 中设置 DNAT_IPV6=0）时，
+# 清理该族遗留的 DNAT 规则与解析缓存；从未启用过该族或内核不支持该族时直接跳过。
+retire_disabled_family() {
+    local family=$1 cmd save
+    if [[ $family == 4 ]]; then
+        cmd=iptables; save=iptables-save
+    else
+        cmd=ip6tables; save=ip6tables-save
+    fi
+    command -v "$cmd" >/dev/null 2>&1 && command -v "$save" >/dev/null 2>&1 || return 0
+    "$cmd" -w -t nat -S DNATCFG_PRE >/dev/null 2>&1 || return 0
+    : > "$work/entries$family"
+    : > "$work/snat$family"
+    retiring_family=$family
+    sync_family "$family"
+    retiring_family=
 }
 
 cleanup() {
@@ -867,17 +941,40 @@ while :; do
     dig_mem_rc=()
     work=$(mktemp -d "$base/.dnat.XXXXXX") || { log "[ERROR] 无法创建临时目录"; exit 1; }
     if load_config_path && read_config; then
-        # IPv4/IPv6 同时并行预取，单族并发数平分总并发上限，减少双栈等待时间
-        per_family_concurrency=$(( (dns_concurrency + 1) / 2 ))
-        (( per_family_concurrency < 1 )) && per_family_concurrency=1
-        ( trap - EXIT; prefetch_family_dns 4 "$per_family_concurrency" ) &
-        pf4=$!
-        ( trap - EXIT; prefetch_family_dns 6 "$per_family_concurrency" ) &
-        pf6=$!
-        wait "$pf4" 2>/dev/null || true
-        wait "$pf6" 2>/dev/null || true
-        if prepare_family 4; then sync_family 4 || true; fi
-        if prepare_family 6; then sync_family 6 || true; fi
+        enabled4=0 enabled6=0
+        family_enabled 4 && enabled4=1
+        family_enabled 6 && enabled6=1
+        if (( ! enabled4 && ! enabled6 )); then
+            log_throttled "family|none" "[WARN] 未检测到可用的 IPv4/IPv6 出口，暂停规则同步"
+        fi
+        # 双栈时并发平分，单栈时该族独享总并发上限
+        if (( enabled4 && enabled6 )); then
+            per_family_concurrency=$(( (dns_concurrency + 1) / 2 ))
+            (( per_family_concurrency < 1 )) && per_family_concurrency=1
+        else
+            per_family_concurrency=$dns_concurrency
+        fi
+        pf4='' pf6=''
+        if (( enabled4 )); then
+            ( trap - EXIT; prefetch_family_dns 4 "$per_family_concurrency" ) &
+            pf4=$!
+        fi
+        if (( enabled6 )); then
+            ( trap - EXIT; prefetch_family_dns 6 "$per_family_concurrency" ) &
+            pf6=$!
+        fi
+        [[ -n $pf4 ]] && wait "$pf4" 2>/dev/null || true
+        [[ -n $pf6 ]] && wait "$pf6" 2>/dev/null || true
+        if (( enabled4 )); then
+            if prepare_family 4; then sync_family 4 || true; fi
+        else
+            retire_disabled_family 4 || true
+        fi
+        if (( enabled6 )); then
+            if prepare_family 6; then sync_family 6 || true; fi
+        else
+            retire_disabled_family 6 || true
+        fi
     fi
     cleanup
     # 用后台 sleep + wait 代替前台 sleep：bash 在前台命令阻塞时不会立刻处理 TERM/INT 的 trap，
@@ -1092,11 +1189,19 @@ select todo in 增加转发规则 删除转发规则 强制刷新服务 查看ip
         设置配置文件路径) setConfigPath ;;
         查看ipset配置)
             for set_name in dnatcfg4 dnatcfg6; do
-                ipset list "$set_name" || echo "无法读取 ipset: $set_name" >&2
+                if ipset list -terse "$set_name" >/dev/null 2>&1; then
+                    ipset list "$set_name"
+                else
+                    echo "--- ipset $set_name 不存在或不可用，已跳过 ---"
+                fi
             done
             ;;
         查看iptables配置)
             for cmd in iptables ip6tables; do
+                if ! "$cmd" -w -t nat -L -n >/dev/null 2>&1; then
+                    echo "--- $cmd 不可用，已跳过 ---"
+                    continue
+                fi
                 echo "--- $cmd NAT ---"
                 "$cmd" -w -t nat -L -n --line-numbers
                 echo "--- $cmd FORWARD ---"
