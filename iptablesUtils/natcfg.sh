@@ -374,7 +374,7 @@ enable_forwarding() {
 # 直接读 /proc 判断转发开关，避免每轮派生子进程。
 # 返回非 0 表示受管链/跳转缺失或被清空，调用方需走完整同步重建。
 ensure_forwarding_state() {
-    local cmd=$1 family=$2 value rules entries
+    local cmd=$1 family=$2 value rules entries expected
     [[ -n ${work:-} && -s $work/entries$family ]] || return 0
     if [[ $family == 4 ]]; then
         value=$(< /proc/sys/net/ipv4/ip_forward)
@@ -390,11 +390,23 @@ ensure_forwarding_state() {
         return 1
     fi
     ensure_forward_jump "$cmd" || return 1
+    entries=$(wc -l < "$work/entries$family")
     # 受管链被外部清空（如 iptables -F DNATCFG_FWD）时跳转仍在但转发全被丢弃，
     # 按“2 条固定规则 + 每条转发 1 条 RELATED 规则”校验链内容是否完整。
     rules=$("$cmd" -w -S DNATCFG_FWD 2>/dev/null | grep -c '^-A ' || true)
-    entries=$(wc -l < "$work/entries$family")
     (( rules >= entries + 2 )) || return 1
+    # NAT 链同理：清空后 DNAT/SNAT 规则全丢，跳转还在但流量不再被改写
+    rules=$("$cmd" -w -t nat -S DNATCFG_PRE 2>/dev/null | grep -c '^-A ' || true)
+    (( rules >= entries * 2 )) || return 1
+    rules=$("$cmd" -w -t nat -S DNATCFG_POST 2>/dev/null | grep -c '^-A ' || true)
+    (( rules >= entries * 2 )) || return 1
+    # 集合被外部 flush 后成员全丢，ACCEPT 规则再也匹配不到，新连接会被 FORWARD 丢弃。
+    # 期望条目数按 (地址,协议,端口) 去重后计算，多个本地端口指向同一目标时不会误判。
+    expected=$(awk '{c[$3 ",tcp:" $4]=1; c[$3 ",udp:" $4]=1} END {print length(c)+0}' "$work/entries$family")
+    rules=$(ipset list -terse "dnatcfg$family" 2>/dev/null |
+        awk '$1 == "Number" && $2 == "of" && $3 == "entries:" {print $4; exit}')
+    [[ $rules =~ ^[0-9]+$ ]] || return 1
+    (( rules == expected )) || return 1
     return 0
 }
 
