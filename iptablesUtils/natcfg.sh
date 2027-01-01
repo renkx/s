@@ -161,19 +161,45 @@ valid_port() {
     [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535))
 }
 
+# 从 ss 快照提取“对外监听的端口集合”（空格分隔、首尾也带空格），无法读取时返回 2。
+# 回环监听（127.*、[::1]、::1）不会被 DNAT 截走，忽略。
+listening_port_set() {
+    local out=${listen_snapshot:-}
+    if [[ -z $out ]]; then
+        out=$(ss -lntu) || return 2
+    fi
+    [[ -n ${out//[[:space:]]/} ]] || return 2
+    awk '
+        {
+            addr = $5
+            idx = 0
+            for (i = length(addr); i > 0; i--) {
+                if (substr(addr, i, 1) == ":") { idx = i; break }
+            }
+            if (!idx) next
+            port = substr(addr, idx + 1)
+            if (port !~ /^[0-9]+$/) next
+            host = substr(addr, 1, idx - 1)
+            if (host ~ /^127\./ || host == "[::1]" || host == "::1") next
+            printf "%d ", port + 0
+        }
+    ' <<< "$out"
+}
+
 # 输出通过校验的端口、目标和端口；格式错误时保留现有规则。
 read_config() {
-    local line lport target host rport rc seen=" " ssh_port_list
+    local line lport target host rport seen=" " ssh_port_list listen_ports
     if [[ ! -f $conf || ! -r $conf ]]; then
         log "[ERROR] 配置文件不存在或不可读取: ${conf}；保留现有规则"
         return 1
     fi
-    # 每轮只获取一次 SSH 端口和监听端口快照，避免每条规则都派生子进程
-    ssh_port_list=$(ssh_ports)
-    if ! listen_snapshot=$(ss -lntu); then
+    # 每轮只获取一次 SSH 端口和监听端口集合，逐条规则只做字符串比对（避免每条派生子进程）
+    ssh_port_list=" $(ssh_ports | tr '\n' ' ') "
+    if ! listen_snapshot=$(ss -lntu) || ! listen_ports=$(listening_port_set); then
         log "[ERROR] 无法读取本机端口占用情况；保留现有规则"
         return 1
     fi
+    listen_ports=" $listen_ports"
     : > "$work/config"
     while IFS= read -r line || [[ -n $line ]]; do
         line=${line//[[:space:]]/}
@@ -197,18 +223,12 @@ read_config() {
             log "[ERROR] 目标无效或本地端口重复: $line"
             return 1
         fi
-        if printf '%s\n' "$ssh_port_list" | grep -qx "$lport"; then
-            log "[WARN] 本地端口 ${lport} 是 SSH 端口，已跳过转发: ${line}"
+        if [[ $ssh_port_list == *" $lport "* ]]; then
+            log_throttled "skip|$lport|ssh" "[WARN] 本地端口 ${lport} 是 SSH 端口，已跳过转发: ${line}"
             continue
         fi
-        rc=0
-        port_listened "$lport" || rc=$?
-        if ((rc == 2)); then
-            log "[ERROR] 无法读取本机端口占用情况；保留现有规则"
-            return 1
-        fi
-        if ((rc == 0)); then
-            log "[WARN] 本地端口 ${lport} 正在对外监听，已跳过转发: ${line}"
+        if [[ $listen_ports == *" $lport "* ]]; then
+            log_throttled "skip|$lport|listen" "[WARN] 本地端口 ${lport} 正在对外监听，已跳过转发: ${line}"
             continue
         fi
         seen+="$lport "
@@ -640,21 +660,29 @@ save_cache() {
     done
 }
 
-# 跳转必须位于 hook 链第 1 位（前面一旦被插入 RETURN/DROP/ACCEPT，中转流量会被提前跳过）；
-# restore 文件不支持 -I，所以单独处理。返回非 0 表示受管链不存在或插入失败。
+# 跳转必须位于 hook 链第 1 位且只有一条（前面一旦被插入 RETURN/DROP/ACCEPT，或重复出现多条，
+# 中转流量会被提前跳过/重复匹配）；restore 文件不支持 -I，所以单独处理。
+# 返回非 0 表示受管链不存在或插入失败。
 ensure_hook_jump() {
-    local cmd=$1 table=$2 hook=$3 chain=$4 first
-    if ! "$cmd" -w -t "$table" -C "$hook" -m comment --comment dnatcfg -j "$chain" 2>/dev/null; then
+    local cmd=$1 table=$2 hook=$3 chain=$4 first count
+    local -a spec=(-m comment --comment dnatcfg -j "$chain")
+    if ! "$cmd" -w -t "$table" -C "$hook" "${spec[@]}" 2>/dev/null; then
         # 链被外部删除时不在这里报错，由调用方走完整同步重建
         "$cmd" -w -t "$table" -S "$chain" >/dev/null 2>&1 || return 1
-        "$cmd" -w -t "$table" -I "$hook" 1 -m comment --comment dnatcfg -j "$chain" 2>/dev/null || return 1
+        "$cmd" -w -t "$table" -I "$hook" 1 "${spec[@]}" 2>/dev/null || return 1
         return 0
     fi
-    # 已有跳转但已被其它规则挤到后面时挪回第 1 位（-S 首行是 -P 策略，需找第一条 -A）
+    count=$("$cmd" -w -t "$table" -S "$hook" 2>/dev/null | grep -c -- "-j $chain" || true)
     first=$("$cmd" -w -t "$table" -S "$hook" 2>/dev/null | awk '$1 == "-A" {print; exit}')
-    [[ $first == *"-j $chain"* ]] && return 0
-    "$cmd" -w -t "$table" -D "$hook" -m comment --comment dnatcfg -j "$chain" 2>/dev/null || return 0
-    "$cmd" -w -t "$table" -I "$hook" 1 -m comment --comment dnatcfg -j "$chain" 2>/dev/null || return 1
+    # 只有一条且已在首位才算正常（-S 首行是 -P 策略，需找第一条 -A）
+    if (( count == 1 )) && [[ $first == *"-j $chain"* ]]; then
+        return 0
+    fi
+    # 先删干净所有重复跳转，再插回第 1 位
+    while "$cmd" -w -t "$table" -C "$hook" "${spec[@]}" 2>/dev/null; do
+        "$cmd" -w -t "$table" -D "$hook" "${spec[@]}" 2>/dev/null || break
+    done
+    "$cmd" -w -t "$table" -I "$hook" 1 "${spec[@]}" 2>/dev/null || return 1
     return 0
 }
 
