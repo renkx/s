@@ -370,10 +370,11 @@ enable_forwarding() {
     fi
 }
 
-# 轻量自愈：规则未变化时也确保转发开关与 FORWARD 跳转存在（用户或其它脚本改动后可自动恢复）。
-# 直接读 /proc 判断，避免每轮派生子进程。返回非 0 表示受管链已不存在，需要完整同步重建。
+# 轻量自愈：规则未变化时也确保转发开关、受管链及其跳转都在位（用户或其它脚本改动后可自动恢复）。
+# 直接读 /proc 判断转发开关，避免每轮派生子进程。
+# 返回非 0 表示受管链/跳转缺失或被清空，调用方需走完整同步重建。
 ensure_forwarding_state() {
-    local cmd=$1 family=$2 value
+    local cmd=$1 family=$2 value rules entries
     [[ -n ${work:-} && -s $work/entries$family ]] || return 0
     if [[ $family == 4 ]]; then
         value=$(< /proc/sys/net/ipv4/ip_forward)
@@ -384,7 +385,17 @@ ensure_forwarding_state() {
         enable_forwarding "$family" ||
             log "[WARN] IPv$family 转发开关未能开启，请检查 /proc/sys/net/ipv$family/ 是否只读"
     fi
-    ensure_forward_jump "$cmd"
+    if ! "$cmd" -w -t nat -C PREROUTING -m comment --comment dnatcfg -j DNATCFG_PRE 2>/dev/null ||
+        ! "$cmd" -w -t nat -C POSTROUTING -m comment --comment dnatcfg -j DNATCFG_POST 2>/dev/null; then
+        return 1
+    fi
+    ensure_forward_jump "$cmd" || return 1
+    # 受管链被外部清空（如 iptables -F DNATCFG_FWD）时跳转仍在但转发全被丢弃，
+    # 按“2 条固定规则 + 每条转发 1 条 RELATED 规则”校验链内容是否完整。
+    rules=$("$cmd" -w -S DNATCFG_FWD 2>/dev/null | grep -c '^-A ' || true)
+    entries=$(wc -l < "$work/entries$family")
+    (( rules >= entries + 2 )) || return 1
+    return 0
 }
 
 # 可选静态源地址映射：DNAT_USE_SNAT 默认 1（固定单出口静态 IP 节点），按目标路由的 src 生成 SNAT 源；
@@ -455,6 +466,9 @@ build_rules() {
         done < "$work/entries$family"
         echo COMMIT
     } > "$filter"
+    # 每轮只探测一次 --random-fully，不要放在条目循环里重复调用
+    random_fully=
+    snat_random_fully "$cmd" && random_fully=" --random-fully"
     {
         echo '*nat'
         echo ':DNATCFG_PRE - [0:0]'
@@ -469,8 +483,6 @@ build_rules() {
             dst="$address:$rport"
             [[ $family == 6 ]] && dst="[$address]:$rport"
             snat_src=${snat_map[$address]:-}
-            random_fully=
-            snat_random_fully "$cmd" && random_fully=" --random-fully"
             for proto in tcp udp; do
                 printf '%s\n' "-A DNATCFG_PRE -p $proto --dport $lport -j DNAT --to-destination $dst"
                 if [[ -n $snat_src ]]; then
@@ -542,7 +554,12 @@ stage_set() {
             printf 'add %s %s,udp:%s -exist\n' "$stage" "$address" "$rport"
         done < "$work/entries$family"
     } > "$work/set$family"
-    ipset restore < "$work/set$family"
+    if (( $(wc -l < "$work/set$family") > 1 )); then
+        ipset restore < "$work/set$family"
+    else
+        # 无条目时仍需清空临时集合，否则切换后仍残留上一次的目标条目
+        ipset flush "$stage"
+    fi
 }
 
 fingerprint() {
@@ -593,31 +610,44 @@ save_cache() {
     done
 }
 
-# 跳转必须插入到 FORWARD 第 1 位，避免被前面的 DROP 规则挡住；restore 文件不支持 -I，所以单独处理。
+# 跳转必须位于 FORWARD 第 1 位（前面一旦被插入 DROP/ACCEPT 规则，中转流量会被提前终结）；
+# restore 文件不支持 -I，所以单独处理。返回非 0 表示受管链不存在或插入失败。
 ensure_forward_jump() {
-    local cmd=$1
+    local cmd=$1 first
     if ! "$cmd" -w -C FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null; then
         # 链被外部删除时不在这里报错，由调用方走完整同步重建
         "$cmd" -w -S DNATCFG_FWD >/dev/null 2>&1 || return 1
         "$cmd" -w -I FORWARD 1 -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null || return 1
+        return 0
     fi
+    # 已有跳转但已被其它规则挤到后面时挪回第 1 位（-S 首行是 -P 策略，需找第一条 -A）
+    first=$("$cmd" -w -S FORWARD 2>/dev/null | awk '$1 == "-A" {print; exit}')
+    [[ $first == *"-j DNATCFG_FWD"* ]] && return 0
+    "$cmd" -w -D FORWARD -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null || return 0
+    "$cmd" -w -I FORWARD 1 -m comment --comment dnatcfg -j DNATCFG_FWD 2>/dev/null || return 1
     return 0
 }
 
 # 可选 TCP MSS clamping（默认开启，DNAT_MSS_CLAMP=0 可关闭），避免隧道/PPPoE 下的 PMTU 黑洞。
 # 只作用于经 DNAT 的转发连接，避免影响节点上其它转发（Docker/其它代理）流量。
 ensure_mss_clamp() {
-    local cmd=$1 family=$2
+    local cmd=$1 family=$2 count first
     local -a spec=(-p tcp --tcp-flags SYN,RST SYN -m conntrack --ctstate DNAT -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu)
     local -a legacy=(-p tcp --tcp-flags SYN,RST SYN -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu)
     [[ "${DNAT_MSS_CLAMP:-1}" == "1" ]] || return 0
-    # 清理旧版本写入的未限定 ctstate 的规则，避免行为不一致
+    # 只用一次 -S 判定稳态：本服务规则恰好 1 条且位于 FORWARD 第 1 位
+    count=$("$cmd" -w -t mangle -S FORWARD 2>/dev/null | grep -c 'dnatcfg-mss' || true)
+    first=$("$cmd" -w -t mangle -S FORWARD 2>/dev/null | awk '$1 == "-A" {print; exit}')
+    if (( count == 1 )) && [[ $first == *dnatcfg-mss* && $first == *"--ctstate DNAT"* ]]; then
+        return 0
+    fi
+    # 清理旧版写法（未限定 ctstate）与重复/错位规则，再插回第 1 位
     while "$cmd" -w -t mangle -C FORWARD "${legacy[@]}" 2>/dev/null; do
         "$cmd" -w -t mangle -D FORWARD "${legacy[@]}" 2>/dev/null || break
     done
-    if "$cmd" -w -t mangle -C FORWARD "${spec[@]}" 2>/dev/null; then
-        return 0
-    fi
+    while "$cmd" -w -t mangle -C FORWARD "${spec[@]}" 2>/dev/null; do
+        "$cmd" -w -t mangle -D FORWARD "${spec[@]}" 2>/dev/null || break
+    done
     if ! "$cmd" -w -t mangle -I FORWARD 1 "${spec[@]}" 2>/dev/null; then
         log "[WARN] 无法添加 IPv$family TCPMSS clamping 规则（内核可能不支持）"
     fi
@@ -814,6 +844,8 @@ port_listened() {
     else
         out=$(ss -lntu) || return 2
     fi
+    # 快照为空（ss 无输出或读取异常）时按读取失败处理，避免把“读不到”当成“没监听”
+    [[ -n ${out//[[:space:]]/} ]] || return 2
     # 按最后一个冒号切分端口并数值比较，避免 :80 与 :8080 之类的子串误匹配
     awk -v want="$1" '
         {
