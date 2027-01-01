@@ -429,14 +429,17 @@ generate_snat_map() {
 # 探测 --random-fully 是否可用：只查帮助文本没意义（用户态支持不代表内核/xtables 支持），
 # 在专用探测链里真实插入一条规则，结果缓存，避免每轮重复探测。
 snat_random_fully() {
-    local cmd=$1 probe=DNATCFG_PROBE
+    local cmd=$1 probe=DNATCFG_PROBE probe_addr=192.0.2.1
+    # 探测源地址必须与命令的地址族匹配，否则 ip6tables 会因地址非法直接失败
+    [[ $cmd == ip6tables ]] && probe_addr=2001:db8::1
     [[ "${DNAT_RANDOM_FULLY:-1}" == "1" ]] || return 1
     if [[ -z ${random_fully_support[$cmd]+x} ]]; then
         random_fully_support[$cmd]=0
-        # 探测链可能残留（上次异常退出），先尝试创建，失败就清空复用
-        if "$cmd" -w -t nat -N "$probe" 2>/dev/null || "$cmd" -w -t nat -F "$probe" 2>/dev/null; then
+        # 探测链可能残留（上次异常退出或探测中途被杀），先清理再生
+        clear_stale_probe "$cmd"
+        if "$cmd" -w -t nat -N "$probe" 2>/dev/null; then
             if "$cmd" -w -t nat -A "$probe" -p tcp -m comment --comment dnatcfg-probe \
-                -j SNAT --to-source 192.0.2.1 --random-fully 2>/dev/null; then
+                -j SNAT --to-source "$probe_addr" --random-fully 2>/dev/null; then
                 random_fully_support[$cmd]=1
             fi
             "$cmd" -w -t nat -F "$probe" 2>/dev/null
@@ -444,6 +447,14 @@ snat_random_fully() {
         fi
     fi
     [[ ${random_fully_support[$cmd]} == 1 ]]
+}
+
+# 清理探测残留的 nat 链（正常情况下探测后已删除，这里兜底异常退出/被中断的情况）。
+clear_stale_probe() {
+    local cmd=$1 probe=DNATCFG_PROBE
+    "$cmd" -w -t nat -S "$probe" >/dev/null 2>&1 || return 0
+    "$cmd" -w -t nat -F "$probe" 2>/dev/null || return 0
+    "$cmd" -w -t nat -X "$probe" 2>/dev/null || return 0
 }
 
 build_rules() {
@@ -631,23 +642,28 @@ ensure_forward_jump() {
 # 可选 TCP MSS clamping（默认开启，DNAT_MSS_CLAMP=0 可关闭），避免隧道/PPPoE 下的 PMTU 黑洞。
 # 只作用于经 DNAT 的转发连接，避免影响节点上其它转发（Docker/其它代理）流量。
 ensure_mss_clamp() {
-    local cmd=$1 family=$2 count first
+    local cmd=$1 family=$2 count first enabled=1
     local -a spec=(-p tcp --tcp-flags SYN,RST SYN -m conntrack --ctstate DNAT -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu)
     local -a legacy=(-p tcp --tcp-flags SYN,RST SYN -m comment --comment dnatcfg-mss -j TCPMSS --clamp-mss-to-pmtu)
-    [[ "${DNAT_MSS_CLAMP:-1}" == "1" ]] || return 0
-    # 只用一次 -S 判定稳态：本服务规则恰好 1 条且位于 FORWARD 第 1 位
+    [[ "${DNAT_MSS_CLAMP:-1}" == "1" ]] || enabled=0
     count=$("$cmd" -w -t mangle -S FORWARD 2>/dev/null | grep -c 'dnatcfg-mss' || true)
-    first=$("$cmd" -w -t mangle -S FORWARD 2>/dev/null | awk '$1 == "-A" {print; exit}')
-    if (( count == 1 )) && [[ $first == *dnatcfg-mss* && $first == *"--ctstate DNAT"* ]]; then
-        return 0
+    # 只用一次 -S 判定稳态：开启时恰好 1 条且位于 FORWARD 第 1 位；关闭时 1 条都没有
+    if (( enabled )); then
+        first=$("$cmd" -w -t mangle -S FORWARD 2>/dev/null | awk '$1 == "-A" {print; exit}')
+        if (( count == 1 )) && [[ $first == *dnatcfg-mss* && $first == *"--ctstate DNAT"* ]]; then
+            return 0
+        fi
+    else
+        (( count == 0 )) && return 0
     fi
-    # 清理旧版写法（未限定 ctstate）与重复/错位规则，再插回第 1 位
+    # 清理旧版写法（未限定 ctstate）与重复/错位规则
     while "$cmd" -w -t mangle -C FORWARD "${legacy[@]}" 2>/dev/null; do
         "$cmd" -w -t mangle -D FORWARD "${legacy[@]}" 2>/dev/null || break
     done
     while "$cmd" -w -t mangle -C FORWARD "${spec[@]}" 2>/dev/null; do
         "$cmd" -w -t mangle -D FORWARD "${spec[@]}" 2>/dev/null || break
     done
+    (( enabled )) || return 0
     if ! "$cmd" -w -t mangle -I FORWARD 1 "${spec[@]}" 2>/dev/null; then
         log "[WARN] 无法添加 IPv$family TCPMSS clamping 规则（内核可能不支持）"
     fi
@@ -724,6 +740,7 @@ sync_family() {
     fi
     ensure_mss_clamp "$cmd" "$family"
     clear_legacy "$cmd" || { log "[ERROR] IPv$family 旧规则清理失败，将重试"; return 1; }
+    clear_stale_probe "$cmd"
     save_cache "$family" || log "[WARN] IPv$family 缓存保存失败，下一轮将重试"
     live=$(fingerprint "$save") || { log "[ERROR] 无法读取 IPv$family 规则"; return 1; }
     set_live=$(set_fingerprint "$active") || { log "[ERROR] 无法读取 ipset $active"; return 1; }
