@@ -650,11 +650,12 @@ main(){
     echo -e "1. 自动推荐大小（按内存和磁盘计算，清理所有 swap 后重建 /swapfile）"
     echo -e "2. 手动输入大小（清理所有 swap 后重建 /swapfile）"
     echo -e "0. 退出"
-    # 交互输入：stdin 是终端时直读；stdin 被上游菜单占用时带超时读 /dev/tty；
-    # 无控制终端（如管道）时回退读 stdin，避免 ENXIO 报错或无限阻塞
+    # 交互输入：stdin 是终端时直读；stdin 被上游菜单占用时读 /dev/tty（不设超时，
+    # 否则用户思考超过几秒就会被误判失败）；无控制终端时打开 /dev/tty 会立即失败，
+    # 此时回退读 stdin 以支持管道/容器输入
     if [ -t 0 ]; then
         IFS= read -r -p "请选择(0/1/2): " choice
-    elif ! IFS= read -r -t 2 -p "请选择(0/1/2): " choice < /dev/tty 2>/dev/null; then
+    elif ! IFS= read -r -p "请选择(0/1/2): " choice < /dev/tty 2>/dev/null; then
         IFS= read -r -p "请选择(0/1/2): " choice || die "无法读取输入（无终端且标准输入已关闭），请改用参数 auto 或指定大小"
     fi
     case "$choice" in
@@ -674,7 +675,7 @@ main(){
             clear_all_swap
             if [ -t 0 ]; then
                 IFS= read -r -p "请输入新的虚拟内存大小(MB): " new_swap
-            elif ! IFS= read -r -t 2 -p "请输入新的虚拟内存大小(MB): " new_swap < /dev/tty 2>/dev/null; then
+            elif ! IFS= read -r -p "请输入新的虚拟内存大小(MB): " new_swap < /dev/tty 2>/dev/null; then
                 IFS= read -r -p "请输入新的虚拟内存大小(MB): " new_swap || die "无法读取输入（无终端且标准输入已关闭）"
             fi
             ensure_swapfile "$new_swap"
