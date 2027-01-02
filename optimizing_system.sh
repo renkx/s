@@ -14,7 +14,7 @@
 # 可选环境变量：
 #   LOAD_CONNTRACK=auto|1    默认加载 nf_conntrack，保证 net.netfilter.* 参数本次运行即生效
 #   LOAD_CONNTRACK=0         跳过加载 nf_conntrack（net.netfilter.* 参数将无法生效）
-#   NF_TIMEOUT_ESTABLISHED   已建立连接的 conntrack 超时秒数；未设置时按内存档位取 7200/21600/43200
+#   NF_TIMEOUT_ESTABLISHED   已建立连接的 conntrack 超时秒数，默认 43200（12 小时，全档统一）
 #   NF_TIMEOUT_SYN_RECV      nf_conntrack_tcp_timeout_syn_recv，默认 30 秒（半开探测快速回收）
 #   NF_TIMEOUT_SYN_SENT      nf_conntrack_tcp_timeout_syn_sent，默认 60 秒
 #   NF_TIMEOUT_ICMP          nf_conntrack_icmp_timeout，默认 10 秒
@@ -227,7 +227,6 @@ if [ "$MEM_MB" -le 600 ]; then
     TCP_BUFFER_MAX="8388608"   # 8MB：小内存机器单连接上限，200ms RTT 下约 320Mbps
     VM_MIN_FREE="16384"        # 预留 16MB 紧急内存
     TCP_MAX_ORPHANS="65536"    # 孤儿 socket 上限，按内存档位不低于内核默认量级
-    NF_TIMEOUT_ESTABLISHED_DEFAULT="7200"
     TCP_MAX_SYN_BACKLOG="4096"
     SOMAXCONN="4096"
     NETDEV_MAX_BACKLOG="16384"
@@ -243,7 +242,6 @@ elif [ "$MEM_MB" -le 2048 ]; then
     TCP_BUFFER_MAX="33554432"  # 32MB：适合中等内存和跨洲高 RTT 链路
     VM_MIN_FREE="32768"        # 预留 32MB
     TCP_MAX_ORPHANS="131072"
-    NF_TIMEOUT_ESTABLISHED_DEFAULT="21600"
     TCP_MAX_SYN_BACKLOG="16384"
     SOMAXCONN="16384"
     NETDEV_MAX_BACKLOG="32768"
@@ -259,7 +257,6 @@ else
     TCP_BUFFER_MAX="134217728" # 128MB：适合高带宽、长 RTT VPS，不预分配给每条连接
     VM_MIN_FREE="65536"        # 预留 64MB
     TCP_MAX_ORPHANS="262144"
-    NF_TIMEOUT_ESTABLISHED_DEFAULT="43200"
     TCP_MAX_SYN_BACKLOG="65535"
     SOMAXCONN="65535"
     NETDEV_MAX_BACKLOG="65535"
@@ -283,13 +280,16 @@ if [ "$CPU_COUNT" -le 1 ]; then
 fi
 
 # conntrack 超时（主 sysctl 文件与 udev 重应用脚本共用）
-# established 按内存档位取默认（7200/21600/43200），小表更快回收失效条目；
+# established 全档统一 43200（12h）：避免因小内存档压低空闲超时而误伤无心跳长连接；
+# TCPing/扫描已由 nginx preread_timeout 与半开超时处理，无需靠缩短 established；
 # 仍可通过环境变量 NF_TIMEOUT_ESTABLISHED 覆盖，配合 vpn-conntrack-check.timer 监控使用率
-NF_TIMEOUT_ESTABLISHED="${NF_TIMEOUT_ESTABLISHED:-${NF_TIMEOUT_ESTABLISHED_DEFAULT:-43200}}"
+NF_TIMEOUT_ESTABLISHED="${NF_TIMEOUT_ESTABLISHED:-43200}"
 if ! [[ "$NF_TIMEOUT_ESTABLISHED" =~ ^[0-9]+$ ]]; then
     echo_err "NF_TIMEOUT_ESTABLISHED 必须是非负整数，当前值: $NF_TIMEOUT_ESTABLISHED"
     exit 1
 fi
+# 关闭态超时保持内核默认：丢包链路上迟到 FIN/ACK、半关闭与慢关闭需要足够长的跟踪窗口；
+# 抗 TCPing/扫描主要依赖 nginx preread_timeout 与半开超时，不靠压缩关闭态
 NF_TIMEOUT_CLOSE_WAIT=60
 NF_TIMEOUT_FIN_WAIT=120
 NF_TIMEOUT_TIME_WAIT=120
@@ -656,7 +656,7 @@ net.ipv4.udp_mem=$UDP_MEM
 # 按内存档位设置连接跟踪上限（实测每条约 256B 不可回收内核内存，控制在总内存 3~4%）：
 # 让表先满（仅丢新连接）而非把小内存机器拖进 OOM；配合 vpn-conntrack-check.timer 监控使用率
 net.netfilter.nf_conntrack_max=$CONNTRACK_MAX
-# 建立连接超时：按内存档位 7200/21600/43200，小表更快回收失效条目；可被 NF_TIMEOUT_ESTABLISHED 覆盖
+# 建立连接超时：统一 43200（12h），保护无心跳长连接；可被 NF_TIMEOUT_ESTABLISHED 覆盖
 net.netfilter.nf_conntrack_tcp_timeout_established=$NF_TIMEOUT_ESTABLISHED
 # 缩短半开/探测类条目与中间状态超时，加快回收，避免高频探测打满 conntrack 表
 net.netfilter.nf_conntrack_tcp_timeout_syn_recv=$NF_TIMEOUT_SYN_RECV
