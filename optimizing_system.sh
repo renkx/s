@@ -220,7 +220,7 @@ if [ "$MEM_MB" -le 600 ]; then
     # 针对 512MB 左右的小内存大带宽 VPS 优化
     echo_info "检测到内存为 ${MEM_MB}MB，采用 [小内存-高带宽] 保守策略..."
     CONNTRACK_MAX="65536"      # 满表约 16MiB (431Mi 的 3.7%)
-    TARGET_HASHSIZE="16384"
+    TARGET_HASHSIZE="65536"    # 1:1，与 Linux 6.12 自动模式一致（平均链长约 2）
     VM_SWAPPINESS="1"          # 统一策略：尽量保留物理内存，避免文件 swap 抖动；不设 0，保留 OOM 安全网
     VM_DIRTY_RATIO="10"        # 减少脏数据堆积，防止小内存写磁盘时卡死
     VM_DIRTY_BACKGROUND_RATIO="5"
@@ -235,7 +235,7 @@ elif [ "$MEM_MB" -le 2048 ]; then
     # 标准级 VPS (512MB - 2GB) - 通用模式
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [标准性能型] 策略..."
     CONNTRACK_MAX="262144"     # 满表约 64MiB (1936Mi 的 3.3%)
-    TARGET_HASHSIZE="65536"
+    TARGET_HASHSIZE="262144"   # 1:1
     VM_SWAPPINESS="1"
     VM_DIRTY_RATIO="15"
     VM_DIRTY_BACKGROUND_RATIO="10"
@@ -250,7 +250,7 @@ else
     # 高性能服务器 (> 2GB) - 极速模式
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [极致性能型] 策略..."
     CONNTRACK_MAX="524288"     # 满表约 128MiB (4GiB 的 3.1%)
-    TARGET_HASHSIZE="131072"
+    TARGET_HASHSIZE="524288"   # 1:1
     VM_SWAPPINESS="1"          # 所有内存档位统一策略：尽量不用 swap
     VM_DIRTY_RATIO="20"        # 允许更多内存作为磁盘缓存
     VM_DIRTY_BACKGROUND_RATIO="10"
@@ -737,7 +737,7 @@ EOF
   fi
 
   # ========================================================
-  # nf_conntrack 哈希表：hashsize 取 nf_conntrack_max 的 1/4（与内核默认比例一致）
+  # nf_conntrack 哈希表：hashsize = nf_conntrack_max（1:1，与 Linux 6.12 自动计算一致，平均链长约 2）
   # ========================================================
   echo_info "优化 nf_conntrack 哈希桶大小 (hashsize)..."
 
