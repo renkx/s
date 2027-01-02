@@ -468,6 +468,43 @@ print_mem_usage() {
 print_mem_usage "RAM"
 print_mem_usage "SWAP"
 
+# ---------- 2a. zram 压缩交换 ----------
+# 仅在 zram 已作为 swap 启用时显示；压缩统计来自 sysfs mm_stat（重启即清零属正常）
+print_zram_status() {
+    local zram_dev zram_sys zram_size_kb zram_prio comp_line comp mm_orig mm_comp ratio orig_mb comp_mb
+    read -r zram_dev zram_size_kb zram_prio _ < <(LC_ALL=C awk '$1 ~ /^\/dev\/zram[0-9]+$/ {print $1, $3, $5; exit}' /proc/swaps 2>/dev/null)
+    [ -n "${zram_dev:-}" ] || return 0
+    case "$zram_size_kb$zram_prio" in
+        ''|*[!0-9]*) zram_size_kb=0; zram_prio=0 ;;
+    esac
+    zram_sys="/sys/block/${zram_dev#/dev/}"
+
+    comp="未知"
+    if [ -r "$zram_sys/comp_algorithm" ]; then
+        comp_line=$(cat "$zram_sys/comp_algorithm" 2>/dev/null || true)
+        comp=$(printf '%s\n' "$comp_line" | LC_ALL=C sed -n 's/.*\[\([^]]*\)\].*/\1/p')
+        [ -n "$comp" ] || comp="未知"
+    fi
+
+    mm_orig=0; mm_comp=0
+    if [ -r "$zram_sys/mm_stat" ]; then
+        read -r mm_orig mm_comp _ < "$zram_sys/mm_stat" 2>/dev/null || { mm_orig=0; mm_comp=0; }
+        case "$mm_orig$mm_comp" in
+            ''|*[!0-9]*) mm_orig=0; mm_comp=0 ;;
+        esac
+    fi
+
+    if [ "$mm_orig" -gt 0 ] && [ "$mm_comp" -gt 0 ]; then
+        ratio=$(LC_ALL=C awk -v o="$mm_orig" -v c="$mm_comp" 'BEGIN{printf "%.2f", o/c}')
+        orig_mb=$(LC_ALL=C awk -v v="$mm_orig" 'BEGIN{printf "%.1f", v/1048576}')
+        comp_mb=$(LC_ALL=C awk -v v="$mm_comp" 'BEGIN{printf "%.1f", v/1048576}')
+        echo -e " > zram 压缩交换: ${GREEN}${zram_dev}${RESET} ($((zram_size_kb / 1024))MB, ${comp}, 优先级 ${zram_prio}) 压缩率 ${CYAN}${ratio}:1${RESET} (原始 ${orig_mb}MB → 占用 ${comp_mb}MB)"
+    else
+        echo -e " > zram 压缩交换: ${GREEN}${zram_dev}${RESET} ($((zram_size_kb / 1024))MB, ${comp}, 优先级 ${zram_prio}) (暂无压缩数据)"
+    fi
+}
+print_zram_status
+
 # ---------- 3. 磁盘使用 (排除虚拟/容器磁盘) ----------
 echo -e " > 磁盘使用情况:"
 df -hP -x tmpfs -x devtmpfs -x overlay -x squashfs -x loop 2>/dev/null | tail -n +2 | while read -r _ size used avail pcent mount; do
