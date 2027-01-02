@@ -650,8 +650,13 @@ main(){
     echo -e "1. 自动推荐大小（按内存和磁盘计算，清理所有 swap 后重建 /swapfile）"
     echo -e "2. 手动输入大小（清理所有 swap 后重建 /swapfile）"
     echo -e "0. 退出"
-    # 直接读标准输入（交互终端与管道输入均可用；强读 /dev/tty 会在无控制终端时报错或阻塞）
-    IFS= read -r -p "请选择(0/1/2): " choice
+    # 交互输入：stdin 是终端时直读；stdin 被上游菜单占用时带超时读 /dev/tty；
+    # 无控制终端（如管道）时回退读 stdin，避免 ENXIO 报错或无限阻塞
+    if [ -t 0 ]; then
+        IFS= read -r -p "请选择(0/1/2): " choice
+    elif ! IFS= read -r -t 2 -p "请选择(0/1/2): " choice < /dev/tty 2>/dev/null; then
+        IFS= read -r -p "请选择(0/1/2): " choice || die "无法读取输入（无终端且标准输入已关闭），请改用参数 auto 或指定大小"
+    fi
     case "$choice" in
         1)
             local recommended
@@ -667,7 +672,11 @@ main(){
             ;;
         2)
             clear_all_swap
-            IFS= read -r -p "请输入新的虚拟内存大小(MB): " new_swap
+            if [ -t 0 ]; then
+                IFS= read -r -p "请输入新的虚拟内存大小(MB): " new_swap
+            elif ! IFS= read -r -t 2 -p "请输入新的虚拟内存大小(MB): " new_swap < /dev/tty 2>/dev/null; then
+                IFS= read -r -p "请输入新的虚拟内存大小(MB): " new_swap || die "无法读取输入（无终端且标准输入已关闭）"
+            fi
             ensure_swapfile "$new_swap"
             ensure_zram
             ;;
