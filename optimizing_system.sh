@@ -216,7 +216,7 @@ if [ "$MEM_MB" -le 600 ]; then
     echo_info "检测到内存为 ${MEM_MB}MB，采用 [小内存-高带宽] 保守策略..."
     CONNTRACK_MAX="262144"
     TARGET_HASHSIZE="65536"
-    VM_SWAPPINESS="10"        # 统一策略：优先保留物理内存，仅在必要时使用 swap
+    VM_SWAPPINESS="1"         # 统一策略：尽量保留物理内存，避免文件 swap 抖动；不设 0，保留 OOM 安全网
     VM_DIRTY_RATIO="10"       # 减少脏数据堆积，防止小内存写磁盘时卡死
     VM_DIRTY_BACKGROUND_RATIO="5"
     TCP_BUFFER_MAX="16777216" # 16MB：小内存机器更保守，单连接在 200ms RTT 下仍可约 670Mbps
@@ -228,7 +228,7 @@ elif [ "$MEM_MB" -le 2048 ]; then
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [标准性能型] 策略..."
     CONNTRACK_MAX="524288"
     TARGET_HASHSIZE="131072"
-    VM_SWAPPINESS="10"
+    VM_SWAPPINESS="1"
     VM_DIRTY_RATIO="15"
     VM_DIRTY_BACKGROUND_RATIO="10"
     TCP_BUFFER_MAX="67108864" # 64MB：适合中等内存和跨洲高 RTT 链路
@@ -240,7 +240,7 @@ else
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [极致性能型] 策略..."
     CONNTRACK_MAX="1048576"
     TARGET_HASHSIZE="262144"
-    VM_SWAPPINESS="10"        # 所有内存档位统一策略：尽量不用 swap
+    VM_SWAPPINESS="1"         # 所有内存档位统一策略：尽量不用 swap
     VM_DIRTY_RATIO="20"       # 允许更多内存作为磁盘缓存
     VM_DIRTY_BACKGROUND_RATIO="10"
     TCP_BUFFER_MAX="134217728" # 128MB：适合高带宽、长 RTT VPS，不预分配给每条连接
@@ -696,6 +696,7 @@ EOF
       check_sysctl_value net.netfilter.nf_conntrack_udp_timeout "$NF_TIMEOUT_UDP" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
       check_sysctl_value net.netfilter.nf_conntrack_udp_timeout_stream "$NF_TIMEOUT_UDP_STREAM" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
   fi
+  check_sysctl_value vm.swappiness "$VM_SWAPPINESS" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
   if [ "$VERIFY_FAILED" -eq 0 ]; then
       echo_ok "关键内核参数回读验证通过"
   else

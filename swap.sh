@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# zram 压缩交换（默认 auto，仅对 ≤600MB 且内核支持的节点自动启用）：
+#   ZRAM_MODE=off|auto|on   off=强制不启用；auto=小内存且内核支持时启用（默认）；on=全节点强制尝试
+#   ZRAM_DISK_MB=N          手动指定 zram 容量(MB)，统一受 192MB / 内存 50% / calc_swap_mb 上限约束
+#   ZRAM_COMP=NAME          压缩算法，默认 lz4（内核不支持时回退 lz4 / 跳过）
+#   ZRAM_PRIORITY=N         zram swap 优先级，默认 100；/swapfile 使用负优先级(pri=-2)作兜底
 Green="\033[32m"
 Font="\033[0m"
 Red="\033[31m"
@@ -9,6 +14,15 @@ Yellow="\033[33m"
 SWAPFILE="/swapfile"
 FSTAB="/etc/fstab"
 ALPINE_SWAP_START="/etc/local.d/swap.start"
+ZRAM_MODE="${ZRAM_MODE:-auto}"
+ZRAM_DISK_MB="${ZRAM_DISK_MB:-}"
+ZRAM_COMP="${ZRAM_COMP:-lz4}"
+ZRAM_PRIORITY="${ZRAM_PRIORITY:-100}"
+ZRAM_HELPER="/usr/local/sbin/swap-zram.sh"
+ZRAM_SYSTEMD_UNIT="/etc/systemd/system/swap-zram.service"
+ZRAM_MODULES_LOAD="/etc/modules-load.d/swap-zram.conf"
+ZRAM_ALPINE_START="/etc/local.d/swap.zram.start"
+ZRAM_ALPINE_STOP="/etc/local.d/swap.zram.stop"
 temp_swap=""
 
 cleanup(){
@@ -61,6 +75,16 @@ show_mem_swap(){
       LC_ALL=C awk 'NR>1 {printf "  %-15s %-8.0f MB  已用 %-8.0f MB\n", $1, $3/1024, $4/1024}' /proc/swaps
       echo -e "  总计: ${swap_used}/${swap_total} MB (${swap_percentage}%)"
   fi
+  if [ -r /sys/block/zram0/mm_stat ]; then
+      LC_ALL=C awk '
+          NR==1 {
+              orig=$1; comp=$2
+              if (orig>0 && comp>0) {
+                  printf "  zram 压缩率: %.2f:1 (原始 %.1f MB → 占用 %.1f MB)\n", orig/comp, orig/1024/1024, comp/1024/1024
+              }
+          }
+      ' /sys/block/zram0/mm_stat
+  fi
   echo -e "================================\n"
 }
 
@@ -92,7 +116,7 @@ set_swapfile_fstab(){
       /^[[:space:]]*(#|$)/ {print; next}
       $1=="/swapfile" && $3=="swap" {next}
       {print}
-      END {print "/swapfile none swap sw 0 0"}
+      END {print "/swapfile none swap sw,pri=-2 0 0"}
   ' "$FSTAB" > "$tmp"; then
       rm -f "$tmp"
       die "读取 $FSTAB 失败"
@@ -143,6 +167,7 @@ clear_all_swap(){
 
   remove_all_swap_fstab
   remove_alpine_swap_start
+  remove_zram_boot_hook
 
   if [ -L "$SWAPFILE" ]; then
       rm -f "$SWAPFILE" || die "删除旧的 /swapfile 符号链接失败"
@@ -320,10 +345,289 @@ ensure_recommended_swapfile(){
   ensure_swapfile "$recommended"
 }
 
+# =========================
+# zram 压缩交换（默认 auto，仅 ≤600MB 节点启用）
+# =========================
+validate_zram_env(){
+  case "$ZRAM_MODE" in
+      off|auto|on) ;;
+      *) die "ZRAM_MODE 只能为 off|auto|on" ;;
+  esac
+  if [ -n "$ZRAM_DISK_MB" ]; then
+      if ! [[ "$ZRAM_DISK_MB" =~ ^[0-9]+$ ]]; then
+          die "ZRAM_DISK_MB 必须为大于 0 的纯数字"
+      fi
+      while [ "${#ZRAM_DISK_MB}" -gt 1 ] && [ "${ZRAM_DISK_MB#0}" != "$ZRAM_DISK_MB" ]; do
+          ZRAM_DISK_MB=${ZRAM_DISK_MB#0}
+      done
+      [ "$ZRAM_DISK_MB" -gt 0 ] || die "ZRAM_DISK_MB 必须大于 0"
+  fi
+  [[ "$ZRAM_COMP" =~ ^[a-zA-Z0-9_-]+$ ]] || die "ZRAM_COMP 包含非法字符"
+  [[ "$ZRAM_PRIORITY" =~ ^[0-9]+$ ]] && [ "$ZRAM_PRIORITY" -le 32767 ] || die "ZRAM_PRIORITY 必须是 0~32767 的整数"
+}
+
+systemd_running(){
+  [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
+}
+
+# 原子写入配置文件；失败返回 1（不 die），便于 zram 可选能力优雅降级
+write_file_if_changed(){
+  local target=$1 mode=$2 tmp dir
+  dir=$(dirname "$target")
+  if ! mkdir -p "$dir"; then
+      echo -e "${Yellow}[WARN]${Font} 无法创建目录 $dir" >&2
+      return 1
+  fi
+  tmp=$(mktemp "${target}.tmp.XXXXXX") || { echo -e "${Yellow}[WARN]${Font} 无法创建 $target 临时文件" >&2; return 1; }
+  cat > "$tmp"
+  if [ -f "$target" ] && cmp -s "$target" "$tmp"; then
+      rm -f "$tmp"
+      chmod "$mode" "$target" 2>/dev/null || true
+      return 0
+  fi
+  if ! chmod "$mode" "$tmp"; then
+      rm -f "$tmp"
+      echo -e "${Yellow}[WARN]${Font} 设置 $target 权限失败" >&2
+      return 1
+  fi
+  if ! mv -f "$tmp" "$target"; then
+      rm -f "$tmp"
+      echo -e "${Yellow}[WARN]${Font} 更新 $target 失败" >&2
+      return 1
+  fi
+}
+
+zram_dev_active(){
+  LC_ALL=C awk '$1=="/dev/zram0" {found=1} END{exit(found ? 0 : 1)}' /proc/swaps
+}
+
+zram_disksize_mb(){
+  local bytes
+  [ -r /sys/block/zram0/disksize ] || { echo 0; return 0; }
+  bytes=$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)
+  case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+  echo $(( bytes / 1024 / 1024 ))
+}
+
+zram_comp_available(){
+  local comp=$1 line
+  [ -r /sys/block/zram0/comp_algorithm ] || return 1
+  line=$(cat /sys/block/zram0/comp_algorithm 2>/dev/null || true)
+  LC_ALL=C awk -v c="$comp" '{gsub(/[\[\]]/," "); for(i=1;i<=NF;i++) if($i==c) found=1} END{exit(found?0:1)}' <<< "$line"
+}
+
+# 计算 zram 容量（MB）：默认内存 40%，手动值以 ZRAM_DISK_MB 为准；
+# 统一安全上限为 min(192MB, 内存 50%, calc_swap_mb)，低于 64MB 输出 0 表示跳过
+calc_zram_mb(){
+  local mem_mb target cap swap_ref half
+  mem_mb=$(LC_ALL=C awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+  [ "$mem_mb" -gt 0 ] || { echo 0; return 0; }
+  swap_ref=$(calc_swap_mb)
+  cap=192
+  half=$((mem_mb * 50 / 100))
+  if [ "$half" -lt "$cap" ]; then
+      cap=$half
+  fi
+  if [ "$swap_ref" -gt 0 ] && [ "$swap_ref" -lt "$cap" ]; then
+      cap=$swap_ref
+  fi
+  if [ -n "$ZRAM_DISK_MB" ]; then
+      target=$ZRAM_DISK_MB
+  else
+      target=$((mem_mb * 40 / 100))
+  fi
+  if [ "$target" -gt "$cap" ]; then
+      echo -e "${Yellow}[WARN]${Font} zram 目标 ${target} MB 超过安全上限 ${cap} MB，已按上限调整" >&2
+      target=$cap
+  fi
+  if [ "$target" -lt 64 ]; then
+      echo 0
+  else
+      echo "$target"
+  fi
+}
+
+# 生成开机钩子（systemd/modules-load 或 Alpine local），并启用服务
+install_zram_boot_hook(){
+  local desired_mb=$1 comp=$2
+  if ! write_file_if_changed "$ZRAM_HELPER" 0755 <<EOF
+#!/bin/sh
+# 由 swap.sh 生成：开机重建 zram 压缩交换（重启后清空属正常行为，swap 不保存业务数据）
+set -eu
+ZRAM_MB="$desired_mb"
+ZRAM_COMP="$comp"
+ZRAM_PRIO="$ZRAM_PRIORITY"
+
+case "\${1:-apply}" in
+  apply)
+    modprobe zram num_devices=1 >/dev/null 2>&1 || true
+    [ -w /sys/block/zram0/disksize ] || exit 0
+    if grep -q '^/dev/zram0[[:space:]]' /proc/swaps; then
+      current=\$(cat /sys/block/zram0/disksize)
+      want=\$((ZRAM_MB * 1024 * 1024))
+      if [ "\$current" = "\$want" ]; then exit 0; fi
+      swapoff /dev/zram0
+    fi
+    printf '%s\n' "\$ZRAM_COMP" > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    printf '%s\n' "\$((ZRAM_MB * 1024 * 1024))" > /sys/block/zram0/disksize
+    mkswap /dev/zram0 >/dev/null
+    swapon -p "\$ZRAM_PRIO" /dev/zram0
+    ;;
+  stop)
+    if grep -q '^/dev/zram0[[:space:]]' /proc/swaps; then
+      swapoff /dev/zram0
+    fi
+    ;;
+  *)
+    echo "usage: \$0 [apply|stop]" >&2
+    exit 1
+    ;;
+esac
+EOF
+  then
+      echo -e "${Yellow}[WARN]${Font} 写入 $ZRAM_HELPER 失败，zram 本次生效但重启后不会自动恢复"
+      return 0
+  fi
+
+  if [ -f /etc/alpine-release ]; then
+      write_file_if_changed "$ZRAM_ALPINE_START" 0755 <<EOF || echo -e "${Yellow}[WARN]${Font} 写入 $ZRAM_ALPINE_START 失败"
+#!/bin/sh
+[ -x "$ZRAM_HELPER" ] && "$ZRAM_HELPER" apply
+EOF
+      write_file_if_changed "$ZRAM_ALPINE_STOP" 0755 <<EOF || echo -e "${Yellow}[WARN]${Font} 写入 $ZRAM_ALPINE_STOP 失败"
+#!/bin/sh
+[ -x "$ZRAM_HELPER" ] && "$ZRAM_HELPER" stop
+EOF
+      if command -v rc-update >/dev/null 2>&1; then
+          rc-update add local >/dev/null 2>&1 || echo -e "${Yellow}[WARN]${Font} rc-update 添加 local 服务失败"
+      fi
+  else
+      write_file_if_changed "$ZRAM_MODULES_LOAD" 0644 <<'EOF' || echo -e "${Yellow}[WARN]${Font} 写入 $ZRAM_MODULES_LOAD 失败"
+zram
+EOF
+      write_file_if_changed "$ZRAM_SYSTEMD_UNIT" 0644 <<EOF || echo -e "${Yellow}[WARN]${Font} 写入 $ZRAM_SYSTEMD_UNIT 失败"
+[Unit]
+Description=zram compressed swap
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$ZRAM_HELPER apply
+ExecStop=$ZRAM_HELPER stop
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      if systemd_running; then
+          systemctl daemon-reload >/dev/null 2>&1 || true
+          systemctl enable swap-zram.service >/dev/null 2>&1 || true
+      fi
+  fi
+}
+
+remove_zram_boot_hook(){
+  if systemd_running; then
+      systemctl disable swap-zram.service >/dev/null 2>&1 || true
+      systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  rm -f -- "$ZRAM_SYSTEMD_UNIT" "$ZRAM_MODULES_LOAD" "$ZRAM_ALPINE_START" "$ZRAM_ALPINE_STOP" "$ZRAM_HELPER"
+}
+
+# 按 ZRAM_MODE 启用 zram；内核不支持或权限不足时警告并回退到 /swapfile
+ensure_zram(){
+  local mem_mb desired_mb current_mb comp
+  case "$ZRAM_MODE" in
+      off)
+          # 确保 off 是彻底的关闭：移除旧钩子，避免重启后又被拉起
+          if [ -e "$ZRAM_HELPER" ] || [ -e "$ZRAM_SYSTEMD_UNIT" ] || [ -e "$ZRAM_MODULES_LOAD" ] \
+             || [ -e "$ZRAM_ALPINE_START" ] || [ -e "$ZRAM_ALPINE_STOP" ]; then
+              echo -e "${Green}[INFO]${Font} ZRAM_MODE=off，清理此前生成的 zram 开机钩子"
+              remove_zram_boot_hook
+          fi
+          if zram_dev_active; then
+              if swapoff /dev/zram0; then
+                  echo -e "${Green}[INFO]${Font} 已关闭 /dev/zram0"
+              else
+                  echo -e "${Yellow}[WARN]${Font} 关闭 /dev/zram0 失败，当前会话仍保留该 swap"
+              fi
+          fi
+          return 0
+          ;;
+      auto)
+          mem_mb=$(LC_ALL=C awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+          if [ "$mem_mb" -gt 600 ]; then
+              echo -e "${Green}[INFO]${Font} 内存 ${mem_mb}MB，ZRAM_MODE=auto 仅对 ≤600MB 节点启用 zram"
+              return 0
+          fi
+          ;;
+  esac
+
+  if [ ! -e /sys/block/zram0 ]; then
+      if ! modprobe zram num_devices=1 >/dev/null 2>&1; then
+          echo -e "${Yellow}[WARN]${Font} 无法加载 zram 模块，仅使用 /swapfile"
+          return 0
+      fi
+  fi
+  if [ ! -w /sys/block/zram0/disksize ]; then
+      echo -e "${Yellow}[WARN]${Font} /sys/block/zram0/disksize 不可写，仅使用 /swapfile"
+      return 0
+  fi
+
+  desired_mb=$(calc_zram_mb)
+  if [ "$desired_mb" -le 0 ]; then
+      echo -e "${Yellow}[WARN]${Font} zram 安全容量不足 64MB，跳过 zram"
+      return 0
+  fi
+
+  current_mb=$(zram_disksize_mb)
+  if zram_dev_active; then
+      if [ "$current_mb" -eq "$desired_mb" ]; then
+          echo -e "${Green}[INFO]${Font} /dev/zram0 已启用（${current_mb} MB），无需重建"
+          install_zram_boot_hook "$desired_mb" "$ZRAM_COMP"
+          show_mem_swap
+          return 0
+      fi
+      echo -e "${Yellow}[INFO]${Font} /dev/zram0 容量 ${current_mb} MB → ${desired_mb} MB，将重建"
+      if ! swapoff /dev/zram0; then
+          echo -e "${Yellow}[WARN]${Font} 关闭旧 /dev/zram0 失败，保留现有 swap 配置"
+          return 0
+      fi
+  fi
+
+  comp=$ZRAM_COMP
+  if ! zram_comp_available "$comp"; then
+      echo -e "${Yellow}[WARN]${Font} 压缩算法 $comp 不可用，尝试回退 lz4"
+      comp=lz4
+      if ! zram_comp_available "$comp"; then
+          echo -e "${Yellow}[WARN]${Font} lz4 亦不可用，仅使用 /swapfile"
+          return 0
+      fi
+  fi
+  printf '%s\n' "$comp" > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+
+  if ! printf '%s\n' "$((desired_mb * 1024 * 1024))" > /sys/block/zram0/disksize; then
+      echo -e "${Yellow}[WARN]${Font} 设置 zram disksize 失败，仅使用 /swapfile"
+      return 0
+  fi
+  if ! mkswap /dev/zram0 >/dev/null; then
+      echo -e "${Yellow}[WARN]${Font} mkswap /dev/zram0 失败，仅使用 /swapfile"
+      return 0
+  fi
+  if ! swapon -p "$ZRAM_PRIORITY" /dev/zram0; then
+      echo -e "${Yellow}[WARN]${Font} swapon /dev/zram0 失败，仅使用 /swapfile"
+      return 0
+  fi
+  echo -e "${Green}${Font} /dev/zram0 已启用（${desired_mb} MB，${comp}，优先级 ${ZRAM_PRIORITY}）"
+  install_zram_boot_hook "$desired_mb" "$comp"
+  show_mem_swap
+}
+
 # 主菜单
 main(){
     root_need
     ovz_no
+    validate_zram_env
 
     if [ "$#" -gt 1 ]; then
         die "最多只能传入一个参数：swap 大小（MB）"
@@ -333,9 +637,11 @@ main(){
         if [ "$1" = "auto" ]; then
             echo -e "${Green}[INFO]${Font} 检测到自动推荐参数: auto"
             ensure_recommended_swapfile
+            ensure_zram
         else
             echo -e "${Green}[INFO]${Font} 检测到自动创建参数: ${Green}$1${Font} MB"
             ensure_swapfile "$1"
+            ensure_zram
         fi
         return
     fi
@@ -344,11 +650,8 @@ main(){
     echo -e "1. 自动推荐大小（按内存和磁盘计算，清理所有 swap 后重建 /swapfile）"
     echo -e "2. 手动输入大小（清理所有 swap 后重建 /swapfile）"
     echo -e "0. 退出"
-    if [ -r /dev/tty ]; then
-        read -r -p "请选择(0/1/2): " choice < /dev/tty
-    else
-        read -r -p "请选择(0/1/2): " choice
-    fi
+    # 直接读标准输入（交互终端与管道输入均可用；强读 /dev/tty 会在无控制终端时报错或阻塞）
+    IFS= read -r -p "请选择(0/1/2): " choice
     case "$choice" in
         1)
             local recommended
@@ -360,15 +663,13 @@ main(){
             echo -e "${Green}[INFO]${Font} 推荐虚拟内存大小: ${Green}${recommended}${Font} MB"
             clear_all_swap
             ensure_swapfile "$recommended"
+            ensure_zram
             ;;
         2)
             clear_all_swap
-            if [ -r /dev/tty ]; then
-                read -r -p "请输入新的虚拟内存大小(MB): " new_swap < /dev/tty
-            else
-                read -r -p "请输入新的虚拟内存大小(MB): " new_swap
-            fi
+            IFS= read -r -p "请输入新的虚拟内存大小(MB): " new_swap
             ensure_swapfile "$new_swap"
+            ensure_zram
             ;;
         *)
             echo "已取消"
