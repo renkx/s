@@ -14,7 +14,7 @@
 # 可选环境变量：
 #   LOAD_CONNTRACK=auto|1    默认加载 nf_conntrack，保证 net.netfilter.* 参数本次运行即生效
 #   LOAD_CONNTRACK=0         跳过加载 nf_conntrack（net.netfilter.* 参数将无法生效）
-#   NF_TIMEOUT_ESTABLISHED   已建立连接的 conntrack 超时秒数，默认 43200（12 小时）
+#   NF_TIMEOUT_ESTABLISHED   已建立连接的 conntrack 超时秒数；未设置时按内存档位取 7200/21600/43200
 #   NF_TIMEOUT_UDP           nf_conntrack_udp_timeout，默认 30 秒
 #   NF_TIMEOUT_UDP_STREAM    nf_conntrack_udp_timeout_stream，默认 300 秒（QUIC/Hysteria 长连接）
 # ==============================================================================
@@ -211,41 +211,56 @@ fi
 # 获取总物理内存 (MB)，直接读 /proc/meminfo，不依赖 procps 的 free 命令
 MEM_MB=$(awk '/^MemTotal:/{print int($2 / 1024)}' /proc/meminfo)
 
+# conntrack 实测每条约 256B（不可回收内核 slab），上限按内存 3~4% 设定：
+# 让表先满（仅丢新连接）而不是把小内存机器拖进 OOM；hashsize 固定取 max/4。
 if [ "$MEM_MB" -le 600 ]; then
     # 针对 512MB 左右的小内存大带宽 VPS 优化
     echo_info "检测到内存为 ${MEM_MB}MB，采用 [小内存-高带宽] 保守策略..."
-    CONNTRACK_MAX="262144"
-    TARGET_HASHSIZE="65536"
-    VM_SWAPPINESS="1"         # 统一策略：尽量保留物理内存，避免文件 swap 抖动；不设 0，保留 OOM 安全网
-    VM_DIRTY_RATIO="10"       # 减少脏数据堆积，防止小内存写磁盘时卡死
+    CONNTRACK_MAX="65536"      # 满表约 16MiB (431Mi 的 3.7%)
+    TARGET_HASHSIZE="16384"
+    VM_SWAPPINESS="1"          # 统一策略：尽量保留物理内存，避免文件 swap 抖动；不设 0，保留 OOM 安全网
+    VM_DIRTY_RATIO="10"        # 减少脏数据堆积，防止小内存写磁盘时卡死
     VM_DIRTY_BACKGROUND_RATIO="5"
-    TCP_BUFFER_MAX="16777216" # 16MB：小内存机器更保守，单连接在 200ms RTT 下仍可约 670Mbps
-    VM_MIN_FREE="16384"       # 预留 16MB 紧急内存
-    TCP_MAX_ORPHANS="65536"   # 孤儿 socket 上限，按内存档位不低于内核默认量级
+    TCP_BUFFER_MAX="8388608"   # 8MB：小内存机器单连接上限，200ms RTT 下约 320Mbps
+    VM_MIN_FREE="16384"        # 预留 16MB 紧急内存
+    TCP_MAX_ORPHANS="65536"    # 孤儿 socket 上限，按内存档位不低于内核默认量级
+    NF_TIMEOUT_ESTABLISHED_DEFAULT="7200"
+    TCP_MAX_SYN_BACKLOG="4096"
+    SOMAXCONN="4096"
+    NETDEV_MAX_BACKLOG="16384"
+    INOTIFY_MAX_USER_WATCHES="65536"
 elif [ "$MEM_MB" -le 2048 ]; then
     # 标准级 VPS (512MB - 2GB) - 通用模式
-    # 策略：性能与稳定平衡，使用 64MB 缓冲上限
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [标准性能型] 策略..."
-    CONNTRACK_MAX="524288"
-    TARGET_HASHSIZE="131072"
+    CONNTRACK_MAX="262144"     # 满表约 64MiB (1936Mi 的 3.3%)
+    TARGET_HASHSIZE="65536"
     VM_SWAPPINESS="1"
     VM_DIRTY_RATIO="15"
     VM_DIRTY_BACKGROUND_RATIO="10"
-    TCP_BUFFER_MAX="67108864" # 64MB：适合中等内存和跨洲高 RTT 链路
-    VM_MIN_FREE="32768"       # 预留 32MB
+    TCP_BUFFER_MAX="33554432"  # 32MB：适合中等内存和跨洲高 RTT 链路
+    VM_MIN_FREE="32768"        # 预留 32MB
     TCP_MAX_ORPHANS="131072"
+    NF_TIMEOUT_ESTABLISHED_DEFAULT="21600"
+    TCP_MAX_SYN_BACKLOG="16384"
+    SOMAXCONN="16384"
+    NETDEV_MAX_BACKLOG="32768"
+    INOTIFY_MAX_USER_WATCHES="262144"
 else
     # 高性能服务器 (> 2GB) - 极速模式
-    # 策略：释放性能，尽量多用物理内存
     echo_info "检测到内存为 ${MEM_MB}MB，使用 [极致性能型] 策略..."
-    CONNTRACK_MAX="1048576"
-    TARGET_HASHSIZE="262144"
-    VM_SWAPPINESS="1"         # 所有内存档位统一策略：尽量不用 swap
-    VM_DIRTY_RATIO="20"       # 允许更多内存作为磁盘缓存
+    CONNTRACK_MAX="524288"     # 满表约 128MiB (4GiB 的 3.1%)
+    TARGET_HASHSIZE="131072"
+    VM_SWAPPINESS="1"          # 所有内存档位统一策略：尽量不用 swap
+    VM_DIRTY_RATIO="20"        # 允许更多内存作为磁盘缓存
     VM_DIRTY_BACKGROUND_RATIO="10"
     TCP_BUFFER_MAX="134217728" # 128MB：适合高带宽、长 RTT VPS，不预分配给每条连接
-    VM_MIN_FREE="65536"       # 预留 64MB
+    VM_MIN_FREE="65536"        # 预留 64MB
     TCP_MAX_ORPHANS="262144"
+    NF_TIMEOUT_ESTABLISHED_DEFAULT="43200"
+    TCP_MAX_SYN_BACKLOG="65535"
+    SOMAXCONN="65535"
+    NETDEV_MAX_BACKLOG="65535"
+    INOTIFY_MAX_USER_WATCHES="524288"
 fi
 
 # 全局 TCP/UDP 内存水位（单位页）：按总内存页数计算（12.5% / 18.75% / 25%），
@@ -265,9 +280,9 @@ if [ "$CPU_COUNT" -le 1 ]; then
 fi
 
 # conntrack 超时（主 sysctl 文件与 udev 重应用脚本共用）
-# established 默认 12 小时，配合 vpn-conntrack-check.timer 监控表使用率，避免异常断开的客户端长期占用表项；
-# 长连接空闲回收过快时可调大该值（如 86400）并配合应用层 TCP keepalive
-NF_TIMEOUT_ESTABLISHED="${NF_TIMEOUT_ESTABLISHED:-43200}"
+# established 按内存档位取默认（7200/21600/43200），小表更快回收失效条目；
+# 仍可通过环境变量 NF_TIMEOUT_ESTABLISHED 覆盖，配合 vpn-conntrack-check.timer 监控使用率
+NF_TIMEOUT_ESTABLISHED="${NF_TIMEOUT_ESTABLISHED:-${NF_TIMEOUT_ESTABLISHED_DEFAULT:-43200}}"
 if ! [[ "$NF_TIMEOUT_ESTABLISHED" =~ ^[0-9]+$ ]]; then
     echo_err "NF_TIMEOUT_ESTABLISHED 必须是非负整数，当前值: $NF_TIMEOUT_ESTABLISHED"
     exit 1
@@ -575,8 +590,8 @@ net.ipv4.tcp_syncookies=1
 # 保守重试：翻墙出口丢包时过低可能误判上游或客户端不可达
 net.ipv4.tcp_syn_retries=5
 net.ipv4.tcp_synack_retries=5
-# 加大 SYN 队列，防止握手阶段丢包
-net.ipv4.tcp_max_syn_backlog=65535
+# 加大 SYN 队列，防止握手阶段丢包（按内存档位限制上限，避免洪泛时占过多内核内存）
+net.ipv4.tcp_max_syn_backlog=$TCP_MAX_SYN_BACKLOG
 # 增加最大孤儿连接数（按内存档位设置，避免大内存机器上固定值 65535 反而低于内核默认）
 net.ipv4.tcp_max_orphans=$TCP_MAX_ORPHANS
 # 增加 TIME_WAIT 桶大小
@@ -609,10 +624,10 @@ net.ipv4.conf.default.accept_source_route=0
 # =========================
 # UDP & Core 队列 (针对 QUIC/Hysteria)
 # =========================
-# 网卡设备积压队列
-net.core.netdev_max_backlog=65535
+# 网卡设备积压队列（按内存档位限制，避免洪泛时 sk_buff 占用过多内存）
+net.core.netdev_max_backlog=$NETDEV_MAX_BACKLOG
 # 监听队列上限
-net.core.somaxconn=65535
+net.core.somaxconn=$SOMAXCONN
 # UDP 缓冲区下限优化，提升极速传输稳定性
 net.ipv4.udp_rmem_min=16384
 net.ipv4.udp_wmem_min=16384
@@ -627,9 +642,10 @@ net.ipv4.udp_mem=$UDP_MEM
 # =========================
 # 连接跟踪 (Conntrack) 调优
 # =========================
-# 提高最大连接跟踪数，防止在高并发下出现 "table full" 错误
-net.netfilter.nf_conntrack_max=${CONNTRACK_MAX:-1048576}
-# 建立连接超时：默认 12 小时；配合 vpn-conntrack-check.timer 监控表使用率，避免异常断开的条目长期占用
+# 按内存档位设置连接跟踪上限（实测每条约 256B 不可回收内核内存，控制在总内存 3~4%）：
+# 让表先满（仅丢新连接）而非把小内存机器拖进 OOM；配合 vpn-conntrack-check.timer 监控使用率
+net.netfilter.nf_conntrack_max=$CONNTRACK_MAX
+# 建立连接超时：按内存档位 7200/21600/43200，小表更快回收失效条目；可被 NF_TIMEOUT_ESTABLISHED 覆盖
 net.netfilter.nf_conntrack_tcp_timeout_established=$NF_TIMEOUT_ESTABLISHED
 # 缩短这些中间状态的超时，加快条目回收
 net.netfilter.nf_conntrack_tcp_timeout_close_wait=$NF_TIMEOUT_CLOSE_WAIT
@@ -651,7 +667,7 @@ vm.dirty_background_ratio=$VM_DIRTY_BACKGROUND_RATIO
 # =========================
 fs.file-max=10485760
 fs.nr_open=1048576
-fs.inotify.max_user_watches=524288
+fs.inotify.max_user_watches=$INOTIFY_MAX_USER_WATCHES
 fs.inotify.max_user_instances=8192
 fs.inotify.max_queued_events=32768
 kernel.pid_max=4194304
@@ -1456,7 +1472,7 @@ EOF
       echo_err "非 systemd 运行环境，Systemd 资源限制与 unit 已写入，重启进入 systemd 后生效"
   fi
   echo_ok "系统深度优化已全部应用完成！"
-  echo_info "【重要】为了使所有修改（尤其是 Hashsize 和 Systemd 限制）彻底生效，请务必执行：reboot"
+  echo_info "多数参数已即时生效；Hashsize 缩小与 Systemd 资源限制需重启才彻底生效，请在业务低峰择机重启，避免频繁重启造成代理断连"
 }
 
 optimizing_system
