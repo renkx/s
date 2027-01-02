@@ -3,8 +3,6 @@ PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin
 export PATH
 set -Eeuo pipefail
 
-# 获取绝对路径，确保 cron 执行时逻辑一致
-HOME_DIR="${HOME:-/root}"
 # 将 CONF_FILE 转为绝对路径
 CONF_FILE="${1:-}"
 if [ -n "$CONF_FILE" ]; then
@@ -21,6 +19,12 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "❌ 请使用 root 权限运行本脚本"
     exit 1
 fi
+# 固定使用 root 的家目录（与 cron 执行 root 任务时的 HOME 一致）：
+# 脚本写的是 root crontab，若沿用调用者环境变量 HOME（如 sudo -E 保留普通用户 HOME），
+# 首次安装会把 runner 写到用户家目录，而 cron 以 root 身份再跑时会生成 /root/acme.sh 的
+# 第二条定时任务，导致同一配置永久重复。取 passwd 中 uid=0 的家目录，失败时回退 /root
+HOME_DIR="$(getent passwd 0 2>/dev/null | cut -d: -f6)" || HOME_DIR=""
+HOME_DIR="${HOME_DIR:-/root}"
 
 # 依赖预检：flock 缺失时下面加锁会直接 command not found 崩溃（util-linux）
 for dep in curl openssl flock; do
@@ -30,24 +34,38 @@ for dep in curl openssl flock; do
     fi
 done
 
-# 加锁，保证唯一执行（/run/lock 在精简系统上可能不存在，降级到 /tmp）
+# 加锁，保证唯一执行（/run/lock 在精简系统上可能不存在/只读挂载，或锁路径被目录占用，降级到 /tmp）
 LOCK_DIR="/run/lock"
-mkdir -p "$LOCK_DIR" 2>/dev/null || LOCK_DIR="/tmp"
+# 仅 mkdir -p 成功不足以证明可写：/run 只读挂载时 mkdir -p 对已存在目录仍返回 0，
+# 后续 exec 200> 会在 set -e 下直接崩溃。用子 shell 试写 fd 200 确认锁文件确实可打开
+if ! { mkdir -p "$LOCK_DIR" 2>/dev/null && (exec 200>"$LOCK_DIR/acme_install_cert.lock") 2>/dev/null; }; then
+  LOCK_DIR="/tmp"
+fi
 LOCK_FILE="$LOCK_DIR/acme_install_cert.lock"
+# 重定向失败在非交互 bash 中会直接退出（if 也拦不住），先在子 shell 探测再正式打开
+if ! (exec 200>"$LOCK_FILE") 2>/dev/null; then
+  echo "❌ 无法创建锁文件: $LOCK_FILE"
+  exit 1
+fi
 exec 200>"$LOCK_FILE"
 if ! flock -n 200; then
     echo "❌ 脚本已经在运行中，退出"
     exit 1
 fi
+# fd 200 没有 CLOEXEC，会被所有子进程继承；若钩子/acme.sh 派生常驻后台进程，
+# 锁会被该子进程一直持有，导致后续 cron 全部报"脚本已经在运行中"。
+# 因此下方执行外部命令（尤其是用户钩子）时统一加 200>&- 关闭 fd 200。
 # 退出时关闭 fd 200 释放锁。不删除锁文件：删除后其他进程可能在新 inode 上同时拿到锁
 INSTALL_TMP=""
 GIT_TMP=""
 LR_TMP=""
+RUNNER_TMP=""
 cleanup() {
   exec 200>&-
   if [ -n "$INSTALL_TMP" ]; then rm -f "$INSTALL_TMP"; fi
   if [ -n "$GIT_TMP" ]; then rm -rf -- "$GIT_TMP"; fi
   if [ -n "$LR_TMP" ] && [ -f "$LR_TMP" ]; then rm -f -- "$LR_TMP"; fi
+  if [ -n "$RUNNER_TMP" ] && [ -f "$RUNNER_TMP" ]; then rm -f -- "$RUNNER_TMP"; fi
   return 0
 }
 trap cleanup EXIT
@@ -135,6 +153,8 @@ ACME_EMAIL="${ACME_EMAIL:-m@renkx.com}"
 ACME_INS="$HOME_DIR/.acme.sh/acme.sh"
 LOG="/var/log/acme_install_cert.log"
 LOGROTATE_CONF="/etc/logrotate.d/acme_install_cert"
+# 精简系统可能没有 /var/log；不预先创建会让首个 log() 的 tee 在 pipefail 下中断整个续期
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
 
 # ===== 写入 logrotate 配置（每次运行覆盖，保证与脚本一致）=====
 # 先写临时文件再原子替换，避免中断留下半截配置导致 logrotate 解析报错
@@ -169,7 +189,11 @@ log() {
   local msg
   msg="$(date '+%F %T') $1"
   # -a 追加，-i 忽略中断信号（防止 Ctrl+C 时 log 写入不完整）
-  echo "$msg" | tee -a -i "$LOG"
+  # 日志目录只读/不可写时降级为仅终端输出，不能让 pipefail + set -e 中断证书续期
+  if ! echo "$msg" | tee -a -i "$LOG" 2>/dev/null; then
+    printf '%s\n' "$msg"
+    return 0
+  fi
 }
 
 # 检测网络
@@ -210,7 +234,7 @@ check_network_env() {
 # 如果保留它，会绕过当前脚本的 25 天计时与后置 Hook。
 disable_acme_builtin_cron() {
   log "正在禁用 acme.sh 内置 cron..."
-  if "$ACME_INS" --uninstall-cronjob; then
+  if "$ACME_INS" --uninstall-cronjob 200>&-; then
       log "✅ acme.sh 内置 cron 已禁用，当前脚本为唯一续期入口"
       return 0
   fi
@@ -237,23 +261,36 @@ check_cert_expiry() {
     return 0 # 不存在则需要申请
   fi
 
-  # 2. 获取证书的生效日期和到期日期字符串
+  # 2. 一次 openssl 调用同时获取生效与到期日期（-noout -dates 输出 notBefore / notAfter）
   # openssl 对损坏/非证书文件会返回非 0 并向 stderr 打印错误；这里显式吞掉错误码与
   # stderr，交由下方空值判断走"重新申请"分支，避免 set -e 直接崩溃
-  local raw_start_date raw_end_date
-  raw_start_date=$(openssl x509 -in "$cert_path" -noout -startdate 2>/dev/null | cut -d= -f2) || raw_start_date=""
-  raw_end_date=$(openssl x509 -in "$cert_path" -noout -enddate 2>/dev/null | cut -d= -f2) || raw_end_date=""
+  local cert_dates raw_start_date="" raw_end_date=""
+  # 用单个 awk 把两行解析成 "notBefore值<TAB>notAfter值"，任一日期缺失则不输出
+  cert_dates=$(
+    openssl x509 -in "$cert_path" -noout -dates 2>/dev/null |
+      awk -F= '
+        /^notBefore=/ { start = $2 }
+        /^notAfter=/  { end = $2 }
+        END { if (start != "" && end != "") printf "%s\t%s\n", start, end }
+      '
+  ) || cert_dates=""
+  if [ -n "$cert_dates" ]; then
+    IFS=$'\t' read -r raw_start_date raw_end_date <<< "$cert_dates" || true
+  fi
 
   # 3. 转换为 Unix 时间戳 (处理生效日期)
   # 注意：GNU date 对空串会返回"今天 0 点"的有效时间戳而非报错，故必须先判空
+  # OpenSSL 始终输出英文月份缩写（如 Jan），但 GNU date -d 会按 LC_TIME 解析月份名；
+  # 在 zh_CN.UTF-8 等中文 locale 下 "Jan  2 ..." 解析失败，会把有效证书误判为损坏并每次
+  # cron 都强制续期（触发 CA 限流）。必须固定 LC_ALL=C 解析，TZ=UTC 保证按 GMT 计算时间戳
   local start_timestamp="" expire_timestamp=""
   if [ -n "$raw_start_date" ]; then
-    start_timestamp=$(TZ=UTC date -d "$raw_start_date" +%s 2>/dev/null) || start_timestamp=""
+    start_timestamp=$(LC_ALL=C TZ=UTC date -d "$raw_start_date" +%s 2>/dev/null) || start_timestamp=""
   fi
 
   # 4. 转换为 Unix 时间戳 (处理到期日期)
   if [ -n "$raw_end_date" ]; then
-    expire_timestamp=$(TZ=UTC date -d "$raw_end_date" +%s 2>/dev/null) || expire_timestamp=""
+    expire_timestamp=$(LC_ALL=C TZ=UTC date -d "$raw_end_date" +%s 2>/dev/null) || expire_timestamp=""
   fi
 
   # 5. 如果任意一个解析失败（含证书损坏、openssl/date 无法解析），安全起见返回 0 (申请新证书)
@@ -375,9 +412,9 @@ gen_install_cert() {
         esac
 
         # 申请并安装（凭据仅通过 env 注入本次调用，不污染后续域名）
-        if env ${dns_env[@]+"${dns_env[@]}"} "$ACME_INS" --issue --dns "$dns_type" --keylength ec-256 --force -d "$domain"; then
+        if env ${dns_env[@]+"${dns_env[@]}"} "$ACME_INS" --issue --dns "$dns_type" --keylength ec-256 --force -d "$domain" 200>&-; then
             log "✅ 证书申请成功: $domain"
-            if "$ACME_INS" --install-cert --ecc -d "$domain" --key-file "$key_file" --fullchain-file "$fullchain_file"; then
+            if "$ACME_INS" --install-cert --ecc -d "$domain" --key-file "$key_file" --fullchain-file "$fullchain_file" 200>&-; then
                 log "✅ 证书安装成功: $domain"
                 # 私钥仅 root 可读
                 chmod 600 "$key_file" || log "⚠️ 无法设置私钥权限: $key_file"
@@ -394,7 +431,7 @@ gen_install_cert() {
                 domain_hook="${DOMAIN_HOOKS[$domain]:-}"
                 if [ -n "$domain_hook" ]; then
                     log "👉 执行 [$domain] 专属命令"
-                    if ! bash -c "$domain_hook"; then
+                    if ! bash -c "$domain_hook" 200>&-; then
                         log "⚠️ [$domain] 专属命令执行失败: $domain_hook"
                     fi
                 fi
@@ -415,7 +452,7 @@ gen_install_cert() {
     log "👉 执行证书后置命令"
     for cmd in ${POST_HOOK_COMMANDS[@]+"${POST_HOOK_COMMANDS[@]}"}; do
       log "➡️ $cmd"
-      if ! bash -c "$cmd"; then
+      if ! bash -c "$cmd" 200>&-; then
         log "⚠️ 后置命令执行失败: $cmd"
       fi
     done
@@ -516,8 +553,8 @@ set_cronjob() {
 
 # 生成本地可执行脚本
 generate_acme() {
-  local runner_tmp
-  runner_tmp=$(mktemp)
+  # 用全局变量登记临时文件，保证 generate_acme 中途失败时 cleanup() 也能回收
+  RUNNER_TMP=$(mktemp)
 
   # 网络探测函数直接复用主脚本中的 check_network_env，保证两处逻辑一致
   {
@@ -610,16 +647,17 @@ if [ -n "${UPDATE_SHA256:-}" ]; then
 fi
 
 # 直接执行下载好的临时脚本
-if ! bash "$DOWNLOAD_TMP" "$@"; then
+if ! bash "$DOWNLOAD_TMP" "$@" 200>&-; then
   echo "❌ 更新脚本执行失败"
   exit 1
 fi
 
 EOF
-  } > "$runner_tmp"
+  } > "$RUNNER_TMP"
 
-  install -m 0755 "$runner_tmp" "$RUNNER"
-  rm -f "$runner_tmp"
+  install -m 0755 "$RUNNER_TMP" "$RUNNER" 200>&-
+  rm -f "$RUNNER_TMP"
+  RUNNER_TMP=""
 
   log "✅ 已生成 cron 脚本: $RUNNER"
 }
@@ -673,7 +711,7 @@ fi
 
 # 使用letsencrypt为默认服务 zerossl的网络有时候不通
 # ${ACME_INS} --register-account -m m@renkx.com --server zerossl && ${ACME_INS} --set-default-ca --server zerossl
-if ! "$ACME_INS" --set-default-ca --server letsencrypt; then
+if ! "$ACME_INS" --set-default-ca --server letsencrypt 200>&-; then
   log "⚠️ 设置默认 CA 为 letsencrypt 失败，继续使用当前配置"
 fi
 disable_acme_builtin_cron
