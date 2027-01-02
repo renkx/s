@@ -15,7 +15,10 @@
 #   LOAD_CONNTRACK=auto|1    默认加载 nf_conntrack，保证 net.netfilter.* 参数本次运行即生效
 #   LOAD_CONNTRACK=0         跳过加载 nf_conntrack（net.netfilter.* 参数将无法生效）
 #   NF_TIMEOUT_ESTABLISHED   已建立连接的 conntrack 超时秒数；未设置时按内存档位取 7200/21600/43200
-#   NF_TIMEOUT_UDP           nf_conntrack_udp_timeout，默认 30 秒
+#   NF_TIMEOUT_SYN_RECV      nf_conntrack_tcp_timeout_syn_recv，默认 30 秒（半开探测快速回收）
+#   NF_TIMEOUT_SYN_SENT      nf_conntrack_tcp_timeout_syn_sent，默认 60 秒
+#   NF_TIMEOUT_ICMP          nf_conntrack_icmp_timeout，默认 10 秒
+#   NF_TIMEOUT_UDP           nf_conntrack_udp_timeout，默认 15 秒（仅未回应首包）
 #   NF_TIMEOUT_UDP_STREAM    nf_conntrack_udp_timeout_stream，默认 300 秒（QUIC/Hysteria 长连接）
 # ==============================================================================
 
@@ -290,11 +293,19 @@ fi
 NF_TIMEOUT_CLOSE_WAIT=60
 NF_TIMEOUT_FIN_WAIT=120
 NF_TIMEOUT_TIME_WAIT=120
-# UDP conntrack 超时：默认未回应 30s、已建立流 300s；面向 QUIC/Hysteria 中转可按业务调整
-NF_TIMEOUT_UDP="${NF_TIMEOUT_UDP:-30}"
+# 半开/探测类条目超时：内核默认 syn_recv=60s / syn_sent=120s / icmp=30s，
+# 在高频率探测下会迅速占满小内存 conntrack 表；缩短到 30/60/10s 回收半开条目，
+# 不影响已建立的代理连接、DNS(DoT/DoH) 与 QUIC/Hysteria 长连接
+NF_TIMEOUT_SYN_RECV="${NF_TIMEOUT_SYN_RECV:-30}"
+NF_TIMEOUT_SYN_SENT="${NF_TIMEOUT_SYN_SENT:-60}"
+NF_TIMEOUT_ICMP="${NF_TIMEOUT_ICMP:-10}"
+# UDP conntrack 超时：默认未回应 15s、已建立流 300s（后者面向 QUIC/Hysteria 中转）
+NF_TIMEOUT_UDP="${NF_TIMEOUT_UDP:-15}"
 NF_TIMEOUT_UDP_STREAM="${NF_TIMEOUT_UDP_STREAM:-300}"
-if ! [[ "$NF_TIMEOUT_UDP" =~ ^[0-9]+$ && "$NF_TIMEOUT_UDP_STREAM" =~ ^[0-9]+$ ]]; then
-    echo_err "NF_TIMEOUT_UDP 和 NF_TIMEOUT_UDP_STREAM 必须是非负整数"
+if ! [[ "$NF_TIMEOUT_SYN_RECV" =~ ^[0-9]+$ && "$NF_TIMEOUT_SYN_SENT" =~ ^[0-9]+$ \
+     && "$NF_TIMEOUT_ICMP" =~ ^[0-9]+$ && "$NF_TIMEOUT_UDP" =~ ^[0-9]+$ \
+     && "$NF_TIMEOUT_UDP_STREAM" =~ ^[0-9]+$ ]]; then
+    echo_err "NF_TIMEOUT_SYN_RECV / SYN_SENT / ICMP / UDP / UDP_STREAM 必须是非负整数"
     exit 1
 fi
 
@@ -647,11 +658,14 @@ net.ipv4.udp_mem=$UDP_MEM
 net.netfilter.nf_conntrack_max=$CONNTRACK_MAX
 # 建立连接超时：按内存档位 7200/21600/43200，小表更快回收失效条目；可被 NF_TIMEOUT_ESTABLISHED 覆盖
 net.netfilter.nf_conntrack_tcp_timeout_established=$NF_TIMEOUT_ESTABLISHED
-# 缩短这些中间状态的超时，加快条目回收
+# 缩短半开/探测类条目与中间状态超时，加快回收，避免高频探测打满 conntrack 表
+net.netfilter.nf_conntrack_tcp_timeout_syn_recv=$NF_TIMEOUT_SYN_RECV
+net.netfilter.nf_conntrack_tcp_timeout_syn_sent=$NF_TIMEOUT_SYN_SENT
+net.netfilter.nf_conntrack_icmp_timeout=$NF_TIMEOUT_ICMP
 net.netfilter.nf_conntrack_tcp_timeout_close_wait=$NF_TIMEOUT_CLOSE_WAIT
 net.netfilter.nf_conntrack_tcp_timeout_fin_wait=$NF_TIMEOUT_FIN_WAIT
 net.netfilter.nf_conntrack_tcp_timeout_time_wait=$NF_TIMEOUT_TIME_WAIT
-# UDP conntrack 超时：提高已建立 UDP 流超时，避免 QUIC/Hysteria 长连接映射过早过期
+# UDP conntrack 超时：未回应首包快速回收；已建立 UDP 流保持较长超时，避免 QUIC/Hysteria 长连接映射过早过期
 net.netfilter.nf_conntrack_udp_timeout=$NF_TIMEOUT_UDP
 net.netfilter.nf_conntrack_udp_timeout_stream=$NF_TIMEOUT_UDP_STREAM
 
@@ -709,6 +723,9 @@ EOF
   if [ -d /proc/sys/net/netfilter ]; then
       check_sysctl_value net.netfilter.nf_conntrack_max "$CONNTRACK_MAX" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
       check_sysctl_value net.netfilter.nf_conntrack_tcp_timeout_established "$NF_TIMEOUT_ESTABLISHED" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+      check_sysctl_value net.netfilter.nf_conntrack_tcp_timeout_syn_recv "$NF_TIMEOUT_SYN_RECV" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+      check_sysctl_value net.netfilter.nf_conntrack_tcp_timeout_syn_sent "$NF_TIMEOUT_SYN_SENT" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
+      check_sysctl_value net.netfilter.nf_conntrack_icmp_timeout "$NF_TIMEOUT_ICMP" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
       check_sysctl_value net.netfilter.nf_conntrack_udp_timeout "$NF_TIMEOUT_UDP" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
       check_sysctl_value net.netfilter.nf_conntrack_udp_timeout_stream "$NF_TIMEOUT_UDP_STREAM" || VERIFY_FAILED=$((VERIFY_FAILED + 1))
   fi
@@ -833,6 +850,9 @@ TARGET_HASHSIZE="$TARGET_HASHSIZE"
 if [ -d /proc/sys/net/netfilter ]; then
     sysctl -w net.netfilter.nf_conntrack_max="\$CONNTRACK_MAX" >/dev/null 2>&1 || true
     sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=$NF_TIMEOUT_ESTABLISHED >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_syn_recv=$NF_TIMEOUT_SYN_RECV >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_tcp_timeout_syn_sent=$NF_TIMEOUT_SYN_SENT >/dev/null 2>&1 || true
+    sysctl -w net.netfilter.nf_conntrack_icmp_timeout=$NF_TIMEOUT_ICMP >/dev/null 2>&1 || true
     sysctl -w net.netfilter.nf_conntrack_tcp_timeout_close_wait=$NF_TIMEOUT_CLOSE_WAIT >/dev/null 2>&1 || true
     sysctl -w net.netfilter.nf_conntrack_tcp_timeout_fin_wait=$NF_TIMEOUT_FIN_WAIT >/dev/null 2>&1 || true
     sysctl -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=$NF_TIMEOUT_TIME_WAIT >/dev/null 2>&1 || true
