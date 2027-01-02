@@ -96,30 +96,83 @@ if [[ ! -e $base/config-path && ! -L $base/config-path ]]; then
     touch "$conf" || exit 1
 fi
 
+# 读取 /etc/dnat/env 中 DNAT_IPV4 / DNAT_IPV6 的禁用开关。
+# systemd 已通过 EnvironmentFile 注入；这里兜底手动执行脚本或管理脚本直接调用的场景。
+family_override_disabled() {
+    local var=$1 value
+    value=${!var:-}
+    if [[ -z $value && -r $base/env ]]; then
+        value=$(sed -n "s/^[[:space:]]*${var}[[:space:]]*=[[:space:]]*//p" "$base/env" | head -n 1)
+        value=${value%$'\r'}
+    fi
+    [[ $value == 0 || $value == false || $value == no ]]
+}
+
+# 内核与本机地址是否具备该地址族的条件（不含用户态命令检查）。
+# /etc/dnat/env 里可用 DNAT_IPV4=0 / DNAT_IPV6=0 手动关闭某一族（例如有 IPv6 地址但无 IPv6 出口）。
+family_supported() {
+    local family=$1 proc_file inet
+    if [[ $family == 4 ]]; then
+        family_override_disabled DNAT_IPV4 && return 1
+        proc_file=/proc/sys/net/ipv4/ip_forward
+        inet=inet
+    else
+        family_override_disabled DNAT_IPV6 && return 1
+        proc_file=/proc/sys/net/ipv6/conf/all/forwarding
+        inet=inet6
+    fi
+    [[ -w $proc_file ]] || return 1
+    command -v ip >/dev/null 2>&1 || return 1
+    # ip -o 输出形如 "2: eth0    inet 172.28.74.147/24 ... scope global eth0"，
+    # 接口名在第 2 列，地址族标识不固定在某一列，因此按字段查找。
+    ip -"$family" -o addr show scope global 2>/dev/null |
+        awk -v inet="$inet" '{
+            # tentative(DAD 未通过) / deprecated(已弃用) 地址不能作为 SNAT 源或转发出口
+            if ($0 ~ / tentative/ || $0 ~ / deprecated/) next
+            for (i = 1; i < NF; i++)
+                if ($i == inet && $(i+1) ~ /^[0-9a-fA-F:.]+\//) { found = 1; exit }
+        } END { exit !found }'
+}
+
+# 是否具备完整的该地址族同步条件（内核/地址 + 用户态命令）。
+family_enabled() {
+    local family=$1 cmd bin
+    family_supported "$family" || return 1
+    [[ $family == 4 ]] && cmd=iptables || cmd=ip6tables
+    for bin in "$cmd" "${cmd}-save" "${cmd}-restore"; do
+        command -v "$bin" >/dev/null 2>&1 || return 1
+    done
+}
+
+install_missing_deps() {
+    local packages=$1 command
+    local -a pkg_list=()
+    shift
+    (($#)) || return 0
+    read -ra pkg_list <<< "$packages"
+    echo "缺少命令: $*，正在安装依赖..."
+    command -v apt-get >/dev/null 2>&1 || { echo "请手动安装 $packages" >&2; return 1; }
+    DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkg_list[@]}" || return 1
+    for command in "$@"; do
+        command -v "$command" >/dev/null 2>&1 || { echo "仍缺少命令: $command" >&2; return 1; }
+    done
+}
+
 init_dependency() {
-    local missing=() command ipv6_disabled=0
+    local missing=() command
     # ss 来自 iproute2，是端口/SSH 端口检查的基础；iptables-restore 等来自 iptables
     for command in dig ip ss ipset iptables iptables-save iptables-restore flock; do
         command -v "$command" >/dev/null 2>&1 || missing+=("$command")
     done
-    # IPv6 工具仅在内核支持 IPv6 且未在 /etc/dnat/env 中关闭 IPv6 时才要求，
-    # 否则纯 IPv4 机器（或 ipv6.disable=1 的机器）会因缺少 ip6tables 无法打开管理菜单。
-    if [[ -r $base/env ]] &&
-        grep -Eq '^[[:space:]]*DNAT_IPV6[[:space:]]*=[[:space:]]*(0|false|no)[[:space:]]*$' "$base/env"; then
-        ipv6_disabled=1
-    fi
-    if (( ! ipv6_disabled )) && [[ -e /proc/sys/net/ipv6/conf/all/forwarding ]]; then
+    install_missing_deps "dnsutils iproute2 ipset iptables util-linux" "${missing[@]}" || return 1
+    # IPv6 工具仅在服务会实际启用 IPv6（内核支持 + 有全局 IPv6 地址 + 未禁用）时才要求，
+    # 否则纯 IPv4 机器会因缺少 ip6tables 无法打开管理菜单。
+    if family_supported 6; then
+        missing=()
         for command in ip6tables ip6tables-save ip6tables-restore; do
             command -v "$command" >/dev/null 2>&1 || missing+=("$command")
         done
-    fi
-    if ((${#missing[@]})); then
-        echo "缺少命令: ${missing[*]}，正在安装依赖..."
-        command -v apt-get >/dev/null 2>&1 || { echo "请手动安装 dnsutils、iproute2、ipset、iptables 和 util-linux" >&2; return 1; }
-        DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y dnsutils iproute2 ipset iptables util-linux || return 1
-        for command in "${missing[@]}"; do
-            command -v "$command" >/dev/null 2>&1 || { echo "仍缺少命令: $command" >&2; return 1; }
-        done
+        install_missing_deps "iptables" "${missing[@]}" || return 1
     fi
 }
 
@@ -136,7 +189,8 @@ setupService() {
 
 base=/etc/dnat
 HEADER
-    declare -f valid_ipv4 valid_ipv6 valid_host load_config_path ssh_ports >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
+    declare -f valid_ipv4 valid_ipv6 valid_host load_config_path family_override_disabled \
+        family_supported family_enabled ssh_ports >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
     cat >> "$service_tmp" <<'SERVICE' || { rm -f "$service_tmp"; return 1; }
 exec 9>"$base/service.lock" || exit 1
 flock -n 9 || { echo "[ERROR] 另一个 dnat 服务正在运行" >&2; exit 1; }
@@ -154,35 +208,6 @@ declare -A dig_mem_cache=()
 declare -A dig_mem_rc=()
 declare -A snat_cache=()
 declare -A random_fully_support=()
-
-# 判断本机是否具备某个地址族的转发能力：命令、内核转发开关、全局地址三者齐备才启用。
-# /etc/dnat/env 里可用 DNAT_IPV4=0 / DNAT_IPV6=0 手动关闭某一族（例如有 IPv6 地址但无 IPv6 出口）。
-family_enabled() {
-    local family=$1 cmd proc_file inet override bin
-    if [[ $family == 4 ]]; then
-        override=${DNAT_IPV4:-}
-        cmd=iptables
-        proc_file=/proc/sys/net/ipv4/ip_forward
-        inet=inet
-    else
-        override=${DNAT_IPV6:-}
-        cmd=ip6tables
-        proc_file=/proc/sys/net/ipv6/conf/all/forwarding
-        inet=inet6
-    fi
-    [[ $override == 0 || $override == false || $override == no ]] && return 1
-    for bin in ip "$cmd" "${cmd}-save" "${cmd}-restore"; do
-        command -v "$bin" >/dev/null 2>&1 || return 1
-    done
-    [[ -w $proc_file ]] || return 1
-    # ip -o 输出形如 "2: eth0    inet 172.28.74.147/24 ... scope global eth0"，
-    # 接口名在第 2 列，地址族标识不固定在某一列，因此按字段查找。
-    ip -"$family" -o addr show scope global 2>/dev/null |
-        awk -v inet="$inet" '{
-            for (i = 1; i < NF; i++)
-                if ($i == inet && $(i+1) ~ /^[0-9a-fA-F:.]+\//) { found = 1; exit }
-        } END { exit !found }'
-}
 
 log_throttled() {
     local key=$1
