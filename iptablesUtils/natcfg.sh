@@ -68,6 +68,14 @@ valid_ipv6() {
     (( count == 8 ))
 }
 
+valid_port() {
+    [[ $1 =~ ^[0-9]+$ ]] || return 1
+    # 允许前导零（与 write_config 的 0*${port} 删除条件一致），先剥掉前导零再校验位数，
+    # 避免超长数字串在算术展开时溢出
+    local n=${1#"${1%%[!0]*}"}
+    [[ -n $n && ${#n} -le 5 ]] && ((10#$n >= 1 && 10#$n <= 65535))
+}
+
 valid_host() {
     local host=$1
     if [[ $host == *:* ]]; then
@@ -99,13 +107,34 @@ fi
 # 读取 /etc/dnat/env 中 DNAT_IPV4 / DNAT_IPV6 的禁用开关。
 # systemd 已通过 EnvironmentFile 注入；这里兜底手动执行脚本或管理脚本直接调用的场景。
 family_override_disabled() {
-    local var=$1 value
+    local var=$1 value line key found=0
     value=${!var:-}
     if [[ -z $value && -r $base/env ]]; then
-        value=$(sed -n "s/^[[:space:]]*${var}[[:space:]]*=[[:space:]]*//p" "$base/env" | head -n 1)
-        value=${value%$'\r'}
+        # 按 systemd EnvironmentFile 语义解析：忽略 #/; 注释、等号两侧空白、首尾空白和成对引号、
+        # 同变量重复赋值取最后一次、单独写键名表示取消该变量。
+        while IFS= read -r line || [[ -n $line ]]; do
+            line=${line%$'\r'}
+            line=${line#"${line%%[![:space:]]*}"}
+            [[ -z $line || $line == \#* || $line == \;* ]] && continue
+            if [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+                key=${BASH_REMATCH[1]}
+                if [[ $key == "$var" ]]; then
+                    value=${BASH_REMATCH[2]}
+                    value=${value%"${value##*[![:space:]]}"}
+                    if (( ${#value} >= 2 )) && [[ $value == \"*\" || $value == \'*\' ]]; then
+                        value=${value:1:${#value}-2}
+                    fi
+                    found=1
+                fi
+            elif [[ $line == "$var" ]]; then
+                value=; found=1
+            fi
+        done < "$base/env"
+        (( found )) || value=
     fi
-    [[ $value == 0 || $value == false || $value == no ]]
+    # 与 systemd 布尔值语义一致（大小写不敏感）：0/false/no/off 均表示禁用
+    value=${value,,}
+    [[ $value == 0 || $value == false || $value == no || $value == off ]]
 }
 
 # 内核与本机地址是否具备该地址族的条件（不含用户态命令检查）。
@@ -189,7 +218,7 @@ setupService() {
 
 base=/etc/dnat
 HEADER
-    declare -f valid_ipv4 valid_ipv6 valid_host load_config_path family_override_disabled \
+    declare -f valid_ipv4 valid_ipv6 valid_port valid_host load_config_path family_override_disabled \
         family_supported family_enabled ssh_ports >> "$service_tmp" || { rm -f "$service_tmp"; return 1; }
     cat >> "$service_tmp" <<'SERVICE' || { rm -f "$service_tmp"; return 1; }
 exec 9>"$base/service.lock" || exit 1
@@ -221,10 +250,6 @@ log_throttled() {
 }
 
 listen_snapshot=""
-
-valid_port() {
-    [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535))
-}
 
 # 从 ss 快照提取“对外监听的端口集合”（空格分隔、首尾也带空格），无法读取时返回 2。
 # 回环监听（127.*、[::1]、::1）不会被 DNAT 截走，忽略。
@@ -329,6 +354,14 @@ resolve() {
         read -r cached_host cached_ip < "$base/$port.v$family"
         [[ $cached_host == "$host" ]] || cached_ip=
     fi
+    # 缓存可能被旧版本或外部写坏，校验通过才允许回退，避免把非法地址带入规则
+    if [[ -n $cached_ip ]]; then
+        if [[ $family == 4 ]]; then
+            valid_ipv4 "$cached_ip" || cached_ip=
+        else
+            valid_ipv6 "$cached_ip" || cached_ip=
+        fi
+    fi
     # 同一轮中相同 host+family 只查询一次 DNS；优先使用预取结果，未预取时现场查询
     cache_key="$host|$family"
     if (( ${#host} <= 200 )); then
@@ -429,10 +462,11 @@ prepare_family() {
         resolve "$host" "$family" "$lport"
         rc=$?
         ((rc != 0)) && continue
+        # 单个目标的解析结果异常只跳过该条目，不能中断整个地址族的同步
         if [[ $family == 4 ]]; then
-            valid_ipv4 "$result" || { log "[ERROR] 无效 IPv4 地址: $result"; return 1; }
+            valid_ipv4 "$result" || { log_throttled "invalid|$lport|$family" "[ERROR] 无效 IPv4 地址: $result"; continue; }
         else
-            valid_ipv6 "$result" || { log "[ERROR] 无效 IPv6 地址: $result"; return 1; }
+            valid_ipv6 "$result" || { log_throttled "invalid|$lport|$family" "[ERROR] 无效 IPv6 地址: $result"; continue; }
         fi
         printf '%s %s %s %s\n' "$lport" "$host" "$result" "$rport" >> "$work/entries$family"
     done < "$work/config"
@@ -1122,9 +1156,7 @@ addDnat() {
     read -r -p "本地端口号: " lport
     read -r -p "远程端口号: " rport
     read -r -p "目标域名/IP: " rhost
-    if [[ ! $lport =~ ^[0-9]{1,5}$ || ! $rport =~ ^[0-9]{1,5}$ ]] ||
-        ((10#$lport < 1 || 10#$lport > 65535 || 10#$rport < 1 || 10#$rport > 65535)) ||
-        ! valid_input_host "$rhost"; then
+    if ! valid_port "$lport" || ! valid_port "$rport" || ! valid_input_host "$rhost"; then
         echo "端口或目标无效" >&2
         return 1
     fi
@@ -1159,7 +1191,7 @@ rmDnat() {
     local lport
     load_config_path || return 1
     read -r -p "要删除的本地端口号: " lport
-    if [[ ! $lport =~ ^[0-9]{1,5}$ ]] || ((10#$lport < 1 || 10#$lport > 65535)); then
+    if ! valid_port "$lport"; then
         echo "端口无效" >&2
         return 1
     fi
